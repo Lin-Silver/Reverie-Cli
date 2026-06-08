@@ -37,9 +37,14 @@ from .nvidia import (
     normalize_nvidia_config,
     resolve_nvidia_request_url,
 )
+from .webgemini import (
+    build_webgemini_runtime_model_data,
+    iter_webgemini_text_deltas,
+    normalize_webgemini_config,
+)
 
 
-BUILTIN_PROVIDER_NAMES = ("aihubmix", "modelscope", "nvidia", "codex")
+BUILTIN_PROVIDER_NAMES = ("aihubmix", "modelscope", "nvidia", "codex", "webgemini")
 
 
 @dataclass
@@ -350,11 +355,37 @@ def smoke_codex(config: Config, timeout_seconds: int = 60, model_id: str = "") -
             response.close()
 
 
+def smoke_webgemini(config: Config, timeout_seconds: int = 60, model_id: str = "") -> ProviderSmokeResult:
+    provider = "webgemini"
+    cfg = normalize_webgemini_config(config.webgemini)
+    if model_id:
+        cfg["selected_model_id"] = str(model_id or "").strip()
+        cfg = normalize_webgemini_config(cfg)
+    runtime = build_webgemini_runtime_model_data(cfg)
+    model = str((runtime or {}).get("model") or cfg.get("selected_model_id") or "")
+    if not runtime:
+        return _skipped(provider, model, "disabled")
+
+    start = time.perf_counter()
+    try:
+        for text in iter_webgemini_text_deltas(
+            messages=[{"role": "user", "content": "Reply with OK."}],
+            model=model,
+            webgemini_config={**cfg, "timeout": timeout_seconds},
+        ):
+            if str(text or "").strip():
+                break
+        return ProviderSmokeResult(provider=provider, model=model, status="ok", latency_ms=int((time.perf_counter() - start) * 1000))
+    except Exception as exc:
+        return _result_from_error(provider, model, start, exc)
+
+
 SMOKE_RUNNERS: Dict[str, Callable[[Config, int, str], ProviderSmokeResult]] = {
     "aihubmix": smoke_aihubmix,
     "modelscope": smoke_modelscope,
     "nvidia": smoke_nvidia,
     "codex": smoke_codex,
+    "webgemini": smoke_webgemini,
 }
 
 

@@ -13,6 +13,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod manual;
+pub(super) use manual::{DeferredContext, is_tool, tool_definition};
+
 pub(super) struct ResumedUser {
     pub source: ContextSource,
     pub sequence: i64,
@@ -22,15 +25,17 @@ pub(super) struct ResumedUser {
 pub struct PendingCompaction {
     id: String,
     project: PathBuf,
+    execution_root: PathBuf,
     session: String,
     store: Mutex<SessionStore>,
     model: Value,
     config: Value,
     context_engine: Value,
-    focus: String,
+    operation: manual::Operation,
     control: Arc<RunControl>,
 }
 
+#[derive(Clone, Copy)]
 struct ReductionTarget<'a> {
     store: &'a Mutex<SessionStore>,
     model: &'a Value,
@@ -39,6 +44,8 @@ struct ReductionTarget<'a> {
     run_id: &'a str,
     current_task: bool,
     system: &'a str,
+    execution_root: &'a std::path::Path,
+    keep_last_messages: Option<usize>,
 }
 
 pub(super) fn capacity(config: &Value) -> usize {
@@ -103,6 +110,7 @@ impl KernelHost {
     }
 
     pub fn begin_compaction(&self, payload: &Value) -> Result<PendingCompaction> {
+        let operation = manual::Operation::parse(payload)?;
         let mut active = lock(&self.active)?;
         let mut kernel = lock(&self.kernel)?;
         kernel.configure_assistant(payload)?;
@@ -136,6 +144,13 @@ impl KernelHost {
             return Err("A run is already active for this conversation.".into());
         }
         let page = kernel.session_store()?.page(&session, None, 1)?;
+        let execution_root = page
+            .metadata
+            .get("workspace_path")
+            .and_then(Value::as_str)
+            .map(|root| crate::config::canonical_project(std::path::Path::new(root)))
+            .transpose()?
+            .unwrap_or_else(|| kernel.project_root.clone());
         let defaults = kernel.config.effective()?;
         let snapshot = page
             .metadata
@@ -143,8 +158,13 @@ impl KernelHost {
             .cloned()
             .unwrap_or_else(|| models::capture(&defaults));
         let config = models::resolve(&defaults, &snapshot)?;
-        let model = models::active(&config)
-            .ok_or("Select a configured model before compacting context.")?;
+        let model = match models::active(&config) {
+            Some(model) => model,
+            None if operation.needs_model() => {
+                return Err("Select a configured model before compacting context.".into());
+            }
+            None => json!({}),
+        };
         let store = if kernel.assistant_mode {
             SessionStore::open_assistant(&super::modes::aio::data_directory(&kernel.app_root))?
         } else {
@@ -165,12 +185,13 @@ impl KernelHost {
         Ok(PendingCompaction {
             id,
             project: kernel.project_root.clone(),
+            execution_root,
             session,
             store: Mutex::new(store),
             model,
             config,
             context_engine: kernel.context_status(),
-            focus: payload["focus"].as_str().unwrap_or_default().to_owned(),
+            operation,
             control,
         })
     }
@@ -182,7 +203,7 @@ impl KernelHost {
         sink: EventSink,
     ) -> Reply {
         let result = self
-            .reduce_context(
+            .manage_context(
                 ReductionTarget {
                     store: &pending.store,
                     model: &pending.model,
@@ -191,9 +212,10 @@ impl KernelHost {
                     run_id: &pending.id,
                     current_task: false,
                     system: "",
+                    execution_root: &pending.execution_root,
+                    keep_last_messages: None,
                 },
-                CompactionKind::Compression,
-                &pending.focus,
+                &pending.operation,
                 &sink,
             )
             .await;
@@ -219,7 +241,7 @@ impl KernelHost {
             let (messages, report) = result?;
             let mut store = lock(&pending.store)?;
             Ok(
-                json!({"success":report["changed"],"message":report["message"],"compaction":report,
+                json!({"success":report.get("success").unwrap_or(&report["changed"]),"message":report["message"],"compaction":report,
                 "session":store.page(&pending.session,None,200)?,"sessions":store.list()?,
                 "usage":usage(&messages,&pending.config),"session_id":pending.session,"run_id":pending.id,"project_root":pending.project,
                 "recovery":{"available":false,"status":"migration_pending","summary":{"available":false},"operations":[],"checkpoints":[]},
@@ -261,6 +283,7 @@ impl KernelHost {
             system_context: target.system.into(),
             max_tokens: capacity(target.config),
             reason: "native context capacity".into(),
+            keep_last_messages: target.keep_last_messages,
             ..Default::default()
         };
         let Some(mut request) = compaction::prepare(&snapshot, &checkpoint, kind, &options)? else {
@@ -386,6 +409,8 @@ impl KernelHost {
             run_id: &run.id,
             current_task: true,
             system: text,
+            execution_root: &run.execution_root,
+            keep_last_messages: None,
         };
         let (mut messages, report) = self
             .reduce_context(target, CompactionKind::Compression, "", sink)
@@ -407,6 +432,8 @@ impl KernelHost {
                 run_id: &run.id,
                 current_task: true,
                 system: text,
+                execution_root: &run.execution_root,
+                keep_last_messages: None,
             };
             let (mut messages, report) = self
                 .reduce_context(target, CompactionKind::Handoff, "", sink)

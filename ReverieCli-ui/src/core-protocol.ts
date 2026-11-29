@@ -186,8 +186,9 @@ interface CoreRequestMap {
     response: Envelope<"context.compacted", { success: boolean; message: string; session: SessionState; sessions: SessionListState; recovery: RecoveryState; context_engine: NonNullable<WorkspaceState["context_engine"]>; compaction?: Record<string, unknown>; usage?: CoreContextUsage; session_id?: string; run_id?: string; project_root?: string }>;
   };
   renameSession: { payload: { sessionId: string; name: string }; response: Envelope<"session.updated", { session: SessionState | null; updated_session?: SessionState | null; sessions: SessionListState }> };
-  forkSession: { payload: { sessionId: string; messageCount: number; name?: string }; response: Envelope<"session.updated", { session: SessionState; sessions: SessionListState }> };
-  rewindSession: { payload: { sessionId: string; messageCount: number; confirmed: true }; response: Envelope<"session.updated", { session: SessionState; sessions: SessionListState }> };
+  forkSession: { payload: { sessionId: string; revision: number; messageCount?: number; name?: string }; response: Envelope<"session.updated", { session: SessionState; sessions: SessionListState }> };
+  rewindSession: { payload: { sessionId: string; revision: number; messageCount: number; confirmed: true }; response: Envelope<"session.updated", { session: SessionState; sessions: SessionListState }> };
+  exportSession: { payload: { sessionId: string; format?: "markdown" | "json"; filename?: string }; response: Envelope<"session.exported", { filename: string; content: string; companions: Array<{ filename: string; content: string }>; message_count: number; revision: number }> };
   deleteSession: { payload: { sessionId: string; confirmed: true }; response: Envelope<"session.updated", { session: SessionState | null; sessions: SessionListState }> };
   deleteSessions: { payload: { sessionIds: string[]; confirmed: true }; response: Envelope<"sessions.deleted", { deleted_session_ids: string[]; session: SessionState | null; sessions: SessionListState }> };
   resolveApproval: { payload: { approvalId: unknown; sessionId?: string; projectRoot?: string; decision: ApprovalDecision; message?: string }; response: Envelope<"approval.resolved", { approval_id: string; decision: ApprovalDecision }> };

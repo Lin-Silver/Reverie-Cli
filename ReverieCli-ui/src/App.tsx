@@ -2084,7 +2084,7 @@ const HistoryMessages = memo(function HistoryMessages({ messages, preferences, t
 const readingPositions = new Map<string,{top:number;follow:boolean;first?:number}>();
 
 function isStoppedPrompt(detail: string) {
-  return /\b(?:Run stopped by user;|Run stopped before tools started\.|Queued run cancelled|Prompt cancelled; core restarted\.)/i.test(detail);
+  return /\b(?:Run cancelled\.|Run stopped by user;|Run stopped before tools started\.|Queued run cancelled|Prompt cancelled; core restarted\.)/i.test(detail);
 }
 
 function ChatView({
@@ -6365,7 +6365,7 @@ export default function App() {
     const requestSequence = ++sessionRequestSequence.current;
     setSessionBusy(true);
     try {
-      const response = await window.reverie.request("forkSession", { sessionId: session.id, projectRoot,...(assistantId==='aio'?{assistantId:'aio' as const}:{}), messageCount: session.total ?? session.messages.length });
+      const response = await window.reverie.request("forkSession", { sessionId: session.id, revision: Number(session.revision), projectRoot,...(assistantId==='aio'?{assistantId:'aio' as const}:{}), messageCount: session.total ?? session.messages.length });
       if (requestSequence !== sessionRequestSequence.current) return;
       const forked = response.session;
       setSession(forked);
@@ -6393,7 +6393,7 @@ export default function App() {
       action: () => { void (async () => {
         setSessionBusy(true);
         try {
-          const response = await window.reverie.request("rewindSession", { sessionId: session.id, projectRoot,...(assistantId==='aio'?{assistantId:'aio' as const}:{}), messageCount: (session.total ?? session.messages.length) - session.messages.length + messageCount, confirmed: true });
+          const response = await window.reverie.request("rewindSession", { sessionId: session.id, revision: Number(session.revision), projectRoot,...(assistantId==='aio'?{assistantId:'aio' as const}:{}), messageCount: (session.total ?? session.messages.length) - session.messages.length + messageCount, confirmed: true });
           setSession(response.session);
           setState((current) => current ? { ...current, sessions: response.sessions } : current);
           setLiveTurn(null);
@@ -6405,7 +6405,7 @@ export default function App() {
         }
       })(); },
     });
-  }, [running, session, sessionBusy, t, toast]);
+  }, [running, session, sessionBusy, t, toast, projectRoot, assistantId]);
 
   const deleteSession = useCallback((target: { id: string; name: string }) => {
     if (running || sessionBusy || target.id==='aio-mainline') return;

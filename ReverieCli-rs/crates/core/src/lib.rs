@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod provider;
 pub mod semantic_resources;
 pub mod session;
+mod session_actions;
 mod skill_actions;
 mod skills;
 
@@ -145,6 +146,9 @@ pub const ACTIONS: &[&str] = &[
     "createSession",
     "getSession",
     "renameSession",
+    "forkSession",
+    "rewindSession",
+    "exportSession",
     "archiveSession",
     "deleteSession",
     "deleteSessions",
@@ -627,6 +631,9 @@ impl Kernel {
                     json!({"session":page,"sessions":self.session_store()?.list()?,"skills":skills}),
                 ))
             }
+            "forkSession" | "rewindSession" | "exportSession" => {
+                self.handle_transcript(action, payload)
+            }
             "renameSession" => {
                 let id = string(payload, "sessionId")?;
                 self.session_store()?.rename(id, string(payload, "name")?)?;
@@ -803,9 +810,18 @@ impl Kernel {
                     )?;
                     selected
                 } else if source == "modelscope" {
-                    let cfg = self.config.update_modelscope(true, |cfg| {
-                        modelscope::choose(cfg, model, payload["reasoning"].as_str())
-                    })?;
+                    let cfg = self.config.activate_modelscope(
+                        |cfg| modelscope::choose(cfg, model, payload["reasoning"].as_str()),
+                        |effective| {
+                            session::defaults::freeze_inheriting(
+                                &self.app_root,
+                                &self.project_data_dir,
+                                &self.project_root,
+                                self.workspace_mode,
+                                effective,
+                            )
+                        },
+                    )?;
                     let mut selected = self.config.effective()?;
                     selected["modelscope"] = cfg;
                     selected["active_model_source"] = json!(source);

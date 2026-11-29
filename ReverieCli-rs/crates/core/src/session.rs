@@ -12,8 +12,10 @@ use std::{
 use uuid::Uuid;
 
 pub mod context;
+pub(crate) mod defaults;
 mod pending;
 mod runs;
+mod transcript;
 
 pub struct SessionStore {
     pub(crate) db: Connection,
@@ -73,6 +75,10 @@ impl SessionStore {
     }
 
     fn open_with_scope(base: &Path, scope: Value) -> Result<Self> {
+        Self::open_scoped(base, scope, None).map(|(store, _)| store)
+    }
+
+    fn open_scoped(base: &Path, scope: Value, freeze: Option<&Value>) -> Result<(Self, usize)> {
         fs::create_dir_all(base)?;
         // SQLite and tempfile both need a verbatim Windows path, including the
         // temporary backup and its final no-clobber rename.
@@ -88,6 +94,9 @@ impl SessionStore {
             .open(base.join("conversations.initialize.lock"))?;
         lock.lock()?;
         let database_path = base.join("conversations.sqlite3");
+        if freeze.is_some() {
+            defaults::backup_sources(&base)?;
+        }
         let existed = database_path.is_file() && database_path.metadata()?.len() > 0;
         let mut db = Connection::open(&database_path)?;
         db.busy_timeout(Duration::from_secs(10))?;
@@ -132,7 +141,43 @@ impl SessionStore {
             scope,
         };
         store.migrate_legacy()?;
-        Ok(store)
+        let frozen = if let Some(configuration) = freeze {
+            store.freeze_missing_runtime_config(configuration)?
+        } else {
+            0
+        };
+        Ok((store, frozen))
+    }
+
+    fn freeze_missing_runtime_config(&mut self, configuration: &Value) -> Result<usize> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String, i64)> = tx
+            .prepare("SELECT id,metadata,revision FROM conversations WHERE deleted=0 ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let encoded = serde_json::to_string(configuration)?;
+        let time = now();
+        let mut frozen = 0;
+        for (id, metadata, revision) in rows {
+            let mut metadata: Map<String, Value> = serde_json::from_str(&metadata)?;
+            if metadata.contains_key("runtime_config") {
+                continue;
+            }
+            metadata.insert("runtime_config".into(), configuration.clone());
+            tx.execute(
+                "UPDATE conversations SET metadata=?,revision=revision+1 WHERE id=?",
+                params![serde_json::to_string(&metadata)?, id],
+            )?;
+            tx.execute(
+                "INSERT INTO configuration_versions VALUES (?,?,?,?)",
+                params![id, revision + 1, encoded, time],
+            )?;
+            frozen += 1;
+        }
+        tx.commit()?;
+        Ok(frozen)
     }
 
     fn migrate_legacy(&mut self) -> Result<()> {

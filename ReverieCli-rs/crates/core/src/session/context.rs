@@ -19,6 +19,8 @@ use std::{
 const PROJECTION_KEY: &str = "native_context_projection";
 const CHECKPOINT_SCHEMA: u32 = 1;
 
+mod recovery;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ContextSource {
     pub session_id: String,
@@ -94,8 +96,25 @@ struct ContextProjection {
     tail_sequences: Vec<i64>,
     source: ContextSource,
     checkpoint: ContextCheckpoint,
-    kind: CompactionKind,
+    kind: ProjectionKind,
     event_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionKind {
+    Compression,
+    Handoff,
+    Restore,
+}
+
+impl From<CompactionKind> for ProjectionKind {
+    fn from(kind: CompactionKind) -> Self {
+        match kind {
+            CompactionKind::Compression => Self::Compression,
+            CompactionKind::Handoff => Self::Handoff,
+        }
+    }
 }
 
 impl SessionStore {
@@ -339,7 +358,7 @@ impl SessionStore {
             tail_sequences: prepared.retained_tail_sequences.clone(),
             source: snapshot.source.clone(),
             checkpoint: checkpoint.clone(),
-            kind: prepared.kind,
+            kind: prepared.kind.into(),
             event_id: event_id.into(),
         };
         let boundary = json!({
@@ -491,6 +510,13 @@ fn load_snapshot(db: &Connection, id: &str) -> Result<ContextSnapshot> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    snapshot_from_records(conversation, records)
+}
+
+fn snapshot_from_records(
+    conversation: ConversationRecord,
+    records: Vec<ContextRecord>,
+) -> Result<ContextSnapshot> {
     if conversation.message_count < 0 || records.len() as i64 != conversation.message_count {
         return Err("Conversation message count does not match its immutable transcript.".into());
     }
@@ -502,7 +528,7 @@ fn load_snapshot(db: &Connection, id: &str) -> Result<ContextSnapshot> {
     let metadata: Map<String, Value> = serde_json::from_str(&conversation.metadata)?;
     let active = active_entries(&metadata, &records)?;
     let source = ContextSource {
-        session_id: id.into(),
+        session_id: conversation.id.clone(),
         revision: conversation.revision,
         message_count: conversation.message_count,
         sha256: digest(&serde_json::to_string(&(&conversation, &records))?),
@@ -586,7 +612,9 @@ pub(super) fn history(store: &SessionStore, id: &str) -> Result<Vec<Value>> {
             projection.boundary_sequence,
         )?);
     }
-    history.push(entry(boundary)?.message);
+    if projection.kind != ProjectionKind::Restore {
+        history.push(entry(boundary)?.message);
+    }
     for sequence in &projection.tail_sequences {
         history.push(history_reference(
             &by_sequence,
@@ -651,22 +679,50 @@ fn decode_projection(
         return Ok(None);
     };
     let projection: ContextProjection = serde_json::from_value(value.clone())?;
-    if projection.schema_version != 1
+    let valid_schema = match projection.kind {
+        ProjectionKind::Restore => projection.schema_version == 2,
+        _ => projection.schema_version == 1,
+    };
+    if !valid_schema
         || projection.boundary_sequence < 0
         || projection.boundary_sequence >= count
         || projection.source.message_count != projection.boundary_sequence
     {
         return Err("Conversation context projection requires a supported valid boundary.".into());
     }
+    if projection.kind == ProjectionKind::Restore
+        && (!projection.tail_sequences.is_empty()
+            || projection.checkpoint.source.session_id != projection.source.session_id
+            || projection.checkpoint.source.message_count < 0
+            || projection.checkpoint.source.message_count > projection.boundary_sequence
+            || projection.prefix_sequences.iter().any(|sequence| {
+                *sequence < 0 || *sequence >= projection.checkpoint.source.message_count
+            }))
+    {
+        return Err("Restored context projection has invalid checkpoint references.".into());
+    }
     Ok(Some(projection))
 }
 
 fn validate_boundary(record: &ContextRecord, projection: &ContextProjection) -> Result<()> {
+    if digest(&record.payload) != record.digest {
+        return Err("Conversation original payload digest is invalid.".into());
+    }
     let boundary: Value = serde_json::from_str(&record.payload)?;
     if boundary["segment_boundary"] != true
         || boundary["native_context"]["event_id"] != projection.event_id
     {
         return Err("Conversation context projection does not match its saved boundary.".into());
+    }
+    if projection.kind == ProjectionKind::Restore
+        && (boundary["native_context"]["kind"] != "restore"
+            || boundary["native_context"]["source"] != serde_json::to_value(&projection.source)?
+            || boundary["native_context"]["checkpoint"]
+                != serde_json::to_value(&projection.checkpoint)?
+            || boundary["native_context"]["restored_sequences"]
+                != json!(projection.prefix_sequences))
+    {
+        return Err("Restored context projection differs from its saved boundary.".into());
     }
     Ok(())
 }
@@ -699,7 +755,9 @@ fn active_entries(
             projection.boundary_sequence,
         )?;
     }
-    active.push(entry(&records[projection.boundary_sequence as usize])?);
+    if projection.kind != ProjectionKind::Restore {
+        active.push(entry(&records[projection.boundary_sequence as usize])?);
+    }
     for sequence in &projection.tail_sequences {
         push_reference(
             &mut active,

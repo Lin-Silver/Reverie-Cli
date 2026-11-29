@@ -122,6 +122,8 @@ jobs:
         run: node scripts/verification/rust-approval-smoke.mjs
       - name: Run native context compaction, checkpoints and same-conversation resume checks
         run: node scripts/verification/rust-compaction-smoke.mjs
+      - name: Run manual context tools, checkpoint restoration and cancellation checks
+        run: node scripts/verification/rust-context-management-smoke.mjs
       - name: Run native LSP stdio, source revisions and lifecycle checks
         run: node scripts/verification/rust-lsp-smoke.mjs
       - name: Run OAuth and actual Windows credential storage checks
@@ -152,6 +154,8 @@ jobs:
         run: npm run build:main --prefix ReverieCli-ui
       - name: Run native modes, Writer terminal, WStyle and AiO persistence checks
         run: node scripts/verification/rust-modes-smoke.mjs --terminal
+      - name: Run session fork, rewind, export and recoverable history checks
+        run: node scripts/verification/rust-transcript-smoke.mjs
       - name: Run actual desktop bridge and task recovery checks
         run: node scripts/verification/rust-desktop-bridge-smoke.mjs
       - name: Run actual scrolling terminal and single-prompt checks

@@ -103,6 +103,7 @@ export const CORE_RESPONSE_CONTRACT = {
   renameSession: { type: "session.updated", required: ["session", "sessions"] },
   forkSession: { type: "session.updated", required: ["session", "sessions"] },
   rewindSession: { type: "session.updated", required: ["session", "sessions"] },
+  exportSession: { type: "session.exported", required: ["filename", "content", "companions", "message_count", "revision"] },
   deleteSession: { type: "session.updated", required: ["session", "sessions"] },
   deleteSessions: { type: "sessions.deleted", required: ["deleted_session_ids", "session", "sessions"] },
   resolveApproval: { type: "approval.resolved", required: ["approval_id", "decision"] },

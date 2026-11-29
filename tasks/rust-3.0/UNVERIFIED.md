@@ -56,9 +56,14 @@
 56. Writer／WStyle、Atlas 和 AiO 的完整文学、研究及长期自主执行质量尚未验收；原文持久化、固定风格卡和基本模式夹具的结果分别按实际程序记录。
 57. 普通会话压缩、handoff、同 ID 接续及实际备份恢复的完整真实模型与多平台流程尚未验收；本机原 13 项 SDK 检查已通过，历史 Windows 长路径失败保留。
 58. AiO 暂停／停用与上下文提交的完整故障及强制终止矩阵尚未验收；真实 aioControl 入口等待提交锁的定向回归已通过。
-59. 完整手动 context_management、truncate／checkpoint restore、fork／rewind 和项目长期记忆仍有未完成迁移；普通压缩入口不能作为这些功能已完成的证明。
+59. 手动 context_management 六动作及别名、原文保留的上下文检查点恢复、fork／确认 rewind／完整归档／只读 export 已完成本机功能增量：222 项工作区测试、9 组上下文和 5 组生命周期真实 SDK／ConPTY 检查通过，证据见 continuation-20261128.md。磁盘 checkpoint rollback、GUI 导出、RIU 生命周期、项目长期记忆、真实模型和完整平台故障矩阵仍未完成验收；不能将上下文视图恢复等同磁盘回滚。
 60. Windows 已用 release 内核和真实 Chromium 验证标签操作、截图与历史导航，并核对文件上传 HTTP 字节、经 Cookie 和重定向下载的落盘内容、不同授权与取消。跨源 iframe 内部操作、目录上传、blob／POST 下载、进程崩溃后的临时文件清理、真实四档 DPI 及其他平台的浏览器组件尚待验收。
 61. 默认采用专用持久 profile，也可按运行选择临时 profile。Windows 验证了持久网站存储跨运行及跨 CLI 进程接续；真实账号登录、跨设备、多进程共享持久 profile、跨任务继续操作原标签仍待验收。
 62. Windows 已验证网页缺少宿主 preload，renderer 无法注册适配器或收到私有请求，旧观察目标被拒绝，取消进行中的导航会关闭连接。完整崩溃、交付不确定恢复和四平台宿主矩阵仍待验收。Windows 解包目录差异见[浏览器运行说明](browser-runtime.md)。
 63. 已明确并实施四档审批，显式只读在执行前拒绝命令。Windows release 和回环模型已验证 Auto 严格 ID 绑定、等待人工时推进独立任务、直接拒绝、会话／项目／全局授权、跨执行根和重启。外部审查模型的判断质量和其他平台上这组权限场景仍需验收。
 64. Computer Use 的 Windows 无障碍控件、视觉截图、坐标点击／拖拽、Strict 和只读限制已用 release SDK 和真实窗口验证。两个内核已验证桌面互斥与取消，纯文本会话已验证夹具注入的 OS Escape。其他视觉协议的端到端、整屏捕获、真人按键、系统快捷键、外部桌面自动化竞争、macOS 辅助功能授权、Linux 桌面会话和真实四档 DPI 仍待验收。
+65. 2026-11-28 Writer 的 SDK／ConPTY 16 组、滚动终端 19 组和 connectors 6 组检查已通过。release、桌面 staging 与解包候选均为 AA91 内核；connectors 原受限运行在 Windows vault error 5 失败，scoped 正常权限复验已实际走完凭据／信任／取消和 OAuth 默认取消，原始流未泄漏测试凭据，原失败保留。真实 OAuth 浏览器登录、TUI 待完成授权的取消及外部服务仍未验证。D 盘桌面候选因 GPU 子进程失败在 CDP 前退出，正常权限加 --disable-gpu 复验仍失败；G 盘安全克隆空间不足，未清理无关文件。实际 GUI、同摘要最终包运行及完整资产验收仍待完成；本轮候选精确排除被 Defender 阻止的既有单份技能文档，仅 948 项，不能称原 949 项完整资产验收。
+66. ModelScope 旧会话固化已实现并通过本机 13 项聚焦测试及 12 组／40 次 HTTP 的真实进程检查，包含真正缺 runtime_config 的样本、global 跨项目及 AiO、workspace 隔离、独立配置排除、归档／删除、未导入旧 JSON、备份／修订／配置历史、幂等、失败与重启路由。真实 ModelScope 服务兼容性、模型质量、四平台凭据和完整故障注入仍需验收，本地 HTTP 夹具不能替代。
+67. 附件、freshSession 和多模态续接仍在接通既有协议；GUI 选取→持久化→Provider 实际 payload→中断续接、不重复消息和不丢配置尚未验证。附件 helper 尚未接入或编译；Rust MCP 图片／音频尚未从工具结果转成 Provider 媒体 part，NVIDIA 视频路由仍待迁移，ModelScope 视觉继续明确拒绝。不得将图片增量称为视频或多模态完整交付。
+68. AiO 原生桌面观察与主角色执行仍待接通既有 Computer Use；观察身份、陈旧拒绝、占用互斥及 Esc／stop 后无延迟输入尚未完成该模式闭环验收。
+69. 当前 Rust 核心发布 workflow 仅生成候选，不创建 Release 或移动标签；正式发布 job、同来源 Test 与资产身份守卫、稳定版草稿及最终四平台包验收仍待实施，main push 通过不代表正式发行。

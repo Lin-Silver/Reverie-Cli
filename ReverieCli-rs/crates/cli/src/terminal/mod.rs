@@ -8,6 +8,7 @@ mod models;
 mod plugins;
 mod screen;
 mod skills;
+mod transcript;
 mod writer;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -36,6 +37,7 @@ enum PanelKind {
     ModelScopeKey { activate: bool },
     ModelScopeUrl,
     Sessions,
+    TranscriptRewind,
     ContextRemoval,
     PluginConfirmation,
     ConnectorChoice,
@@ -208,6 +210,14 @@ impl Tui {
         }
         let index = panel.selected;
         match panel.kind {
+            PanelKind::TranscriptRewind => {
+                let panel = self.panel.take().unwrap();
+                self.input = panel.draft;
+                if !cancelled && index == 1 {
+                    self.finish_rewind(panel.source).await?;
+                }
+                return Ok(());
+            }
             PanelKind::ModelRemoval => {
                 let panel = self.panel.take().unwrap();
                 self.input = panel.draft;
@@ -335,8 +345,9 @@ impl Tui {
         match args.first().map(String::as_str) {
             Some("/quit" | "/exit" | "/q") => { self.stop().await?; self.quitting = true; }
             Some("/stop" | "/cancel") => self.stop().await?,
-            Some("/help" | "/h") => self.screen.print("/model [id] · /model add <id> <base_url> [api_key_env] [--provider <transport>]\n/model delete <number> · /model remove <number>\nTransports: openai-chat (default), openai-responses, anthropic, gemini\n/modelscope [status | key | activate | model [id [reasoning]] | key-env <name> | endpoint [URL] | refresh]\n/session new [name] · /sessions · /settings\n/mode [reverie | atlas | writer] · /wstyle help\n/permission strict|normal|auto|full_access · /permission fallback wait|deny · /context index · /context usage · /compact [focus] · /resume\n/skills help · /markets help · /plugins help · /mcp help · /connectors help · /stop · /quit\nEnter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Paste never submits.\nArrow keys edit; Up/Down recalls prompts on one line. Native terminal scrollback and copy remain available.")?,
+            Some("/help" | "/h") => self.screen.print("/model [id] · /model add <id> <base_url> [api_key_env] [--provider <transport>]\n/model delete <number> · /model remove <number>\nTransports: openai-chat (default), openai-responses, anthropic, gemini\n/modelscope [status | key | activate | model [id [reasoning]] | key-env <name> | endpoint [URL] | refresh]\n/session new [name] · /sessions · /settings\n/fork [message-count] · /rewind <message-count> · /export [json|markdown] [path]\n/mode [reverie | atlas | writer] · /wstyle help\n/permission strict|normal|auto|full_access · /permission fallback wait|deny · /context index · /context usage · /compact [focus] · /resume\n/skills help · /markets help · /plugins help · /mcp help · /connectors help · /stop · /quit\nEnter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Paste never submits.\nArrow keys edit; Up/Down recalls prompts on one line. Native terminal scrollback and copy remain available.")?,
             Some("/mode") => self.mode_command(&args[1..]).await?,
+            Some("/fork" | "/rewind" | "/export") => self.transcript_command(&args).await?,
             Some("/resume") => {
                 if args.len() != 1 { return Err("Use /resume without replacement prompt text.".into()); }
                 self.start_resume()?;

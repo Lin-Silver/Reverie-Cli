@@ -41,6 +41,7 @@ impl KernelHost {
             && mode_tool.is_none()
             && mcp_read_only != Some(true)
             && !mcp_read
+            && !super::context::is_tool(&call.name)
             && !["userInput", "skill_lookup", "skill_search", "skills_help"]
                 .contains(&call.name.as_str())
         {
@@ -57,6 +58,7 @@ impl KernelHost {
             return Err("This tool is not available in the active conversation mode.".into());
         }
         let read_only = mode_tool
+            .or_else(|| super::context::is_tool(&call.name).then_some(true))
             .or_else(|| super::computer::read_only(&call.name))
             .or(mcp_read_only)
             .or(mcp_read.then_some(true))

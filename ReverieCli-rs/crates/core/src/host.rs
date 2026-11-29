@@ -97,6 +97,7 @@ struct Run {
     semantic_error: Option<String>,
     reasoning: String,
     activities: Vec<Value>,
+    context_operations: Mutex<VecDeque<context::DeferredContext>>,
 }
 
 impl Run {
@@ -884,6 +885,7 @@ impl KernelHost {
             semantic_error,
             reasoning: String::new(),
             activities: Vec::new(),
+            context_operations: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -1175,9 +1177,12 @@ impl KernelHost {
                 run.messages[0]["content"] = json!(format!("{system}\n{style}"));
             }
             if !pending.is_empty() {
-                let must_wait = iteration == 63 || crate::compaction::needs_compression(
+                let must_wait = iteration == 63 || !lock(&run.context_operations)?.is_empty() || crate::compaction::needs_compression(
                     crate::compaction::count_messages(&run.messages).tokens, context::capacity(&run.config));
                 self.advance_approvals(run, control, &mut pending, must_wait, &emit).await?;
+            }
+            if pending.is_empty() {
+                self.flush_context_tools(run, control, sink).await?;
             }
             self.adjust_run_context(run, control, sink).await?;
             let mut catalog = tool_catalog_for(run.config["mode"].as_str().unwrap_or("reverie"));
@@ -1328,6 +1333,9 @@ impl KernelHost {
                 run.messages.push(tool);
                 run.tool_activity(activity,&emit);
             }
+            if pending.is_empty() {
+                self.flush_context_tools(run, control, sink).await?;
+            }
         }
         Err("Run reached the supported tool-iteration limit without a final response.".into())
         }.await;
@@ -1366,6 +1374,9 @@ impl KernelHost {
         }
         if !args.is_object() {
             return Err("Tool arguments must be an object.".into());
+        }
+        if context::is_tool(&call.name) {
+            return self.queue_context_tool(run, call, args);
         }
         if call.name == "userInput" {
             let question = args["question"]

@@ -30,6 +30,15 @@ describe("core protocol runtime boundary", () => {
     expect(assertCoreResponse("resolveUserInput",{type:"user.resolved",question_id:"question"}).question_id).toBe("question");
     expect(() => assertCoreResponse("resolveApproval",{type:"user.resolved",question_id:"question"})).toThrow(/protocol mismatch/);
   });
+  it("requires complete transcript export content and companion metadata", () => {
+    expect(assertCoreAction("forkSession")).toBe("forkSession");
+    expect(assertCoreAction("rewindSession")).toBe("rewindSession");
+    expect(assertCoreAction("exportSession")).toBe("exportSession");
+    const response = {type:"session.exported",filename:"session.json",content:"{}",companions:[],message_count:73,revision:4};
+    expect(assertCoreResponse("exportSession",response).message_count).toBe(73);
+    const {companions, ...incomplete} = response;
+    expect(() => assertCoreResponse("exportSession",incomplete)).toThrow(/missing: companions/);
+  });
   it("keeps Connector control distinct from MCP execution and config replies",()=>{
     expect(assertCoreAction('clearConnectorCredentials')).toBe('clearConnectorCredentials');
     expect(()=>assertCoreResponse('listMcp',{type:'mcp',mcp:{},servers:[]})).toThrow(/effective_server_ids/);

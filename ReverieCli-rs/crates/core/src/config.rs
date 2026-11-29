@@ -198,7 +198,14 @@ impl ConfigStore {
         )? {
             return Ok(value);
         }
+        self.backup_original()?;
+        atomic_json(&self.path, &value)?;
+        Ok(value)
+    }
+
+    fn backup_original(&self) -> io::Result<()> {
         if self.path.exists() && !self.backup_taken.load(Ordering::Acquire) {
+            let parent = self.path.parent().unwrap();
             let backup = parent.join("backups");
             fs::create_dir_all(&backup)?;
             let bytes = fs::read(&self.path)?;
@@ -214,8 +221,7 @@ impl ConfigStore {
             output.sync_all()?;
             self.backup_taken.store(true, Ordering::Release);
         }
-        atomic_json(&self.path, &value)?;
-        Ok(value)
+        Ok(())
     }
 
     fn provider_path(&self, filename: &Value) -> io::Result<PathBuf> {
@@ -274,6 +280,92 @@ impl ConfigStore {
         Ok(selected)
     }
 
+    pub(crate) fn activate_modelscope(
+        &self,
+        edit: impl FnOnce(&mut Value) -> io::Result<()>,
+        prepare: impl FnOnce(&Value) -> io::Result<usize>,
+    ) -> io::Result<Value> {
+        let mut selected = Value::Null;
+        let mut frozen = None;
+        let result = self.update_if(|root| {
+            let provider = root
+                .get("provider_files")
+                .and_then(|files| files.get("modelscope"))
+                .map(|file| self.provider_path(file).map(Self::at))
+                .transpose()?;
+            let previous = if let Some(store) = &provider {
+                let profile = store.load()?;
+                if profile["provider_id"] != "modelscope" {
+                    return Err(io::Error::other("Provider profile identity mismatch."));
+                }
+                profile.get("chat").cloned().unwrap_or_else(|| json!({}))
+            } else {
+                root.get("modelscope").cloned().unwrap_or_else(|| json!({}))
+            };
+            selected = previous.clone();
+            if selected.is_null() {
+                selected = json!({});
+            }
+            if !selected.is_object() {
+                return Err(io::Error::other("Invalid ModelScope configuration."));
+            }
+            // Validate the requested target before backing up or importing any session.
+            edit(&mut selected)?;
+            let effective = self.effective_from_value(Value::Object(root.clone()))?;
+            self.backup_original()?;
+            frozen = Some(prepare(&effective)?);
+            let changed = if let Some(store) = &provider {
+                store
+                    .update_if(|profile| {
+                        if profile.get("provider_id").and_then(Value::as_str) != Some("modelscope")
+                            || profile.get("chat").cloned().unwrap_or_else(|| json!({})) != previous
+                        {
+                            return Err(io::Error::other(
+                                "ModelScope configuration changed during activation; retry.",
+                            ));
+                        }
+                        if previous == selected {
+                            return Ok(false);
+                        }
+                        profile.insert("chat".into(), selected.clone());
+                        Ok(true)
+                    })
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "Could not update ModelScope provider at {}: {error}",
+                                store.path.display()
+                            ),
+                        )
+                    })?;
+                false
+            } else if previous != selected {
+                root.insert("modelscope".into(), selected.clone());
+                true
+            } else {
+                false
+            };
+            let switched =
+                root.get("active_model_source").and_then(Value::as_str) != Some("modelscope");
+            if switched {
+                root.insert("active_model_source".into(), json!("modelscope"));
+            }
+            Ok(changed || switched)
+        });
+        if let Err(error) = result {
+            return Err(if let Some(count) = frozen {
+                io::Error::other(format!(
+                    "ModelScope activation failed after freezing {count} conversations; configuration write did not complete at {}: {error}. Already frozen conversations remain saved; retry is safe.",
+                    self.path.display()
+                ))
+            } else {
+                error
+            });
+        }
+        Ok(selected)
+    }
+
     pub fn update_standard_models(
         &self,
         edit: impl FnOnce(&mut Vec<Value>, &mut usize) -> io::Result<()>,
@@ -324,7 +416,10 @@ impl ConfigStore {
     }
 
     pub fn effective(&self) -> io::Result<Value> {
-        let mut value = self.load()?;
+        self.effective_from_value(self.load()?)
+    }
+
+    fn effective_from_value(&self, mut value: Value) -> io::Result<Value> {
         let files = value
             .get("provider_files")
             .and_then(Value::as_object)
@@ -366,6 +461,151 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modelscope_freeze_activation_validates_before_preparing_and_uses_locked_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        let root = json!({"active_model_source":"standard","active_model_index":0,
+            "models":[{"model":"before","profile_id":"preserved-profile"}],"modelscope":{"selected_model_id":"old"}});
+        atomic_json(&store.path, &root).unwrap();
+        assert!(
+            store
+                .activate_modelscope(
+                    |_| Err(io::Error::other("invalid target")),
+                    |_| panic!("must not prepare invalid selection")
+                )
+                .is_err()
+        );
+        assert!(!store.path.parent().unwrap().join("backups").exists());
+        let before = fs::read(&store.path).unwrap();
+        store
+            .activate_modelscope(
+                |section| {
+                    section["selected_model_id"] = json!("new");
+                    Ok(())
+                },
+                |effective| {
+                    assert_eq!(effective["active_model_source"], "standard");
+                    assert_eq!(
+                        crate::models::capture(effective)["model_ref"]["profile_id"],
+                        "preserved-profile"
+                    );
+                    let backups = fs::read_dir(store.path.parent().unwrap().join("backups"))?
+                        .collect::<io::Result<Vec<_>>>()?;
+                    assert_eq!(backups.len(), 1);
+                    assert_eq!(fs::read(backups[0].path())?, before);
+                    assert_eq!(store.load()?["active_model_source"], "standard");
+                    Ok(0)
+                },
+            )
+            .unwrap();
+        assert_eq!(store.load().unwrap()["active_model_source"], "modelscope");
+    }
+
+    #[test]
+    fn modelscope_freeze_preparation_failure_keeps_inline_and_split_defaults() {
+        for split in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ConfigStore::new(dir.path());
+            let mut root = json!({"active_model_source":"standard","models":[],"modelscope":{"selected_model_id":"before"}});
+            let profile = store
+                .path
+                .parent()
+                .unwrap()
+                .join("Providers/modelscope.json");
+            if split {
+                root.as_object_mut().unwrap().remove("modelscope");
+                root["provider_files"] = json!({"modelscope":"modelscope.json"});
+                atomic_json(&profile,&json!({"provider_id":"modelscope","chat":{"selected_model_id":"before"},"private":"keep"})).unwrap();
+            }
+            atomic_json(&store.path, &root).unwrap();
+            let original = fs::read(&store.path).unwrap();
+            let original_profile = split.then(|| fs::read(&profile).unwrap());
+            let result = store.activate_modelscope(
+                |section| {
+                    section["selected_model_id"] = json!("after");
+                    Ok(())
+                },
+                |_| Err(io::Error::other("freeze failed after earlier saved work")),
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(&store.path).unwrap(), original);
+            if let Some(before) = original_profile {
+                assert_eq!(fs::read(&profile).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn modelscope_freeze_configuration_backup_failure_stops_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        atomic_json(
+            &store.path,
+            &json!({"models":[],"active_model_source":"standard","modelscope":{}}),
+        )
+        .unwrap();
+        let before = fs::read(&store.path).unwrap();
+        fs::write(
+            store.path.parent().unwrap().join("backups"),
+            b"block backup",
+        )
+        .unwrap();
+        assert!(
+            store
+                .activate_modelscope(
+                    |section| {
+                        section["selected_model_id"] = json!("new");
+                        Ok(())
+                    },
+                    |_| panic!("backup must precede preparation")
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+    }
+
+    #[test]
+    fn modelscope_freeze_split_write_error_reports_provider_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        let profile = store
+            .path
+            .parent()
+            .unwrap()
+            .join("Providers")
+            .join("modelscope.json");
+        atomic_json(
+            &profile,
+            &json!({"provider_id":"modelscope","chat":{"selected_model_id":"before"}}),
+        )
+        .unwrap();
+        atomic_json(
+            &store.path,
+            &json!({"active_model_source":"standard","models":[],
+                "provider_files":{"modelscope":"modelscope.json"}}),
+        )
+        .unwrap();
+        let original = fs::read(&store.path).unwrap();
+        let original_profile = fs::read(&profile).unwrap();
+        fs::write(profile.parent().unwrap().join("backups"), b"block backup").unwrap();
+        let error = store
+            .activate_modelscope(
+                |section| {
+                    section["selected_model_id"] = json!("after");
+                    Ok(())
+                },
+                |_| Ok(3),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("freezing 3 conversations"), "{error}");
+        assert!(error.contains(&profile.display().to_string()), "{error}");
+        assert!(error.contains(&store.path.display().to_string()), "{error}");
+        assert_eq!(fs::read(&store.path).unwrap(), original);
+        assert_eq!(fs::read(&profile).unwrap(), original_profile);
+    }
 
     #[test]
     fn split_inventory_recovers_its_index_until_the_main_file_is_committed() {

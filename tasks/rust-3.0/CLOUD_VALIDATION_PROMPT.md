@@ -6,7 +6,11 @@
 
 先读取仓库的适用指令和 `tasks/rust-3.0/plan.md`、`phase1.md`、`phase0B.md`、`UNVERIFIED.md`、`progress.md`。固定当前 `main` 的提交 SHA、Rust/Cargo 版本、系统、CPU、内存、缓存策略和输入摘要。实施状态以源码和实际运行结果为准；发现尚未实现的功能，列为未实现，不用占位响应验收，也不因缺实现而降低题集或门槛。
 
-当前新增实现包括模式与 Writer 原文、MCP／OAuth／LSP、通用插件管理、Auto Check 及普通会话压缩。优先在你实际构建的同一个程序上执行 `rust-modes-smoke.mjs`、`rust-mcp-sdk-smoke.mjs`、`rust-approval-smoke.mjs` 和 `rust-compaction-smoke.mjs`，命令形式为 `node scripts/verification/<脚本名> <实际Rust程序路径> <项目内证据目录>`。MCP／OAuth／LSP 的库夹具包装脚本只接受证据目录，按 [原生记录](native-mcp-notes.md) 的命令执行，不能将其当作 CLI 脚本传入二进制路径。真实服务、模型、浏览器及完整产品范围以逐行 [未验证清单](UNVERIFIED.md) 为准。
+当前新增实现包括模式与 Writer 原文、MCP／OAuth／LSP、通用插件管理、Auto Check、手动上下文检查点恢复、旧会话默认模型固化及会话生命周期。优先在你实际构建的同一个程序上执行 `rust-modes-smoke.mjs`、`rust-mcp-sdk-smoke.mjs`、`rust-approval-smoke.mjs`、`rust-compaction-smoke.mjs`、`rust-context-management-smoke.mjs`、`rust-modelscope-smoke.mjs` 和 `rust-transcript-smoke.mjs`，命令形式为 `node scripts/verification/<脚本名> <实际Rust程序路径> <项目内证据目录>`；modes 增加 `--terminal` 执行原生终端路径。MCP／OAuth／LSP 的库夹具包装脚本只接受证据目录，按 [原生记录](native-mcp-notes.md) 的命令执行，不能将其当作 CLI 脚本传入二进制路径。真实服务、模型、浏览器及完整产品范围以逐行 [未验证清单](UNVERIFIED.md) 为准。
+
+本机 2026-11-28 的 AA91 内核记录见 [续接证据](continuation-20261128.md)：222 passed／3 ignored，ModelScope 12 组、手动上下文 9 组、压缩 13 组、生命周期 5 组、Writer 16 组、滚动终端 19 组和 connectors 6 组通过。必须按当前来源重新构建后独立验证，不能沿用这些成绩声明完整验收。connectors 原受限运行在 Windows vault error 5 失败，scoped 正常权限复验已通过，旧失败保留；真实 OAuth 浏览器登录和待完成授权的 TUI 取消仍未验。D 盘候选因 GPU 子进程失败在 CDP 前退出，正常权限加 --disable-gpu 仍失败，G 盘克隆安全余量不足。不得绕过权限、删除无关文件或跳过凭据步骤使其通过。单份被 Defender 阻止的既有技能文档未读取／恢复／复制，948 项候选不等于原 949 项完整资产验收。附件 helper 尚未接入和编译；freshSession、NVIDIA 视频及 MCP 图片／音频 Provider parts 继续逐项检查，未实现项明确保留。
+
+2026-11-28 续接：主计划已新增 Writer→旧会话 ModelScope 固化→上下文检查点恢复→会话 fork／rewind／export／历史→附件与多模态续接→AiO 原生桌面的实施顺序。按当前源码区分待实现与已完成，不以本段宣布验收通过。ModelScope 已确认沿用现有配置层级固化缺快照旧会话：项目默认仅本项目；应用默认包括同一 appRoot 下继承默认的项目及 AiO，跳过独立项目配置和已有快照，包含归档及尚未导入旧 JSON，排除删除会话。检查备份、修订和配置历史、原文及排序时间保留、幂等及失败不改默认；实际请求与重启验证当前／新会话走 ModelScope、旧会话保留启用前模型。Writer connectors TUI 必须走完确认、取消、信任、vault 和 OAuth 取消；渲染屏幕匹配不能弱化原始流敏感信息检查。构建、SDK、PTY、Electron 与包内核对同一二进制摘要。当前核心发布工作流只构建候选，不自动发布 Release；插件 main push 只构建，main 手动触发才发布。完整发布及原有四平台门槛继续保留，本轮不新增长时基准或扩展评分。
 
 按以下顺序工作：
 

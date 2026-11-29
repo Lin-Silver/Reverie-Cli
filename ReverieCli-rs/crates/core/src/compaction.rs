@@ -366,6 +366,7 @@ pub enum CompactionOutcome {
 pub enum SummaryOrigin {
     Model,
     DeterministicFallback,
+    Manual,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -508,6 +509,73 @@ fn recent_start(messages: &[Value], keep: usize) -> usize {
     start
 }
 
+/// Prepare an explicit local history view; raw transcript rows are never removed.
+pub fn prepare_manual(
+    snapshot: &ContextSnapshot,
+    checkpoint: &ContextCheckpoint,
+    keep: usize,
+    summary: &str,
+) -> Result<Option<PreparedContext>> {
+    if keep == 0 || snapshot.source != checkpoint.source {
+        return Err("A positive history window and its matching checkpoint are required.".into());
+    }
+    let messages = snapshot.messages();
+    if has_open_tool_group(&messages) {
+        return Err("Context management must wait for the complete tool group.".into());
+    }
+    let mut prefix = Vec::new();
+    let mut other = Vec::new();
+    for entry in &snapshot.active {
+        if role(&entry.message) == "system" {
+            if memory_text(&entry.message).is_none() && entry.message["segment_boundary"] != true {
+                prefix.push(entry);
+            }
+        } else {
+            other.push(entry);
+        }
+    }
+    let others = other
+        .iter()
+        .map(|entry| entry.message.clone())
+        .collect::<Vec<_>>();
+    let start = recent_start(&others, keep);
+    let tail = &other[start..];
+    let removed = messages.len().saturating_sub(prefix.len() + tail.len());
+    if removed == 0 {
+        return Ok(None);
+    }
+    let summary = format!(
+        "{MEMORY_HEADER}\n{}\n\nManaged history view: {removed} older messages omitted; original transcript retained. Checkpoint: {} (SHA-256 {}).\n{MEMORY_END}",
+        summary.trim(),
+        checkpoint
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        checkpoint.sha256,
+    );
+    let mut after = prefix
+        .iter()
+        .map(|entry| entry.message.clone())
+        .collect::<Vec<_>>();
+    after.push(json!({"role":"system","content":summary}));
+    after.extend(tail.iter().map(|entry| entry.message.clone()));
+    Ok(Some(PreparedContext {
+        source: snapshot.source.clone(),
+        kind: CompactionKind::Compression,
+        checkpoint: checkpoint.clone(),
+        summary,
+        retained_prefix_sequences: prefix.iter().map(|entry| entry.sequence).collect(),
+        retained_tail_sequences: tail.iter().map(|entry| entry.sequence).collect(),
+        origin: SummaryOrigin::Manual,
+        fallback_reason: None,
+        model_identity: json!({"source":"explicit_context_management"}),
+        handoff: None,
+        usage_before: count_messages(&messages),
+        usage_after: count_messages(&after),
+    }))
+}
+
 /// Freeze a two-message, no-tools summary request against a consistent saved source.
 pub fn prepare(
     snapshot: &ContextSnapshot,
@@ -549,12 +617,12 @@ pub fn prepare(
         .unwrap_or_default();
     let (tail, older, transcript) = match kind {
         CompactionKind::Compression => {
-            if others.len() < 8 && memory.is_empty() {
+            if others.len() < 8 && memory.is_empty() && options.keep_last_messages.is_none() {
                 return Ok(None);
             }
             let keep = options
                 .keep_last_messages
-                .map(|keep| keep.clamp(4, 20))
+                .map(|keep| keep.max(1))
                 .unwrap_or(if others.len() < 18 { 6 } else { 8 });
             let start = recent_start(&others, keep);
             if start == 0 {
@@ -760,6 +828,7 @@ pub fn complete(
         .unwrap_or("checkpoint");
     let source_label = match origin {
         SummaryOrigin::Model => "model-authored summary",
+        SummaryOrigin::Manual => "explicit local history view",
         SummaryOrigin::DeterministicFallback => {
             "deterministic local fallback; not a successful model summary"
         }
@@ -1640,6 +1709,43 @@ mod tests {
         .unwrap()
         .unwrap();
         (directory, store, snapshot, request)
+    }
+
+    #[test]
+    fn manual_projection_preserves_complete_groups_and_original_rows() {
+        let (_directory, mut store, snapshot, request) = request(CompactionKind::Compression);
+        let before = store.page(&snapshot.source.session_id, None, 200).unwrap();
+        let prepared = prepare_manual(&snapshot, &request.checkpoint, 2, "Explicit summary 😀")
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.origin, SummaryOrigin::Manual);
+        assert!(prepared.summary.contains("Explicit summary 😀"));
+        assert_eq!(prepared.retained_tail_sequences.len(), 3);
+        assert_eq!(
+            prepared.retained_tail_sequences.last(),
+            snapshot.active.last().map(|entry| &entry.sequence)
+        );
+        assert_eq!(
+            store
+                .page(&snapshot.source.session_id, None, 200)
+                .unwrap()
+                .messages,
+            before.messages
+        );
+        assert!(
+            prepare_manual(
+                &snapshot,
+                &request.checkpoint,
+                snapshot.active.len(),
+                "same"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(prepare_manual(&snapshot, &request.checkpoint, 0, "bad").is_err());
+        let mut open = snapshot.clone();
+        open.active.last_mut().unwrap().message = json!({"role":"assistant","content":null,"tool_calls":[{"id":"unfinished","function":{"name":"read_file","arguments":"{}"}}]});
+        assert!(prepare_manual(&open, &request.checkpoint, 1, "bad").is_err());
     }
 
     #[test]

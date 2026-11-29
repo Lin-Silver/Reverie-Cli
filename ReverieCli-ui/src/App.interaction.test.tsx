@@ -1334,10 +1334,12 @@ describe("desktop GUI interactions", () => {
     vi.useRealTimers();
   });
 
-  it.each([false, true])("shows an intentional stop neutrally and clears stopping controls (transport rejection: %s)", async (rejected) => {
-    const { request, releasePrompt } = installDesktopApi({ gatePrompt: true });
+  it.each([
+    "Error processing message: Run stopped by user; check completed actions before continuing.",
+    "Run cancelled.",
+  ].flatMap(detail => [false, true].map(rejected => ({ detail, rejected }))))("shows an intentional stop neutrally and clears stopping controls ($detail; transport rejection: $rejected)", async ({ detail, rejected }) => {
+    const { request, releasePrompt, emitCoreEvent } = installDesktopApi({ gatePrompt: true });
     const original = request.getMockImplementation()!;
-    const detail = "Error processing message: Run stopped by user; check completed actions before continuing.";
     request.mockImplementation(async (action, payload) => {
       const response = await original(action, payload);
       if (action !== "runPrompt") return response;
@@ -1349,12 +1351,18 @@ describe("desktop GUI interactions", () => {
     render(<App />);
     const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
     await user.type(composer, "stop this turn{Enter}");
+    await act(async () => {
+      emitCoreEvent({ type: "assistant.delta", text: "Partial before stop" });
+      await new Promise(resolve => setTimeout(resolve, 80));
+    });
     await user.click(screen.getByRole("button", { name: "停止" }));
     expect(await screen.findByText("正在停止，等待当前操作结束")).toBeTruthy();
     await act(async () => releasePrompt());
     expect(await screen.findByText("已停止")).toBeTruthy();
     expect(screen.queryByText("正在停止，等待当前操作结束")).toBeNull();
     expect(screen.queryByText("本轮出错")).toBeNull();
+    expect(screen.queryByText("失败")).toBeNull();
+    expect(screen.getByText("Partial before stop")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "强制停止" })).toBeNull();
     expect((composer as HTMLTextAreaElement).disabled).toBe(false);
   });

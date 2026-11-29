@@ -8,6 +8,7 @@ mod models;
 mod plugins;
 mod screen;
 mod skills;
+mod writer;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use input::{Input, display_text};
@@ -318,6 +319,12 @@ impl Tui {
         Ok(())
     }
     async fn command(&mut self, text: &str) -> Result<()> {
+        if let Some(args) = text
+            .strip_prefix("/wstyle")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return self.wstyle(args.trim()).await;
+        }
         if let Some(focus) = text
             .strip_prefix("/compact")
             .filter(|rest| rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
@@ -328,7 +335,8 @@ impl Tui {
         match args.first().map(String::as_str) {
             Some("/quit" | "/exit" | "/q") => { self.stop().await?; self.quitting = true; }
             Some("/stop" | "/cancel") => self.stop().await?,
-            Some("/help" | "/h") => self.screen.print("/model [id] · /model add <id> <base_url> [api_key_env] [--provider <transport>]\n/model delete <number> · /model remove <number>\nTransports: openai-chat (default), openai-responses, anthropic, gemini\n/modelscope [status | key | activate | model [id [reasoning]] | key-env <name> | endpoint [URL] | refresh]\n/session new [name] · /sessions · /settings\n/permission strict|normal|auto|full_access · /permission fallback wait|deny · /context index · /context usage · /compact [focus] · /resume\n/skills help · /markets help · /plugins help · /mcp help · /connectors help · /stop · /quit\nEnter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Paste never submits.\nArrow keys edit; Up/Down recalls prompts on one line. Native terminal scrollback and copy remain available.")?,
+            Some("/help" | "/h") => self.screen.print("/model [id] · /model add <id> <base_url> [api_key_env] [--provider <transport>]\n/model delete <number> · /model remove <number>\nTransports: openai-chat (default), openai-responses, anthropic, gemini\n/modelscope [status | key | activate | model [id [reasoning]] | key-env <name> | endpoint [URL] | refresh]\n/session new [name] · /sessions · /settings\n/mode [reverie | atlas | writer] · /wstyle help\n/permission strict|normal|auto|full_access · /permission fallback wait|deny · /context index · /context usage · /compact [focus] · /resume\n/skills help · /markets help · /plugins help · /mcp help · /connectors help · /stop · /quit\nEnter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Paste never submits.\nArrow keys edit; Up/Down recalls prompts on one line. Native terminal scrollback and copy remain available.")?,
+            Some("/mode") => self.mode_command(&args[1..]).await?,
             Some("/resume") => {
                 if args.len() != 1 { return Err("Use /resume without replacement prompt text.".into()); }
                 self.start_resume()?;
@@ -733,12 +741,17 @@ impl Tui {
                 }
                 self.active_owner = None;
                 self.screen.flush(&mut self.pending)?;
-                if let Some(panel) = self.panel.take() {
+                if let Some(panel) = self
+                    .panel
+                    .take_if(|p| matches!(p.kind, PanelKind::Approval | PanelKind::Question))
+                {
                     self.input = panel.draft;
                 }
                 if reply.kind == "error" {
                     self.screen
                         .print(reply.fields["error"].as_str().unwrap_or("Run failed."))?;
+                } else if reply.kind == "wstyle.result" {
+                    self.print_wstyle(&reply)?;
                 } else if reply.fields["result"]["success"] != true {
                     self.screen.print(
                         reply.fields["result"]["error"]

@@ -14,6 +14,13 @@ pub(super) struct RunOwner {
 }
 
 impl RunOwner {
+    pub(super) fn new(project: PathBuf, session: String, id: String) -> Self {
+        Self {
+            project,
+            session,
+            id,
+        }
+    }
     pub(super) fn payload(&self) -> Value {
         json!({"projectRoot":self.project,"sessionId":self.session,"runId":self.id})
     }
@@ -38,15 +45,15 @@ impl Tui {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        Ok(RunOwner {
-            project: self.host.project_root()?,
-            session: self.session.clone(),
-            id: format!(
+        Ok(RunOwner::new(
+            self.host.project_root()?,
+            self.session.clone(),
+            format!(
                 "terminal-{kind}-{}-{timestamp}-{}",
                 std::process::id(),
                 NEXT_RUN.fetch_add(1, Ordering::Relaxed)
             ),
-        })
+        ))
     }
     pub(super) fn start_compaction(&mut self, focus: &str) -> Result<()> {
         if self.active.is_some() || self.background.is_some() {

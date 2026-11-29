@@ -3,10 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import {createRequire} from 'node:module';
+import {stripVTControlCharacters} from 'node:util';
 import {startBridge} from './rust-bridge-client.mjs';
 
-const executable = path.resolve(process.argv[2] || `ReverieCli-rs/target/release/reverie${process.platform === 'win32' ? '.exe' : ''}`);
-const directory = path.resolve(process.argv[3] || '.runtime/rust-3.0/modes-smoke');
+const [binary, destination] = process.argv.slice(2).filter(arg => arg !== '--terminal');
+const executable = path.resolve(binary || `ReverieCli-rs/target/release/reverie${process.platform === 'win32' ? '.exe' : ''}`);
+const directory = path.resolve(destination || '.runtime/rust-3.0/modes-smoke');
 fs.mkdirSync(directory, {recursive: true});
 const root = fs.mkdtempSync(path.join(directory, 'case-'));
 const project = path.join(root, '工作区');
@@ -16,20 +19,24 @@ fs.mkdirSync(path.join(project, 'artifacts'), {recursive: true});
 fs.writeFileSync(path.join(project, 'artifacts/Master Document.md'), '# Design\n\nConcrete fixture requirements and implementation design.\n');
 fs.writeFileSync(path.join(project, 'artifacts/proof.json'), '{"fixture":true}\n');
 const checks = [];
+let report;
 let bridge;
 let serverFailure;
 let call = 0;
 let modelPhase = 'tools';
 let modelCalls = 0;
 let pendingModel;
+let releaseReview;
 const extractionBody = '# 可调原则\n\n选择与场景目标有关的细节，用角色主动做出的决定推动变化。保留项目确定的事实、视角和限制。根据叙述任务调整长短句，不用固定句式模拟某位作者的独特语言。示例须重新创作，不复制样本角色、地名或可识别的语句。为行动建立原因和结果，并用具体的感知与反应体现情绪。安静的场景可以保留停顿，不强行加上悬念。复核每处重复是否改变意义；删去没有新信息的解释，允许有意识的回收。局限：少量片段不能代表完整作品、普遍规律或任何作者的全部风格。';
 process.env.NO_PROXY = [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
 const server = http.createServer(async (request, response) => {
   try {
-    assert.equal(request.url, '/v1/chat/completions');
     let bytes = '';
     for await (const chunk of request) bytes += chunk;
     const body = JSON.parse(bytes);
+    const scopedReview = modelPhase === 'wstyle-review-panel';
+    assert.equal(request.url, scopedReview ? '/writer/v1/chat/completions' : '/v1/chat/completions');
+    assert.equal(body.model, scopedReview ? 'terminal-writer' : 'fixture-model');
     modelCalls++;
     assert.equal(body.stream, false);
     const last = body.messages.at(-1);
@@ -56,6 +63,7 @@ const server = http.createServer(async (request, response) => {
       }
       message = modelPhase === 'wstyle-review-tool' ? {role: 'assistant', content: null,
         tool_calls: [{id: 'forbidden-wstyle-tool', type: 'function', function: {name: 'create_file', arguments: JSON.stringify({path: 'forbidden-wstyle.txt', content: 'must not execute'})}}]} : {role: 'assistant', content: JSON.stringify(content)};
+      if (modelPhase === 'wstyle-review-panel') await new Promise(resolve => {releaseReview = resolve;});
     } else if (modelPhase.startsWith('aio')) {
       assert(!body.tools?.length, 'AiO judgments must have no execution tools');
       assert(body.messages[0].content.includes('No tools are available'));
@@ -149,6 +157,121 @@ async function judgment(event, phase = 'aio') {
   modelPhase = phase;
   try {return await aio('aioDecision', {observation: {event_id: event, type: 'fixture'}, workspaces: [project], urgent: true});}
   finally {modelPhase = 'tools';}
+}
+async function writerTerminal(writer, otherSession, sample) {
+  const added = await request('addStandardModel', {model: {model: 'terminal-writer', provider: 'openai-chat',
+    base_url: `http://127.0.0.1:${server.address().port}/writer/v1`, api_key: 'FIXTURE_SECRET'}}, 'standard-model.updated');
+  await request('selectModel', {sessionId: writer, source: 'standard', modelId: 'terminal-writer', profileId: added.profile_id}, 'model.selected');
+  const require = createRequire(import.meta.url);
+  const pty = require(path.resolve('ReverieCli-ui/node_modules/node-pty'));
+  const {Terminal} = require(path.resolve('ReverieCli-ui/node_modules/@xterm/headless'));
+  const display = new Terminal({allowProposedApi: true, cols: 120, rows: 40, scrollback: 2000});
+  const terminal = pty.spawn(executable, ['--project', project, '--session', writer, '--no-index'], {
+    name: 'xterm-256color', cols: display.cols, rows: display.rows, cwd: project,
+    env: {...process.env, REVERIE_APP_ROOT: appRoot},
+  });
+  let output = '', exit;
+  const replies = display.onData(bytes => terminal.write(bytes));
+  terminal.onData(bytes => {output += bytes; display.write(bytes);});
+  terminal.onExit(event => {exit = event;});
+  const since = offset => stripVTControlCharacters(output.slice(offset));
+  function viewport() {
+    const buffer = display.buffer.active;
+    return Array.from({length: display.rows}, (_, i) =>
+      buffer.getLine(buffer.viewportY + i)?.translateToString(true) ?? '').join('\n');
+  }
+  const config = async id => (await request('getConversationConfig', {sessionId: id}, 'conversation.config')).configuration;
+  async function send(command, expected) {
+    const offset = output.length;
+    terminal.write(command + '\r');
+    if (expected) await until(() => since(offset).includes(expected) || viewport().includes(expected), command + ' -> ' + expected);
+  }
+  const reviews = path.join(project, 'novels/native-story/reviews/chapter-0001');
+  const extracts = path.join(project, '.reverie/wstyle-extractions');
+  const sampleDir = path.join(project, 'chapter samples');
+  const sampleFile = path.join(sampleDir, 'original fragment.txt');
+  fs.mkdirSync(sampleDir);
+  fs.writeFileSync(sampleFile, sample);
+  const extract = id => `/wstyle extract ${id} --sample "${path.relative(project, sampleFile)}" --source-note "Terminal sample"`;
+  try {
+    await until(() => since(0).includes('Use /help for commands'), 'Writer terminal startup');
+    const otherConfig = await config(otherSession);
+    const before = modelCalls;
+    await send('/mode', 'Conversation mode: reverie');
+    await send('/wstyle list', '/wstyle is available only in Writer mode.');
+    await send('/mode writer', 'Conversation mode: writer');
+    assert.equal((await config(writer)).settings.mode, 'writer');
+    await send('/wstyle list', 'isekai-subversion-comedy');
+    await send('/wstyle show delicate-prose', '(delicate-prose)');
+    await send('/wstyle use delicate-prose --novel native-story', 'next_model_request');
+    await send('/wstyle', 'novel:native-story');
+    assert.equal(modelCalls, before);
+    assert.equal((await request('getSession', {sessionId: writer}, 'session')).session.metadata.writer_project.novel_id, 'native-story');
+    passed('Terminal mode switch, offline WStyle list/body/selection and current novel binding use no provider calls');
+
+    modelPhase = 'wstyle-review-panel';
+    const oldReviews = new Set(fs.readdirSync(reviews));
+    await send('/wstyle review --chapter 1');
+    await until(() => releaseReview, 'pending terminal review');
+    await send('/model', 'Choose model');
+    const resumeAt = output.length;
+    releaseReview();
+    await until(() => since(resumeAt).includes('编辑建议') || viewport().includes('编辑建议'), 'review printed while choosing a model');
+    await until(() => viewport().includes('Choose model') && viewport().includes('编辑建议'), 'open model chooser after the review');
+    terminal.write('\r');
+    await until(() => !viewport().includes('Choose model'), 'confirmed original model after the review');
+    assert.equal((await config(writer)).model_ref.profile_id, 'fixture-model');
+    const [review] = fs.readdirSync(reviews).filter(dir => !oldReviews.has(dir));
+    const report = JSON.parse(fs.readFileSync(path.join(reviews, review, 'report.json')));
+    assert.equal(report.model_review.issues[0].quote, '0 她拿着行李走向河岸，并且作出自己的选择。');
+    modelPhase = 'wstyle-extract';
+    await send(extract('terminal-sample-card'), '"enabled": false');
+    const diskCard = fs.readFileSync(path.join(appRoot, '.reverie/wstyles/terminal-sample-card.md'), 'utf8');
+    const metadata = JSON.parse(diskCard.split('---')[1]);
+    assert.equal(metadata.extraction.samples[0].file_sha256, crypto.createHash('sha256').update(sample).digest('hex'));
+    assert.equal(metadata.extraction.source_note, 'Terminal sample');
+    assert.equal(modelCalls, before + 2);
+    passed('Terminal review used the session model and saved its exact chapter quotation; the open model chooser selected the provider for extraction from a quoted path with spaces');
+
+    for (const [command, cancel, folder] of [
+      ['/wstyle review --chapter 1', '/stop\r', reviews],
+      [extract('cancelled-terminal-card'), '\x03', extracts],
+    ]) {
+      modelPhase = 'wstyle-cancel';
+      pendingModel = undefined;
+      const dirs = new Set(fs.readdirSync(folder));
+      await send(command);
+      await until(() => pendingModel, 'pending terminal WStyle HTTP request');
+      await send('/new would-switch', 'Stop the active run before switching conversations.');
+      terminal.write('\x15'); // Clear the rejected command restored to the input line.
+      const offset = output.length;
+      terminal.write(cancel);
+      await until(() => pendingModel.response.destroyed && (since(offset).includes('Sources and diagnostics') || viewport().includes('Sources and diagnostics')), 'cancelled terminal WStyle request');
+      const created = fs.readdirSync(folder).filter(dir => !dirs.has(dir));
+      assert.equal(created.length, 1);
+      assert(fs.existsSync(path.join(folder, created[0], 'failure.json')));
+      assert(!fs.existsSync(path.join(folder, created[0], 'result.json')));
+      assert(!fs.existsSync(path.join(folder, created[0], 'report.json')));
+    }
+    assert(!fs.existsSync(path.join(appRoot, '.reverie/wstyles/cancelled-terminal-card.md')));
+    assert.equal(fs.readFileSync(sampleFile, 'utf8'), sample);
+    assert.equal(modelCalls, before + 4);
+    assert.deepEqual(await config(otherSession), otherConfig);
+    assert.equal((await request('getWorkspaceConfig', {}, 'workspace.config')).workspace.mode, 'reverie');
+    assert(!(await request('listSessions', {}, 'sessions')).sessions.items.some(item => item.name === 'would-switch'));
+    await send('/mode', 'Conversation mode: writer');
+    await send('/quit');
+    await until(() => exit, 'normal Writer terminal exit');
+    assert.equal(exit.exitCode, 0);
+    passed('Terminal /stop and Ctrl+C closed two in-flight provider connections, retained diagnostics and preserved session ownership');
+  } finally {
+    releaseReview?.();
+    modelPhase = 'tools';
+    replies.dispose();
+    if (!exit) terminal.kill();
+    fs.writeFileSync(path.join(root, 'writer-terminal.txt'), output);
+    display.dispose();
+  }
 }
 try {
   await start();
@@ -265,6 +388,11 @@ try {
   assert.deepEqual(fs.readFileSync(stockCard), stockBytes);
   assert.equal((await wstyle(writer, 'current')).success, true);
   passed('WStyle actual cancellation and active-run isolation release the Provider connection and preserve full source bytes');
+  if (process.argv.includes('--terminal')) {
+    await writerTerminal(await session('reverie'), atlas, sample);
+    assert.deepEqual(fs.readFileSync(chapterPath), chapterBytes);
+    assert.deepEqual(fs.readFileSync(readerPath), readerBytes);
+  }
   assert.equal((await aio('aioState', {}, 'aio.state')).aio.enabled, false);
   assert.equal((await aio('aioControl', {enable: true}, 'aio.state')).aio.enabled, true);
   assert.equal((await aio('getSession', {sessionId: 'aio-mainline'}, 'session')).session.metadata.assistant_id, 'aio');
@@ -372,10 +500,8 @@ try {
   assert.equal((await request('runPrompt', {sessionId: atlas, mode: 'ant', prompt: 'retired', noIndex: true})).type, 'error');
   passed('Retired mode fails explicitly');
   if (serverFailure) throw serverFailure;
-  const report = {status: 'passed', executable, sha256: crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex'),
+  report = {status: 'passed', executable, sha256: crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex'),
     root, checks, model_calls: modelCalls, model: 'loopback protocol fixture', limitations: ['Fixture model verifies native tool execution and persistence; real model workflow quality is unverified.', 'Native desktop observation/execution, foreground actions and prolonged AiO endurance are unverified.']};
-  fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-  console.log(JSON.stringify(report));
 } catch (error) {
   fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify({status: 'failed', checks, error: String(error)}, null, 2) + '\n');
   throw error;
@@ -384,3 +510,7 @@ try {
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
 }
+fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+console.log(JSON.stringify(report));
+// ConPTY's reader worker can outlive the verified terminal and SDK processes.
+if (process.platform === 'win32' && process.argv.includes('--terminal')) process.exit(0);

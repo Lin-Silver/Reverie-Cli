@@ -1,6 +1,6 @@
 # WStyle Cards 使用指南
 
-WStyle（Writer Style）把文笔、叙事、人物、关系和类型机制保存为可组合的 Markdown Cards。`/wstyle` 是 Writer 模式的原生命令：终端与 Desktop 使用同一 Python 实现，选择结果会进入下一轮实际模型请求的 System Prompt。普通正文练习、原生小说章节和中断续写都使用当前有效组合。
+WStyle（Writer Style）把文笔、叙事、人物、关系和类型机制保存为可组合的 Markdown Cards。Reverie 3.0 的终端和桌面通过 Rust 内核的 `wstyleCommand` 执行这些操作。选择结果会进入下一轮实际模型请求的 System Prompt。普通正文练习、原生小说章节和中断续写都使用当前有效组合。
 
 WStyle 管理完全离线。正文生成使用当前模型；只有明确执行 `review` 或 `extract` 才额外调用模型。文学效果取决于模型、故事、上下文与编辑，软件不会把字数或关键词统计当作作品质量评分。
 
@@ -12,6 +12,8 @@ WStyle 管理完全离线。正文生成使用当前模型；只有明确执行 
 /wstyle use delicate-prose dual-heroines gl-romance-beats --global
 /wstyle current
 ```
+
+终端中的 `/mode writer` 只切换当前会话，`/mode` 显示其模式。样本路径含空格时用引号括起，例如 `/wstyle extract my-card --sample "samples/first chapter.txt"`。在线审稿或提取期间，按 Ctrl+C 或输入 `/stop` 可取消本次请求。终端会显示诊断目录，原稿和样本保留。
 
 随后提出故事要求，例如：
 
@@ -46,7 +48,7 @@ Cards 位于 `<app_root>/.reverie/wstyles/`。源码运行默认 `app_root` 是�
 | `isekai-subversion-comedy` | genre | 具有因果的信息差、制度限制与反套路喜剧 |
 | `commercial-serial-engagement` | narrative | 开篇期待、情节推进、信息释放和章节回报 |
 
-同名用户文件不会被覆盖。`.bundled.json` 记录已经安装的资源：用户随后删除某张内置 Card，重启或升级不会把它重新装回。恢复已删除资源可从[源码资源目录](../ReverieCli-py/reverie/writer/wstyle_cards/)复制所需文件。安装升级和卸载保留执行目录下的 `.reverie`；备份时仍应同时备份小说原稿、核心配置和 Desktop 草稿存储。
+同名用户文件不会被覆盖。`.bundled.json` 记录已经安装的资源：用户随后删除某张内置 Card，重启或升级不会把它重新装回。恢复已删除资源可从[Rust 内核的风格卡目录](../ReverieCli-rs/resources/wstyle_cards/)复制所需文件。安装升级和卸载保留执行目录下的 `.reverie`；备份时仍应同时备份小说原稿、核心配置和 Desktop 草稿存储。
 
 ## 完整命令
 

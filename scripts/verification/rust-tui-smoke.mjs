@@ -554,6 +554,17 @@ try {
     await wait(() => stripVTControlCharacters(output.slice(restartOffset)).includes('Use /help for commands.')
       && viewportText().includes('Choose a model with /model'), 'restarted terminal reopened the original conversation');
     cursorRepliesEnabled = false;
+    terminal.write('/mode writer\r');
+    await wait(() => viewportText().includes('Conversation mode: writer'), 'enter Writer with a missing saved model');
+    terminal.write('/wstyle list\r');
+    await wait(() => screenText().includes('WStyle cards: 6'), 'offline Writer cards without a model profile');
+    terminal.write('/wstyle extract missing-model-check --sample terminal-context.md\r');
+    await wait(() => viewportText().includes('Saved conversation model profile is unavailable'), 'online Writer command needs a replacement model');
+    terminal.write('/mode reverie\r');
+    await wait(() => viewportText().includes('Conversation mode: reverie'), 'leave Writer while offline');
+    assert.equal(savedRef().profile_id, chosen);
+    assert.equal(requests.length, requestCount);
+    checks.push('A restarted conversation with a deleted profile can enter Writer and list its cards offline; extraction preserves the saved selection and sends zero requests');
     terminal.write('/model\r');
     await wait(() => viewportText().includes('Choose model'), 'replacement picker in the affected conversation');
     terminal.write('\r');

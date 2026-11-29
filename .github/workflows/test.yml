@@ -114,8 +114,6 @@ jobs:
         run: node scripts/verification/rust-skills-smoke.mjs
       - name: Run native market source, cache, Git and cancellation checks
         run: node scripts/verification/rust-markets-smoke.mjs
-      - name: Run native modes, Writer source, WStyle and AiO persistence checks
-        run: node scripts/verification/rust-modes-smoke.mjs
       - name: Run native MCP transport and protocol checks
         run: node scripts/verification/rust-mcp-smoke.mjs
       - name: Run actual MCP SDK, Agent approvals and cancellation checks
@@ -152,6 +150,8 @@ jobs:
         run: npm rebuild node-pty --prefix ReverieCli-ui
       - name: Build Electron bridge
         run: npm run build:main --prefix ReverieCli-ui
+      - name: Run native modes, Writer terminal, WStyle and AiO persistence checks
+        run: node scripts/verification/rust-modes-smoke.mjs --terminal
       - name: Run actual desktop bridge and task recovery checks
         run: node scripts/verification/rust-desktop-bridge-smoke.mjs
       - name: Run actual scrolling terminal and single-prompt checks

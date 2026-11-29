@@ -944,7 +944,8 @@ impl Kernel {
                 Ok(("standard-model.updated", reply))
             }
             "listSettings" => {
-                let config = self.effective_config(payload["sessionId"].as_str())?;
+                let config = self
+                    .session_config(payload["sessionId"].as_str(), models::SelectionUse::State)?;
                 Ok((
                     "settings",
                     json!({"settings":models::settings(&config,&self.config.path,self.workspace_mode)}),
@@ -969,12 +970,17 @@ impl Kernel {
                         key,
                         value,
                     )?;
+                    let config = models::resolve_selection(
+                        &defaults,
+                        &snapshot,
+                        models::SelectionUse::State,
+                    )?;
                     self.session_store()?.update_metadata(
                         id,
                         Map::from_iter([("runtime_config".into(), snapshot)]),
                         page.revision,
                     )?;
-                    self.effective_config(Some(id))?
+                    config
                 } else {
                     self.config
                         .update(|fields| models::assign_setting(fields, key, value))?;

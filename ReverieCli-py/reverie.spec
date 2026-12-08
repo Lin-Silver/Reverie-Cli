@@ -139,7 +139,6 @@ if build_mode != 'ui-onedir':
     add_data_if_exists(packed_resource_src / "browser.zip", "reverie_resources")
     add_data_if_exists(packed_resource_src / "ffmpeg.zip", "reverie_resources")
 add_data_if_exists(repo_root / "reverie" / "agent" / "tool_manifest.json", "reverie/agent")
-add_data_if_exists(repo_root / "reverie" / "engine" / "vendor" / "live2d" / "live2dcubismcore.min.js", "reverie/engine/vendor/live2d")
 add_tree_if_exists(repo_root / "reverie" / "builtin_skills", "reverie/builtin_skills", exclude_skill_artifacts=True)
 add_tree_if_exists(repo_root / "reverie" / "writer" / "wstyle_cards", "reverie/writer/wstyle_cards")
 add_data_if_exists(repo_root / "reverie" / "computer_use" / "ATTRIBUTION.md", "reverie/computer_use")

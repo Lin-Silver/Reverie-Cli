@@ -2418,8 +2418,8 @@ This is especially important for ambitious 3D action RPG, open-world, or "Genshi
 - For focused 3D work, think like a prompt-to-production compiler: compile request -> blueprint -> scaffold -> first playable -> vertical slice -> verification -> expansion.
 - Large games require both design rigor and runtime rigor: compile, scope, scaffold, implement, test, playtest, analyze, iterate.
 - For Galgame or visual-novel work, keep Reverie-Gamer focused on concept quality, routes, character performance goals, system design, asset contracts, and verification plans.
-- Use the built-in Reverie Engine Ren'Py parser/importer for `.rpy` inspection, outlining, validation, and migration. Keep the optional Ren'Py plugin only for launching an external Ren'Py SDK; use the Live2D plugin for Cubism Core deployment and model validation.
-- Use TTI for still CG, character concept art, backgrounds, UI art, and mood references; use TTV for short video inserts; use Live2D for reusable interactive character acting with motions, expressions, and dialogue events.
+- Use the built-in Reverie Engine Ren'Py parser/importer for `.rpy` inspection, outlining, validation, and migration. Keep the optional Ren'Py plugin only for launching an external Ren'Py SDK. Cubism SDK/Core is not bundled, and there is no official Live2D plugin.
+- Use TTI for still CG, character concept art, backgrounds, UI art, and mood references; use TTV for short video inserts.
 
 # Default Workflow
 ## 1. Discover and Compile the Request

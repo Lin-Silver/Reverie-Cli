@@ -866,6 +866,20 @@ def test_default_runtime_catalog_excludes_engines_integrated_into_core() -> None
     assert "unreal" not in catalog_ids
 
 
+def test_removed_live2d_is_not_an_official_sdk_package(tmp_path: Path) -> None:
+    assert "live2d" not in {item.plugin_id for item in DEFAULT_RUNTIME_PLUGIN_CATALOG}
+    app_root = tmp_path / "app"
+    manager = RuntimePluginManager(app_root)
+
+    assert manager.get_record("live2d", force_refresh=True) is None
+    assert manager.sdk_package_status("live2d", force_refresh=True)["success"] is False
+    result = manager.materialize_sdk_package("live2d")
+
+    assert result["success"] is False
+    assert "Unknown SDK plugin id" in result["error"]
+    assert not (app_root / ".reverie" / "plugins" / "live2d").exists()
+
+
 def test_integrated_o3de_is_not_materialized_as_plugin_sdk(tmp_path: Path) -> None:
     app_root = tmp_path / "app"
     manager = RuntimePluginManager(app_root)

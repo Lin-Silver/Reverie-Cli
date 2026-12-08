@@ -15,9 +15,8 @@ Plugins in Reverie CLI are portable software/runtime bundles, not another user-f
 
 ## Official Plugins
 
-There are four official Reverie runtime plugins: Blender, Game Models, Ren'Py
-and Live2D. The optional glTF Validator catalog entry and retained legacy engine
-executables are separate from these four plugin sources.
+There are three official Reverie runtime plugins: Blender, Game Models, and Ren'Py. The optional glTF Validator catalog entry and retained legacy engine
+executables are separate from these three plugin sources.
 
 - `plugins/blender/`
   Official Blender Portable plugin. Its packaged `reverie-blender.exe` embeds `blender-5.1.1-windows-x64.zip`, can unpack it on demand with `rc_blender_ensure_runtime` or `/plugins deploy blender`, and can clone MMD Tools into its plugin-local `addons/` folder for PMD/PMX/VMD/VPD import workflows. Enabling the plugin also registers its bundled RuiC Card Skill for source-preserving browser/OBS 2D avatars, layered illustration/cards and reference-guided humanoid authoring.
@@ -25,12 +24,10 @@ executables are separate from these four plugin sources.
   Game auxiliary model depot manager for plugin-local Python venvs, HuggingFace model snapshots/caches, 8GB-VRAM deployment planning, selectable model profiles, and guarded heavy-model downloads.
 - `plugins/renpy/`
   Optional external Ren'Py SDK manager for native lint, compile, and distribution. Reverie Engine owns `.rpy` inspection, outlining, validation, and migration.
-- `plugins/live2d/`
-  Live2D/Cubism plugin for extracting Cubism Core from the user's Cubism SDK zip, checking Live2D project manifests, and guiding interactive dynamic CG workflows.
 
 ## Plugin Release
 
-Compiled official plugins use the dedicated `plugins-latest` GitHub Release, separate from the core/desktop Release. Changes under `plugins/` or the shared plugin protocol trigger the plugin workflow, which rebuilds all four official Windows x64 executables, validates their `-RC` handshakes, and prepares `plugins-manifest.json`. Every `main` push also refreshes the separate core/desktop prerelease. Ren'Py and Live2D now have compiled plugin build entries; their external SDK/Core payloads are still installed on demand.
+Compiled official plugins use the dedicated `plugins-latest` GitHub Release, separate from the core/desktop Release. Changes under `plugins/` or the shared plugin protocol trigger the plugin workflow, which rebuilds all three official Windows x64 executables, validates their `-RC` handshakes, and prepares `plugins-manifest.json`. Every `main` push also refreshes the separate core/desktop prerelease. The Ren'Py plugin has a compiled build entry; its external SDK is installed on demand. Live2D/Cubism is no longer distributed as an official plugin, and Cubism SDK/Core files are not bundled.
 
 ## Fixed Protocol
 
@@ -78,6 +75,5 @@ Model snapshots, caches, and virtual environments must stay inside `dist/.reveri
 Reverie-Gamer should propose creative direction, routes, systems, asset contracts, and verification plans. Specialized visual-novel execution belongs in plugins:
 
 1. Use the built-in `reverie_engine` tool for Ren'Py inspection, outlining, parser validation, import, and migration. Install `plugins/renpy/` only when native SDK lint, compile, or distribution is required.
-2. Build or install `plugins/live2d/` when a Galgame needs Cubism Core, `.model3.json` dependency validation, model staging, motion/expression/lip-sync planning, or MCP-style character control.
-3. Keep Cubism SDK files, Ren'Py runtime artifacts, generated MCP helpers, and engine-specific docs under `dist/.reverie/plugins/<plugin-id>/`.
-4. Use built-in TTI/TTV tools for still CG, backgrounds, mood images, and short video inserts; use Live2D for reusable interactive character performance.
+2. Keep Ren'Py runtime artifacts, generated MCP helpers, and engine-specific docs under `dist/.reverie/plugins/<plugin-id>/`.
+3. Use built-in TTI/TTV tools for still CG, backgrounds, mood images, and short video inserts.

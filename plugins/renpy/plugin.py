@@ -269,7 +269,7 @@ def _guidance(_payload: dict[str, Any]) -> dict[str, Any]:
         "Keep Reverie-Gamer focused on route quality, scenario intent, asset contracts, and verification evidence.",
         "Use this plugin for Ren'Py labels, menus, screens, transforms, lint, compile, and distribution workflows.",
         "Use Ren'Py CLI actions from the plugin runtime when installed: lint before packaging, compile before distribution, and keep output under plugin/project folders.",
-        "For dynamic CG, Ren'Py can coordinate Live2D motions and expressions, but Cubism Core/model validation belongs to the Live2D plugin.",
+        "For dynamic CG, Ren'Py can coordinate Live2D motions and expressions, but Reverie does not distribute a Live2D plugin or Cubism SDK/Core.",
     ]
     return {
         "success": True,
@@ -457,7 +457,7 @@ def _build_handshake() -> dict[str, Any]:
                     "Start by using `reverie_engine` to outline routes, labels, character aliases, CG/background requirements, "
                     "Live2D/static sprite needs, audio cues, persistent variables, and save data. When a plugin-local runtime is "
                     "installed, run `rc_renpy_lint` before claiming script correctness, `rc_renpy_compile` before packaging, and "
-                    "`rc_renpy_distribute` for release builds. Coordinate Live2D model checks through the Live2D plugin."
+                    "`rc_renpy_distribute` for release builds. Cubism SDK/Core is not bundled with Reverie."
                 ),
                 "metadata": {"repository": RENPY_REPOSITORY, "cli_docs": RENPY_CLI_DOCS, "live2d_docs": RENPY_LIVE2D_DOCS},
             }

@@ -28,7 +28,7 @@ This final Python 2.5.5 source preserves the Python core, Electron desktop, and 
 - **Experimental integrations**: Blender, Blockbench, legacy Godot/O3DE migration, Ashfox MCP, image/video generation, and agent-operated browser automation
 - **Subagent delegation**: Parallel investigation and implementation tasks
 - **Harness audit**: Prompt-level reporting, verification tracking, playbook recommendations
-- **Specialist runtime plugins**: Ren'Py and Live2D/Cubism Galgame workflows are delivered through plugin-owned `rc_*` tools, skills, and prompt guidance
+- **Specialist runtime plugins**: Ren'Py native SDK workflows are delivered through plugin-owned `rc_*` tools, skills, and prompt guidance
 - **Skills**: Progressive `SKILL.md` discovery and `/skill <name>` mandatory prompt guidance, with pin tags in CLI/Desktop. Bundled skills include `photo-to-3d` and all 14 Emil Kowalski design skills, including Apple Design. Desktop ordinary session/restart restoration is implemented; fork/rotation, standalone CLI restoration, and per-turn inspection enforcement have [documented limits](docs/SKILLS.md).
 
 ---
@@ -161,7 +161,7 @@ Reverie-Gamer mode currently includes a work-in-progress modeling toolchain:
 - **Model registry sync**: Auto-generate `model_registry.yaml` from `assets/models/` directories
 - **Unified Reverie Engine**: Godot scene patterns and O3DE data/asset-pipeline patterns are integrated into the built-in runtime; existing projects can be inspected and migrated
 - **Source/Runtime separation**: `assets/models/source/` for authoring, `assets/models/runtime/` for engine-facing exports
-- **Galgame integration**: Reverie Engine directly inspects, validates, and imports Ren'Py scripts; the optional Ren'Py plugin is limited to native SDK lint/compile/distribute and Live2D/Cubism remains specialized
+- **Galgame integration**: Reverie Engine directly inspects, validates, and imports Ren'Py scripts; the optional Ren'Py plugin is limited to native SDK lint/compile/distribute and Cubism SDK/Core is not bundled
 
 ### Browser Automation
 
@@ -202,7 +202,7 @@ Reverie-Cli/
 │   ├── generate_image.py
 │   ├── pack_embedded.py
 │   └── ...
-├── plugins/                   ← Four official runtime plugins: Blender, game_models, Ren'Py SDK, Live2D
+├── plugins/                   ← Three official runtime plugins: Blender, game_models, Ren'Py SDK
 │   ├── blender/
 │   └── game_models/
 ├── ReverieCli-py/             ← Python source (primary runtime)

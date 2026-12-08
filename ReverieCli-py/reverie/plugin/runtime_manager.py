@@ -365,23 +365,6 @@ DEFAULT_RUNTIME_PLUGIN_CATALOG: tuple[RuntimePluginSpec, ...] = (
         sdk_install_hint="Expected development entry: `plugins/renpy/plugin.py`; packaged entry: `.reverie/plugins/renpy/dist/reverie-renpy.exe`.",
     ),
     RuntimePluginSpec(
-        plugin_id="live2d",
-        display_name="Live2D Cubism Plugin",
-        runtime_family="interactive-character-runtime",
-        description="Cubism Core deployment, Live2D model validation, dynamic CG control planning, project staging, and MCP bridge contracts for Galgame workflows.",
-        source_repo_hint="https://github.com/Mitscherlich/live2d-mcp",
-        delivery="plugin-exe",
-        capabilities=("live2d", "cubism-core", "model3-validation", "dynamic-cg", "galgame", "motion-routing", "expression-routing", "lip-sync", "mcp-contract", "engine-plugin"),
-        entry_candidates={
-            "windows": ("dist/reverie-live2d.exe", "plugin.py", "reverie-live2d.exe"),
-            "linux": ("dist/reverie-live2d", "plugin.py", "reverie-live2d"),
-            "darwin": ("dist/reverie-live2d", "plugin.py", "reverie-live2d"),
-        },
-        sdk_download_page="https://www.live2d.com/en/sdk/download/web/",
-        sdk_archive_hint="Place `CubismSdkForWeb-5-r.5.zip` beside the workspace or pass it to `rc_live2d_install_cubism_core`; the plugin extracts only `Core/live2dcubismcore.min.js`.",
-        sdk_install_hint="Expected development entry: `plugins/live2d/plugin.py`; packaged entry: `.reverie/plugins/live2d/dist/reverie-live2d.exe`.",
-    ),
-    RuntimePluginSpec(
         plugin_id="gltf-validator",
         display_name="glTF Validator",
         runtime_family="validator",

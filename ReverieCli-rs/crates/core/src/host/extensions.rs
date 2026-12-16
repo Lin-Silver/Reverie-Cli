@@ -15,6 +15,15 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod health;
+mod plugin_lsp;
+pub(super) use plugin_lsp::plugin_lsp;
+
+#[cfg(test)]
+mod plugin_lsp_tests;
+#[cfg(test)]
+mod release_tests;
+
 pub struct PendingExtension {
     pub operation_id: String,
     action: String,
@@ -23,6 +32,8 @@ pub struct PendingExtension {
     root: PathBuf,
     configuration: Value,
     settings: Value,
+    desktop_allowed: bool,
+    assistant: bool,
     cancel: CancellationToken,
 }
 
@@ -110,20 +121,55 @@ pub(super) fn mcp_configuration(
     app: &Path,
     configuration: &Value,
     leases: &[Arc<PluginLease>],
-) -> Result<mcp::config::ConfigRead> {
-    Ok(mcp::McpConfigStore::new(app)
-        .read_all(&plugin_mcp(leases)?)?
-        .effective(
+) -> Result<(mcp::config::ConfigRead, u64)> {
+    let read = mcp::McpConfigStore::new(app).read_all(&plugin_mcp(leases)?)?;
+    let timeout = read.discovery_timeout_ms(configuration.get("mcp"));
+    Ok((
+        read.effective(
             configuration["mode"].as_str().unwrap_or("reverie"),
             configuration.get("mcp"),
-        ))
+        ),
+        timeout,
+    ))
 }
 
 impl KernelHost {
+    pub fn start_plugin_updates(
+        self: &Arc<Self>,
+        sink: EventSink,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>> {
+        if self.context_cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let project = self.project_root()?;
+        if !lock(&self.startup_projects)?.insert(project.clone()) {
+            return Ok(None);
+        }
+        let pending = self.begin_plugin_operation(
+            "refreshPlugins",
+            &json!({
+                "projectRoot":project,"operationId":format!("startup-{}",Uuid::new_v4().simple()),
+            }),
+        )?;
+        let host = self.clone();
+        Ok(Some(tokio::spawn(async move {
+            let target = sink.clone();
+            let automatic: EventSink = Arc::new(move |mut event| {
+                event["automatic"] = json!(true);
+                target(event);
+            });
+            let reply = host
+                .complete_plugin_operation(Value::Null, pending, automatic.clone())
+                .await;
+            automatic(json!({"type":"plugin.startup_check","project_root":project,"result":reply}));
+        })))
+    }
+
     pub fn is_extension_async_action(action: &str) -> bool {
         matches!(
             action,
-            "preparePlugin"
+            "refreshPlugins"
+                | "preparePlugin"
                 | "updatePlugin"
                 | "activatePlugin"
                 | "setPluginEnabled"
@@ -140,13 +186,6 @@ impl KernelHost {
                 | "setMcpEnabled"
                 | "readMcpResource"
                 | "getMcpPrompt"
-                | "listConnectors"
-                | "discoverConnector"
-                | "authorizeConnector"
-                | "completeConnectorAuthorization"
-                | "revokeConnector"
-                | "clearConnectorCredentials"
-                | "setConnectorApiKey"
                 | "listTools"
         )
     }
@@ -231,7 +270,7 @@ impl KernelHost {
         {
             return Err("Invalid extension operation identity.".into());
         }
-        let (app, root, configuration, settings) = {
+        let (app, root, configuration, settings, desktop_allowed, assistant) = {
             let mut kernel = lock(&self.kernel)?;
             kernel.configure_assistant(payload)?;
             if let Some(root) = payload["projectRoot"].as_str() {
@@ -240,11 +279,24 @@ impl KernelHost {
             let configuration = kernel.effective_config(payload["sessionId"].as_str())?;
             let settings =
                 crate::models::settings(&configuration, &kernel.config.path, kernel.workspace_mode);
+            let session = payload["sessionId"].as_str().filter(|id| !id.is_empty());
+            let page = session
+                .map(|id| kernel.session_store()?.page(id, None, 1))
+                .transpose()?;
+            let desktop_allowed = super::computer::session_allowed(
+                kernel.assistant_mode,
+                session.unwrap_or(""),
+                &page.map(|page| page.metadata).unwrap_or_default(),
+                configuration["mode"].as_str().unwrap_or("reverie"),
+                &kernel.project_root,
+            );
             (
                 kernel.app_root.clone(),
                 kernel.project_root.clone(),
                 configuration,
                 settings,
+                desktop_allowed,
+                kernel.assistant_mode,
             )
         };
         let cancel = self.context_cancel.child_token();
@@ -263,6 +315,8 @@ impl KernelHost {
             root,
             configuration,
             settings,
+            desktop_allowed,
+            assistant,
             cancel,
         })
     }
@@ -279,8 +333,14 @@ impl KernelHost {
         if let Ok(mut jobs) = self.plugin_jobs.lock() {
             jobs.remove(&pending.operation_id);
         }
+        let phase = match &result {
+            Ok((_, fields)) if fields["status"] == "cancelled" => "cancelled",
+            Ok(_) => "completed",
+            Err(_) if pending.cancel.is_cancelled() => "cancelled",
+            Err(_) => "failed",
+        };
         sink(
-            json!({"type":"extension.progress","operation_id":pending.operation_id,"project_root":pending.root,"phase":if result.is_ok(){"completed"}else if pending.cancel.is_cancelled(){"cancelled"}else{"failed"}}),
+            json!({"type":"extension.progress","operation_id":pending.operation_id,"project_root":pending.root,"phase":phase}),
         );
         match result {
             Ok((kind, mut fields)) => {
@@ -319,6 +379,7 @@ impl KernelHost {
         Ok(created)
     }
     pub async fn close_extensions(&self) {
+        self.lsp.close().await;
         self.mcp.close().await;
         let connectors = self
             .connectors
@@ -343,35 +404,23 @@ impl KernelHost {
         servers: &[mcp::ServerConfig],
         cancel: &CancellationToken,
     ) -> Result<McpAuthorization> {
-        let manager = self.connector_manager()?;
-        let mut headers = BTreeMap::new();
         let mut available = Vec::new();
         let mut diagnostics = Vec::new();
         for server in servers {
-            if server.enabled && server.trusted {
-                match manager.headers(server, cancel).await {
-                    Ok(authorization) => {
-                        if !authorization.is_empty() {
-                            headers.insert(server.id(), authorization);
-                        }
-                    }
-                    Err(error) if cancel.is_cancelled() || self.context_cancel.is_cancelled() => {
-                        return Err(error);
-                    }
-                    Err(_) => {
-                        diagnostics.push(json!({"scope":"authorization","server_id":server.id(),
-                            "name":server.name,"status":"authorization_unavailable",
-                            "error":"Connector credentials are unavailable for this target; inspect or reauthorize it before connecting.",
-                            "connector":manager.status(server).unwrap_or_else(|_|json!({"server_id":server.id(),"status":"configuration_unreadable"}))}));
-                        continue;
-                    }
-                }
+            if cancel.is_cancelled() || self.context_cancel.is_cancelled() {
+                return Err("MCP authorization preparation cancelled.".into());
+            }
+            if server.credential_ref.is_some() {
+                diagnostics.push(json!({"scope":"authorization","server_id":server.id(),
+                    "name":server.name,"status":"connector_deferred",
+                    "error":"Connector authorization is unavailable in this release. The stored configuration and credentials are retained."}));
+                continue;
             }
             available.push(server.clone());
         }
         Ok(McpAuthorization {
             servers: available,
-            headers,
+            headers: BTreeMap::new(),
             diagnostics,
         })
     }
@@ -386,6 +435,36 @@ impl KernelHost {
         let store = PluginStore::new(&pending.app)?;
         let action = pending.action.as_str();
         let payload = &pending.payload;
+        if action == "refreshPlugins" {
+            let health = self.extension_update_health(
+                pending.app.clone(),
+                pending.root.clone(),
+                pending.configuration["mode"]
+                    .as_str()
+                    .unwrap_or("reverie")
+                    .into(),
+                sink.clone(),
+            );
+            let operation_id = pending.operation_id.clone();
+            let root = pending.root.clone();
+            let notify: crate::plugins::updates::UpdateNotify = Arc::new(move |mut event| {
+                event["type"] = json!("plugin.update_check");
+                event["operation_id"] = json!(operation_id);
+                event["project_root"] = json!(root);
+                sink(event);
+            });
+            let checked = store
+                .check_updates(
+                    &pending.app,
+                    &pending.root,
+                    &health,
+                    &notify,
+                    &pending.cancel,
+                )
+                .await?;
+            lock(&self.kernel)?.skill_catalogs.clear();
+            return Ok(("plugins", checked));
+        }
         if matches!(action, "preparePlugin" | "updatePlugin") {
             let mut result = if action == "preparePlugin" {
                 store
@@ -419,13 +498,48 @@ impl KernelHost {
                 | "removePlugin"
         ) {
             let action = action.to_owned();
-            let payload = payload.clone();
+            let mut payload = payload.clone();
+            if action == "setPluginEnabled" && payload.get("projectRoot").is_none() {
+                payload["projectRoot"] = json!(pending.root);
+            }
+            let inspected = {
+                let store = store.clone();
+                let action = action.clone();
+                let payload = payload.clone();
+                let project = pending.root.clone();
+                let cancel = pending.cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.transition_health_lease(&action, &payload, &project, &|| {
+                        cancel.is_cancelled()
+                    })
+                })
+                .await??
+            };
+            if let Some((revision, owner)) = &inspected {
+                self.extension_component_health(
+                    pending.app.clone(),
+                    pending.root.clone(),
+                    pending.configuration["mode"]
+                        .as_str()
+                        .unwrap_or("reverie")
+                        .into(),
+                    sink,
+                    false,
+                )(owner.clone(), pending.cancel.clone())
+                .await?;
+                payload["expected_revision"] = json!(revision);
+            }
             let target = store.clone();
+            let cancel = pending.cancel.clone();
             let mut result = tokio::task::spawn_blocking(move || {
                 if action == "activatePlugin" {
-                    target.activate(serde_json::from_value(payload)?)
+                    target.activate_cancellable(serde_json::from_value(payload)?, &|| {
+                        cancel.is_cancelled()
+                    })
                 } else {
-                    target.control(&action, serde_json::from_value(payload)?)
+                    target.control_cancellable(&action, serde_json::from_value(payload)?, &|| {
+                        cancel.is_cancelled()
+                    })
                 }
             })
             .await??;
@@ -594,6 +708,8 @@ impl KernelHost {
         }
         self.mcp
             .retain_configurations(&pending.root, &configured.servers)?;
+        let discovery_timeout_ms =
+            configured.discovery_timeout_ms(pending.configuration.get("mcp"));
         let effective = configured.effective(
             pending.configuration["mode"].as_str().unwrap_or("reverie"),
             pending.configuration.get("mcp"),
@@ -604,13 +720,19 @@ impl KernelHost {
             self.mcp
                 .invalidate(&pending.root, payload["server_id"].as_str())?;
         }
+        let client_requests = self.mcp_callbacks.support();
         let snapshot = self
             .mcp
-            .discover(
+            .discover_with_options(
                 &auth.servers,
                 &pending.root,
                 &auth.headers,
                 Self::mcp_notify(&pending.root, sink),
+                mcp::DiscoveryOptions {
+                    timeout_ms: discovery_timeout_ms,
+                    client_requests: Some(&client_requests),
+                    mcp_apps: !pending.assistant,
+                },
                 &pending.cancel,
             )
             .await?;
@@ -621,7 +743,7 @@ impl KernelHost {
                         .as_str()
                         .unwrap_or(pending.configuration["mode"].as_str().unwrap_or("reverie")),
                 )?;
-                let mut tools = super::tool_catalog_for(mode)
+                let mut tools = super::catalog::configured(mode, &pending.configuration)
                     .iter()
                     .map(|tool| {
                         super::catalog::describe(
@@ -641,11 +763,22 @@ impl KernelHost {
                         )
                     })
                     .collect::<Vec<_>>();
-                tools.extend(
-                    super::computer::definitions(mode, &pending.configuration)
-                        .iter()
-                        .map(|tool| super::catalog::describe(tool, "built-in", "desktop", mode)),
-                );
+                if mode != "writer" {
+                    tools.extend(
+                        super::media::definitions(&pending.configuration)
+                            .iter()
+                            .map(|tool| super::catalog::describe(tool, "built-in", "media", mode)),
+                    );
+                }
+                if pending.desktop_allowed {
+                    tools.extend(
+                        super::computer::definitions(mode, &pending.configuration)
+                            .iter()
+                            .map(|tool| {
+                                super::catalog::describe(tool, "built-in", "desktop", mode)
+                            }),
+                    );
+                }
                 tools.extend(snapshot.tools.iter().map(|tool| {
                     super::catalog::describe(&tool.definition, "mcp", "extensions", mode)
                 }));

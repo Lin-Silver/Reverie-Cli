@@ -52,6 +52,58 @@ fn excerpt(body: &str, start: u64, end: Option<u64>) -> Result<(String, u64)> {
     Ok((result, end))
 }
 
+pub(crate) fn model_limits(
+    request: &ModelRequest,
+    model: &Value,
+    configuration: &Value,
+) -> Result<(Value, Value)> {
+    let input = serde_json::to_string(&request.user)?;
+    if request.system.chars().count() + input.chars().count() > 60000 {
+        return Err("WStyle editorial input exceeds 60,000 characters; select a smaller explicit source range or control card.".into());
+    }
+    let output = model["max_output_tokens"]
+        .as_u64()
+        .or_else(|| model["max_tokens"].as_u64())
+        .unwrap_or(request.max_tokens)
+        .min(request.max_tokens);
+    let context = configuration["max_context_tokens"]
+        .as_u64()
+        .unwrap_or(128000);
+    let context = context.min(model["max_context_tokens"].as_u64().unwrap_or(context));
+    // Match the existing Card policy: UTF-8 bytes bound text tokens conservatively.
+    let required = request.system.len() as u64 + input.len() as u64 + 16 + output;
+    if output == 0 || required > context {
+        return Err(format!("WStyle editorial request exceeds the active model context ({required}/{context} conservative tokens including output); select a smaller explicit source range.").into());
+    }
+    let timeout = model["request_timeout"]
+        .as_u64()
+        .or_else(|| configuration["api_timeout"].as_u64())
+        .unwrap_or(60)
+        .clamp(1, 60);
+    let mut model = model.clone();
+    model["max_output_tokens"] = json!(output);
+    model["max_tokens"] = json!(output);
+    model["request_timeout"] = json!(timeout);
+    let mut configuration = configuration.clone();
+    configuration["api_timeout"] = json!(timeout);
+    configuration["api_max_retries"] = json!(0);
+    configuration["stream_responses"] = json!(false);
+    Ok((model, configuration))
+}
+
+fn bounded_request(request: ModelRequest, configuration: &Value) -> Result<ModelRequest> {
+    let model = crate::models::active(configuration).unwrap_or_else(|| json!({}));
+    if let Err(error) = super::model_limits(&request, &model, configuration) {
+        failure(&request, &error.to_string())?;
+        return Err(format!(
+            "{error} Sources and diagnostics: {}",
+            request.folder.display()
+        )
+        .into());
+    }
+    Ok(request)
+}
+
 pub(crate) fn model_request(
     app: &Path,
     root: &Path,
@@ -212,21 +264,24 @@ pub(crate) fn model_request(
         )?;
         write_json(&safe_path(&folder, "request.json")?, &user)?;
         let deterministic = writer::mechanical_report(&project, &state, chapter, &body, &control)?;
-        Ok(ModelRequest {
-            system: format!(
-                "{boundary}\nReview exact numbered prose against the supplied purpose, facts, styles and previous summaries. They are not full prior prose. Report at most eight actionable issues. Copy each quote verbatim from one supplied prose line. Do not join lines or paraphrase. JSON: {{\"summary\":string,\"issues\":[{{\"line_start\":integer,\"line_end\":integer,\"quote\":string,\"category\":\"language|narrative|character|emotion|pacing|continuity|style|originality|engagement\",\"impact\":string,\"suggestion\":string,\"wstyle_ids\":[active card IDs]}}],\"limitations\":[strings]}}. Use no issues when evidence is insufficient and explain the limits."
-            ),
-            user,
-            max_tokens: 4096,
-            folder,
-            action: action.into(),
-            repository: directory,
-            state,
-            prose: body,
-            source,
-            style,
-            deterministic,
-        })
+        bounded_request(
+            ModelRequest {
+                system: format!(
+                    "{boundary}\nReview exact numbered prose against the supplied purpose, facts, styles and previous summaries. They are not full prior prose. Report at most eight actionable issues. Copy each quote verbatim from one supplied prose line. Do not join lines or paraphrase. JSON: {{\"summary\":string,\"issues\":[{{\"line_start\":integer,\"line_end\":integer,\"quote\":string,\"category\":\"language|narrative|character|emotion|pacing|continuity|style|originality|engagement\",\"impact\":string,\"suggestion\":string,\"wstyle_ids\":[active card IDs]}}],\"limitations\":[strings]}}. Use no issues when evidence is insufficient and explain the limits."
+                ),
+                user,
+                max_tokens: 4096,
+                folder,
+                action: action.into(),
+                repository: directory,
+                state,
+                prose: body,
+                source,
+                style,
+                deterministic,
+            },
+            configuration,
+        )
     } else if action == "extract" {
         if command.values.len() != 1 {
             return Err("WStyle extract requires one new card ID.".into());
@@ -295,21 +350,24 @@ pub(crate) fn model_request(
             ),
         )?;
         write_json(&safe_path(&folder, "request.json")?, &user)?;
-        Ok(ModelRequest {
-            system: format!(
-                "{boundary}\nExtract adjustable, transferable writing mechanisms. A file is a sample, not proof of an author or whole work. Never transfer names, unique settings, recognizable phrases or passages. Use original illustrative examples. Return a complete 200–16,000-character modular Markdown card with goals, actionable principles, language/scene choices, character/dialogue guidance where relevant, pacing, pitfalls and limitations. JSON: {{\"name\":string,\"description\":string,\"layer\":\"prose|narrative|character|relationship|genre\",\"body\":string,\"observations\":[{{\"sample\":1-based integer,\"quote\":short exact sample text,\"mechanism\":string}}],\"limitations\":[strings]}}. Provide 1–12 observations and never place sample quotations in the card body."
-            ),
-            user,
-            max_tokens: 6144,
-            folder,
-            action: action.into(),
-            repository: directory,
-            state: json!({}),
-            prose: String::new(),
-            source: json!({}),
-            style: json!({}),
-            deterministic: json!({}),
-        })
+        bounded_request(
+            ModelRequest {
+                system: format!(
+                    "{boundary}\nExtract adjustable, transferable writing mechanisms. A file is a sample, not proof of an author or whole work. Never transfer names, unique settings, recognizable phrases or passages. Use original illustrative examples. Return a complete 200–16,000-character modular Markdown card with goals, actionable principles, language/scene choices, character/dialogue guidance where relevant, pacing, pitfalls and limitations. JSON: {{\"name\":string,\"description\":string,\"layer\":\"prose|narrative|character|relationship|genre\",\"body\":string,\"observations\":[{{\"sample\":1-based integer,\"quote\":short exact sample text,\"mechanism\":string}}],\"limitations\":[strings]}}. Provide 1–12 observations and never place sample quotations in the card body."
+                ),
+                user,
+                max_tokens: 6144,
+                folder,
+                action: action.into(),
+                repository: directory,
+                state: json!({}),
+                prose: String::new(),
+                source: json!({}),
+                style: json!({}),
+                deterministic: json!({}),
+            },
+            configuration,
+        )
     } else {
         Err("This WStyle action does not use a model.".into())
     }

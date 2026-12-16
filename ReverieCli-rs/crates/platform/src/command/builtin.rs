@@ -34,8 +34,11 @@ pub(super) fn motion_guard(install: &Path, operand: &Path) -> Result<Option<(Str
     if manifest.canonicalize()? != manifest || !manifest.is_file() {
         return Err("Invalid builtin skill manifest location.".into());
     }
-    let registered: Vec<String> = serde_json::from_slice(&fs::read(&manifest)?)?;
-    if !registered.iter().any(|p| p == "reverie-motion/SKILL.md") {
+    let registered: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&manifest)?)?;
+    if !registered
+        .iter()
+        .any(|p| p.as_str() == Some("reverie-motion/SKILL.md"))
+    {
         return Err("Motion is not registered in the installed builtin skill manifest.".into());
     }
     let mut expected: BTreeMap<PathBuf, String> = serde_json::from_str(FILES)?;
@@ -115,6 +118,10 @@ mod tests {
         let entry = package.join(MOTION_ENTRY);
         fs::write(&manifest, "[]").unwrap();
         assert!(motion_guard(tmp.path(), &entry).is_err());
+        fs::write(&manifest, r#"[{"archive":"other.zip","sha256":"unrelated","skills":["reverie-motion/SKILL.md"]}]"#).unwrap();
+        assert!(motion_guard(tmp.path(), &entry).is_err());
+        fs::write(&manifest, r#"["reverie-motion/SKILL.md",{"archive":"other.zip","sha256":"unrelated","skills":["SKILL.md"]}]"#).unwrap();
+        assert!(motion_guard(tmp.path(), &entry).unwrap().is_some());
         fs::write(manifest, r#"["reverie-motion/SKILL.md"]"#).unwrap();
         assert!(motion_guard(tmp.path(), &entry).unwrap().is_some());
         let unexpected = package.join("runtime/unlisted.txt");

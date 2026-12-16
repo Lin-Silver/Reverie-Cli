@@ -14,6 +14,10 @@ use std::{
     sync::{LazyLock, OnceLock},
 };
 
+#[cfg(test)]
+#[path = "compaction/frequency_group_tests.rs"]
+mod frequency_group_tests;
+
 pub const MEMORY_HEADER: &str = "[MEMORY CONSOLIDATION - Context Engine Cache]";
 pub const MEMORY_END: &str = "[END MEMORY]";
 const WORKING_HEADER: &str = "[WORKING MEMORY - Previous Session Context]";
@@ -268,6 +272,13 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+pub(crate) fn text_tokenizer() -> Result<&'static tiktoken_rs::CoreBPE> {
+    CL100K
+        .get_or_init(|| tiktoken_rs::cl100k_base().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|error| format!("Local text token counter is unavailable: {error}").into())
+}
+
 /// Offline cl100k text plus the Python chat-envelope/media estimates; not provider usage.
 pub fn count_messages(messages: &[Value]) -> TokenUsage {
     let mut counter = Counter::new();
@@ -320,6 +331,7 @@ pub enum CompactionKind {
 
 #[derive(Clone, Debug, Default)]
 pub struct CompactionOptions {
+    pub assistant_message_mode: bool,
     pub focus: String,
     pub system_context: String,
     pub workspace_memory: String,
@@ -605,16 +617,25 @@ pub fn prepare(
             other.push(entry);
         }
     }
-    let others: Vec<Value> = other.iter().map(|entry| entry.message.clone()).collect();
+    let mut others: Vec<Value> = other.iter().map(|entry| entry.message.clone()).collect();
     if has_open_tool_group(&others) {
         return Err("Context reduction cannot switch while a tool group is incomplete.".into());
     }
-    let latest = other.iter().rfind(|entry| {
-        role(&entry.message) == "user" && !message_text(&entry.message["content"]).is_empty()
-    });
+    let latest = other
+        .iter()
+        .rfind(|entry| {
+            role(&entry.message) == "user" && !message_text(&entry.message["content"]).is_empty()
+        })
+        .copied();
     let latest_request = latest
         .map(|entry| message_text(&entry.message["content"]))
         .unwrap_or_default();
+    if options.assistant_message_mode && kind == CompactionKind::Compression {
+        if let Some(latest) = latest {
+            other.retain(|entry| entry.sequence != latest.sequence);
+        }
+        others = other.iter().map(|entry| entry.message.clone()).collect();
+    }
     let (tail, older, transcript) = match kind {
         CompactionKind::Compression => {
             if others.len() < 8 && memory.is_empty() && options.keep_last_messages.is_none() {
@@ -624,7 +645,15 @@ pub fn prepare(
                 .keep_last_messages
                 .map(|keep| keep.max(1))
                 .unwrap_or(if others.len() < 18 { 6 } else { 8 });
-            let start = recent_start(&others, keep);
+            let start = if options.assistant_message_mode {
+                let mut start = others.len().saturating_sub(keep);
+                while start > 0 && role(&others[start]) == "tool" {
+                    start -= 1;
+                }
+                start
+            } else {
+                recent_start(&others, keep)
+            };
             if start == 0 {
                 return Ok(None);
             }
@@ -633,11 +662,14 @@ pub fn prepare(
             if transcript.is_empty() {
                 return Ok(None);
             }
-            (
-                other[start..].iter().map(|entry| entry.sequence).collect(),
-                older,
-                transcript,
-            )
+            let mut tail: Vec<_> = other[start..].iter().map(|entry| entry.sequence).collect();
+            if options.assistant_message_mode
+                && let Some(latest) = latest
+            {
+                tail.push(latest.sequence);
+                tail.sort_unstable();
+            }
+            (tail, older, transcript)
         }
         CompactionKind::Handoff => {
             let Some(latest) = latest else {

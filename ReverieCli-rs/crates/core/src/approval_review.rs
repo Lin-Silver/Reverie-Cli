@@ -370,12 +370,15 @@ pub fn select_model(
                     .unwrap_or(review.model_index);
                 models.get(index).cloned()
             })
-        } else if source == "modelscope" {
-            let mut cfg = configuration["modelscope"].clone();
+        } else if matches!(source, "modelscope" | "nvidia") {
+            let mut cfg = configuration[source].clone();
             if review.model.is_empty()
-                || crate::modelscope::choose(&mut cfg, &review.model, None).is_ok()
+                || crate::models::choose_provider(source, &mut cfg, &review.model, None).is_ok()
             {
-                crate::modelscope::runtime(&cfg)
+                match source {
+                    "modelscope" => crate::modelscope::runtime(&cfg),
+                    _ => crate::nvidia::runtime(&cfg),
+                }
             } else {
                 None
             }

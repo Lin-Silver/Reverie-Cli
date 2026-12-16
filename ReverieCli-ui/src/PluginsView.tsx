@@ -3,15 +3,31 @@ import {createPortal} from 'react-dom';
 import {Download, Plug, RefreshCw, RotateCcw, Search, ShieldCheck, Square, Trash2, X} from 'lucide-react';
 import {useI18n} from './i18n';
 import {useDialogFocus} from './dialog-focus';
-import {pluginReviewRequirements, type PluginsController, type PluginReview} from './plugin-state';
+import {pluginCandidateUnavailable, pluginReviewRequirements, type PluginsController, type PluginReview} from './plugin-state';
 import type {PluginCandidate, PluginComponent} from './generated/core-types';
 import './plugins.css';
 
 const statusLabels:Record<string,string>={candidate:'待激活候选',trust_required:'等待信任',ready:'已启用',disabled:'已禁用'};
-const verificationLabels:Record<string,string>={fixed_git:'固定 Git 修订',published_sha256:'已核对发布摘要',candidate_approval_required:'需要批准候选内容'};
+const verificationLabels:Record<string,string>={fixed_git:'固定 Git 修订',published_sha256:'已核对发布摘要',candidate_approval_required:'需要批准候选内容',invalid_descriptor:'校验失败：候选描述不可用'};
 const kindLabels:Record<string,string>={directory:'本地目录',archive:'归档文件或 URL',git:'Git 仓库',market:'市场条目'};
 const componentLabels:Record<string,string>={skill:'技能',command:'命令',agent:'子代理',mcp:'MCP',hook:'Hooks',lsp:'语言服务',runtime:'运行时',configuration:'配置',app:'平台应用'};
 const reviewLabels:Record<PluginReview['kind'],string>={activate:'激活这个版本',trust:'信任这个插件',hooks:'启用这些 Hooks',rollback:'回退到上一版本',remove:'移除这个插件'};
+const updateLabels:Record<string,string>={checking:'检查来源',preparing:'准备候选',health:'健康检查',pending:'等待检查',activated:'已激活',unchanged:'无变化',awaiting_approval:'等待审阅批准',awaiting_project_enable:'等待项目启用',failed:'检查失败',cancelled_before_activation:'激活前已取消',cancelled:'已取消',unconfirmed:'结果未确认'};
+const updateSummaries:Record<string,string>={checking:'正在检查插件更新',completed:'插件更新检查已完成',cancelled:'插件更新检查已取消',already_checking:'已有更新检查正在进行',failed:'插件更新检查未能完成'};
+const cancellationMessages=new Set([
+  'Extension source acquisition cancelled.',
+  'Extension download cancelled.',
+  'Extension archive import cancelled.',
+  'Extension preparation cancelled.',
+  'Extension verification cancelled.',
+  'Extension import cancelled.',
+  'Extension extraction cancelled.',
+  'Extension operation cancelled while waiting for activation.',
+  'Extension operation cancelled before activation.',
+  'Extension operation cancelled before activation commit.',
+  'Extension operation cancelled before execution.',
+  'Operation cancelled before configuration commit.',
+]);
 
 function PluginComponents({components,hooksOnly=false}:{components:PluginComponent[];hooksOnly?:boolean}) {
   const {t}=useI18n();
@@ -23,7 +39,9 @@ function PluginComponents({components,hooksOnly=false}:{components:PluginCompone
 }
 export function PluginCandidateDetails({candidate,hooksOnly=false}:{candidate:PluginCandidate;hooksOnly?:boolean}) {
   const {t}=useI18n();
+  const approval=candidate.approval&&typeof candidate.approval==='object'&&!Array.isArray(candidate.approval)?candidate.approval:{};
   return <div className="plugin-candidate-details">
+    {pluginCandidateUnavailable(candidate)&&<p role="alert" className="plugin-error">{typeof approval.error==='string'?approval.error:t("候选描述不可用，无法批准此版本。")}</p>}
     <dl><div><dt>{t("版本")}</dt><dd>{candidate.version||'—'} · {candidate.bytes.toLocaleString()} {t("字节")}</dd></div>
       <div><dt>SHA-256</dt><dd><code>{candidate.sha256}</code></dd></div><div><dt>{t("完整性依据")}</dt><dd>{t(verificationLabels[candidate.verification]||candidate.verification)}</dd></div>
       <div><dt>{t("发布者签名密钥")}</dt><dd><code>{candidate.signing_key||t("未提供签名")}</code></dd></div>
@@ -58,13 +76,22 @@ function PluginReviewDialog({controller:c}:{controller:PluginsController}) {
 }
 export function PluginsView({controller:c,actions}:{controller:PluginsController;actions?:string[]}) {
   const {t}=useI18n();const {draft,selected,candidate,pending}=c;
+  const stopped=cancellationMessages.has(c.error.replace(/^Error invoking remote method 'core:request': Error: /,''));
   const busy=Boolean(pending)||c.loading,managed=actions===undefined||actions.includes('preparePlugin');
   const visible=c.state?.records.filter(record=>`${record.name} ${record.id} ${record.family}`.toLowerCase().includes(draft.query.toLowerCase()))||[];
   const installed=Boolean(selected?.active_sha256),activeVersion=selected?.candidates?.find(value=>value.sha256===selected.active_sha256)||c.inspection?.active,hasHooks=Boolean(activeVersion?.components.some(component=>component.kind==='hook'));
   return <div className="catalog-page plugins-page">
-    <header className="page-header"><div className="page-title-icon"><Plug size={20}/></div><div><h1>{t("插件")}</h1><p>{t("准备并审核版本，管理插件信任、启用和更新。")}</p></div><div className="page-header-action"><button type="button" className="secondary-button" disabled={c.loading} onClick={()=>void c.reload(true)}><RefreshCw size={14}/>{t("重新扫描")}</button></div></header>
-    {c.error&&<p className="market-notice error" role="alert">{c.error}</p>}{c.loading&&<p role="status">{t("正在加载…")}</p>}
-    {pending&&<div className="market-notice" role="status"><span>{t(pending.operationId?'正在准备插件候选':'正在保存插件状态')} · {pending.label}</span>{pending.operationId&&<button type="button" className="secondary-button" onClick={()=>void c.cancel()}><Square size={13}/>{t("停止")}</button>}</div>}
+    <header className="page-header"><div className="page-title-icon"><Plug size={20}/></div><div><h1>{t("插件")}</h1><p>{t("准备并审核版本，管理插件信任、启用和更新。")}</p></div><div className="page-header-action"><button type="button" className="secondary-button" disabled={busy} onClick={()=>void c.reload(true)}><RefreshCw size={14}/>{t("重新扫描")}</button></div></header>
+    {c.error&&(stopped?<div className="market-notice plugin-operation-stopped"><span role="status">{t("插件操作已停止")}</span><details><summary>{t("技术详情")}</summary><pre>{c.error}</pre></details></div>:<div className="market-notice error plugin-operation-error"><span role="alert">{t("插件操作失败，请展开技术详情查看原因。")}</span><details><summary>{t("技术详情")}</summary><pre>{c.error}</pre></details></div>)}{c.loading&&<p role="status">{t("正在加载…")}</p>}
+    {pending&&<div className="market-notice" role="status"><span>{t(pending.action==='refreshPlugins'?'正在检查插件更新':pending.operationId?'正在准备插件候选':'正在保存插件状态')} · {pending.label}</span>{pending.operationId&&<button type="button" className="secondary-button" onClick={()=>void c.cancel()}><Square size={13}/>{t("停止")}</button>}</div>}
+    {c.updates&&<section className="plugin-update-results" aria-label={t("插件更新检查")}>
+      {c.updates.status!=='checking'&&<p role="status">{t(updateSummaries[c.updates.status]||c.updates.status)}</p>}
+      <ul>{c.updates.checks.map(check=>{const status=check.status&&check.status!=='pending'?check.status:check.phase||'pending';return <li key={check.plugin_id}>
+        <strong>{c.state?.records.find(record=>record.id===check.plugin_id)?.name||check.plugin_id}</strong><span>{t(updateLabels[status]||status)}</span>
+        {(check.sha256||check.candidate_sha256)&&<code>{check.sha256||check.candidate_sha256}</code>}
+        {(check.reason||check.error||check.previous_sha256||check.active_sha256)&&<details><summary>{t("技术详情")}</summary><pre>{JSON.stringify(check,null,2)}</pre></details>}
+      </li>;})}</ul>
+    </section>}
     <details className="plugin-prepare"><summary><Download size={15}/>{t("从来源准备安装")}</summary>
       {!managed&&<p>{t("当前内核不支持受管插件安装。")}</p>}
       <form onSubmit={event=>{event.preventDefault();void c.prepare();}}><fieldset disabled={busy||!managed}><div className="plugin-source-fields">
@@ -91,7 +118,7 @@ export function PluginsView({controller:c,actions}:{controller:PluginsController
         <div className="plugin-version-actions"><button type="button" className="secondary-button" disabled={busy||!installed||!managed} onClick={()=>void c.update(selected)}><RefreshCw size={14}/>{t("准备更新")}</button><button type="button" className="secondary-button" disabled={busy||!selected.previous_sha256} onClick={()=>void c.requestReview('rollback',selected)}><RotateCcw size={14}/>{t("回退")}</button></div>
         {c.inspecting&&<p role="status">{t("正在读取插件详情")}</p>}
         {selected.candidates?.length?<><label className="plugin-candidate-choice">{t("查看版本候选")}<select aria-label={t("查看版本候选")} value={candidate?.sha256||''} onChange={event=>c.patch({candidateSha256:event.target.value})}>{selected.candidates.map(version=><option key={version.sha256} value={version.sha256}>{version.version||'—'} · {version.sha256.slice(0,12)}{version.sha256===selected.active_sha256?` · ${t("当前版本")}`:''}</option>)}</select></label>
-          {candidate&&<><PluginCandidateDetails candidate={candidate}/>{candidate.sha256!==selected.active_sha256&&<button type="button" className="primary-button" disabled={busy||!managed} onClick={()=>void c.requestReview('activate',selected,candidate.sha256)}><ShieldCheck size={14}/>{t("审阅并激活")}</button>}</>}
+          {candidate&&<><PluginCandidateDetails candidate={candidate}/>{candidate.sha256!==selected.active_sha256&&<button type="button" className="primary-button" disabled={busy||!managed||pluginCandidateUnavailable(candidate)} onClick={()=>void c.requestReview('activate',selected,candidate.sha256)}><ShieldCheck size={14}/>{t("审阅并激活")}</button>}</>}
         </>:activeVersion?<><h3>{t("当前版本")}</h3><PluginCandidateDetails candidate={activeVersion}/></>:<><p>{t("此插件没有受管版本候选。")}</p><code>{selected.install_dir}</code></>}
       </>:<div className="empty-panel"><Plug size={26}/><strong>{t("选择插件或准备安装来源。")}</strong></div>}
     </section></div>

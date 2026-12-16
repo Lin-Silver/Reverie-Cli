@@ -12,6 +12,17 @@ use std::{
     sync::Arc,
 };
 
+#[path = "health.rs"]
+mod health;
+
+#[cfg(test)]
+#[path = "store/component_lease_tests.rs"]
+mod component_lease_tests;
+
+#[cfg(test)]
+#[path = "store/component_version_tests.rs"]
+mod component_version_tests;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Version {
     pub snapshot: package::Snapshot,
@@ -85,11 +96,13 @@ impl Default for Registry {
 #[derive(Clone)]
 pub struct PluginStore {
     root: PathBuf,
+    app: PathBuf,
 }
 
 pub struct PluginLease {
     pub id: String,
     pub root: PathBuf,
+    pub(super) application_root: PathBuf,
     pub(super) version: Version,
     pub hooks_enabled: bool,
     _lease: fs::File,
@@ -100,6 +113,9 @@ impl PluginLease {
     }
     pub fn sha256(&self) -> &str {
         &self.version.snapshot.sha256
+    }
+    pub(crate) fn approval_profile_sha256(&self) -> &str {
+        &self.version.profile
     }
     pub fn text(&self, relative: &str) -> Result<String> {
         let bytes = package::bounded_text(
@@ -152,6 +168,7 @@ impl PluginStore {
         fs::create_dir_all(app)?;
         Ok(Self {
             root: package::managed_directory(app, ".reverie/extensions/installations")?,
+            app: config::canonical_project(app)?,
         })
     }
     pub(super) fn root(&self) -> &Path {
@@ -184,31 +201,59 @@ impl PluginStore {
         }
         Ok(registry)
     }
-    fn change<T>(
+    fn writer(
         &self,
         expected: Option<u64>,
-        edit: impl FnOnce(&mut Registry) -> Result<T>,
-    ) -> Result<T> {
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(fs::File, Registry)> {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(self.root.join("activation.lock"))?;
-        lock.lock()?;
-        let mut registry = self.read()?;
+        loop {
+            if cancelled() {
+                return Err("Extension operation cancelled while waiting for activation.".into());
+            }
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let registry = self.read()?;
         if expected.is_some_and(|expected| expected != registry.revision) {
             return Err("Extension activation changed; reload before retrying.".into());
         }
-        let result = edit(&mut registry)?;
+        if cancelled() {
+            return Err("Extension operation cancelled before activation.".into());
+        }
+        Ok((lock, registry))
+    }
+    fn commit(&self, registry: &mut Registry, cancelled: &impl Fn() -> bool) -> Result<()> {
         registry.revision = registry
             .revision
             .checked_add(1)
             .ok_or("Extension revision overflow.")?;
-        config::atomic_json(
-            &self.root.join("active.json"),
-            &serde_json::to_value(&registry)?,
-        )?;
+        let value = serde_json::to_value(registry)?;
+        if cancelled() {
+            return Err("Extension operation cancelled before activation commit.".into());
+        }
+        config::atomic_json_cancellable(&self.root.join("active.json"), &value, cancelled)?;
+        Ok(())
+    }
+    fn change<T>(
+        &self,
+        expected: Option<u64>,
+        cancelled: &impl Fn() -> bool,
+        edit: impl FnOnce(&mut Registry) -> Result<T>,
+    ) -> Result<T> {
+        let (_lock, mut registry) = self.writer(expected, cancelled)?;
+        let result = edit(&mut registry)?;
+        self.commit(&mut registry, cancelled)?;
         Ok(result)
     }
     fn version_root(&self, id: &str, hash: &str) -> Result<PathBuf> {
@@ -235,6 +280,26 @@ impl PluginStore {
         }
         Ok(version)
     }
+    fn candidate(&self, id: &str, hash: &str, installed: &Installed) -> Result<PluginCandidate> {
+        match self.version(id, hash, installed) {
+            Ok(version) => version.public(),
+            Err(error) => Ok(PluginCandidate {
+                sha256: hash.into(),
+                name: installed.name.clone(),
+                version: String::new(),
+                source: json!({"status":"unavailable","reason":"invalid_descriptor"}),
+                bytes: 0,
+                signing_key: None,
+                verification: "invalid_descriptor".into(),
+                approval_profile_sha256: String::new(),
+                approval_required: true,
+                components: Vec::new(),
+                license: String::new(),
+                license_files: Vec::new(),
+                approval: json!({"available":false,"error":error.to_string()}),
+            }),
+        }
+    }
     fn verify(
         &self,
         id: &str,
@@ -248,11 +313,47 @@ impl PluginStore {
         if snapshot.sha256 != hash || snapshot.signing_key != version.snapshot.signing_key {
             return Err("Extension candidate no longer matches its verified content.".into());
         }
-        let metadata = manifest::inspect(&root, None, &snapshot)?;
-        // Marketplace component overrides are retained in the signed descriptor;
-        // every package file and the descriptor are checked independently.
-        if metadata.name != version.metadata.name {
-            return Err("Extension manifest identity changed.".into());
+        let catalog = if matches!(
+            version.source_request.kind,
+            reverie_protocol::PluginSourceKind::Market
+        ) && version.source["resolved"]["kind"] != "mcp_registry"
+        {
+            let origin = &version.source["origin"];
+            let market_id = origin["market_id"]
+                .as_str()
+                .ok_or("Installed extension has no original market identity.")?;
+            let entry_id = version
+                .source_request
+                .entry_id
+                .as_deref()
+                .ok_or("Installed extension has no original entry identity.")?;
+            if origin["kind"] != "market" || origin["entry_id"].as_str() != Some(entry_id) {
+                return Err(
+                    "Installed extension catalog provenance does not match its source.".into(),
+                );
+            }
+            let catalog_sha256 = version.source["catalog_sha256"]
+                .as_str()
+                .ok_or("Installed extension has no original catalog digest.")?;
+            Some(
+                crate::markets::retained_plugin_entry(
+                    &self.app,
+                    market_id,
+                    entry_id,
+                    catalog_sha256,
+                )?
+                .manifest,
+            )
+        } else {
+            None
+        };
+        let metadata = manifest::inspect(&root, catalog.as_ref(), &snapshot)?;
+        // The original catalog and every package file retain their own content identities.
+        // The activation record separately binds the prepared descriptor and approval profile.
+        if metadata.name != version.metadata.name
+            || metadata.approval_profile != version.metadata.approval_profile
+        {
+            return Err("Extension manifest identity or approved registration changed.".into());
         }
         super::validate_components(&root, &version.metadata)?;
         Ok(version)
@@ -263,6 +364,7 @@ impl PluginStore {
         version: Version,
         staging: tempfile::TempDir,
         expected: Option<u64>,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
         identity(id)?;
         let hash = version.snapshot.sha256.clone();
@@ -274,23 +376,42 @@ impl PluginStore {
         )?;
         // Hash exactly the bytes persisted by atomic_json, including its newline.
         let descriptor = package::digest(&fs::read(staging.path().join("version.json"))?);
-        self.change(expected, |registry| {
-            let installed = registry.plugins.entry(id.into()).or_default();
-            if !installed.name.is_empty() && installed.name != version.metadata.name { return Err("An update cannot replace the installed plugin identity.".into()); }
-            if target.exists() {
-                let bytes = package::bounded_text(&package::checked_path(&target, "version.json")?, 16 * 1024 * 1024)?;
-                let original: Version = serde_json::from_slice(&bytes)?;
-                if original.snapshot.sha256 != hash || original.source != version.source || original.profile != version.profile {
-                    return Err("The same extension content was prepared with different provenance; the existing record was preserved.".into());
-                }
-                installed.versions.insert(hash.clone(), package::digest(&bytes));
-            } else {
-                fs::rename(staging.path(), &target)?;
-                installed.versions.insert(hash.clone(), descriptor);
+        let (_lock, mut registry) = self.writer(expected, cancelled)?;
+        let installed = registry.plugins.entry(id.into()).or_default();
+        if !installed.name.is_empty() && installed.name != version.metadata.name {
+            return Err("An update cannot replace the installed plugin identity.".into());
+        }
+        let published = !target.exists();
+        if !published {
+            let bytes = package::bounded_text(
+                &package::checked_path(&target, "version.json")?,
+                16 * 1024 * 1024,
+            )?;
+            let original: Version = serde_json::from_slice(&bytes)?;
+            if original.snapshot.sha256 != hash
+                || original.source != version.source
+                || original.profile != version.profile
+            {
+                return Err("The same extension content was prepared with different provenance; the existing record was preserved.".into());
             }
-            installed.name = version.metadata.name.clone();
-            Ok(())
-        })?;
+            installed
+                .versions
+                .insert(hash.clone(), package::digest(&bytes));
+        } else {
+            fs::rename(staging.path(), &target)?;
+            installed.versions.insert(hash.clone(), descriptor);
+        }
+        installed.name = version.metadata.name.clone();
+        if let Err(error) = self.commit(&mut registry, cancelled) {
+            if published {
+                fs::rename(&target, staging.path()).map_err(|cleanup| {
+                    format!(
+                        "{error} New extension files could not be returned to staging: {cleanup}"
+                    )
+                })?;
+            }
+            return Err(error);
+        }
         Ok(json!({"plugin_id":id,"candidate":version.public()?,"plugins":self.state(None)?}))
     }
     pub fn state(&self, project: Option<&Path>) -> Result<PluginsState> {
@@ -374,7 +495,7 @@ impl PluginStore {
                     .versions
                     .keys()
                     .filter(|hash| installed.current.as_ref() != Some(hash))
-                    .map(|hash| self.version(id, hash, installed)?.public())
+                    .map(|hash| self.candidate(id, hash, installed))
                     .collect::<Result<_>>()?,
             });
         }
@@ -404,9 +525,16 @@ impl PluginStore {
         Ok(json!({"plugin_id":id,"record":record,"active":current,"revision":state.revision}))
     }
     pub fn activate(&self, request: ActivatePluginRequest) -> Result<Value> {
-        self.change(request.expected_revision, |registry| {
+        self.activate_cancellable(request, &|| false)
+    }
+    pub(crate) fn activate_cancellable(
+        &self,
+        request: ActivatePluginRequest,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Value> {
+        self.change(request.expected_revision, cancelled, |registry| {
             let installed = registry.plugins.get_mut(&request.plugin_id).ok_or("Prepared extension was not found.")?;
-            let version = self.verify(&request.plugin_id, &request.candidate_sha256, installed, &|| false)?;
+            let version = self.verify(&request.plugin_id, &request.candidate_sha256, installed, cancelled)?;
             if version.verification == "candidate_approval_required" && request.approved_sha256.as_deref() != Some(&version.snapshot.sha256) {
                 return Err("Approve this exact candidate SHA-256 before activating content without published or fixed Git evidence.".into());
             }
@@ -425,13 +553,21 @@ impl PluginStore {
         Ok(json!({"plugin_id":request.plugin_id,"plugins":self.state(None)?}))
     }
     pub fn control(&self, action: &str, request: PluginControlRequest) -> Result<Value> {
+        self.control_cancellable(action, request, &|| false)
+    }
+    pub(crate) fn control_cancellable(
+        &self,
+        action: &str,
+        request: PluginControlRequest,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Value> {
         let project = request
             .project_root
             .as_deref()
             .map(Path::new)
             .map(project_key)
             .transpose()?;
-        self.change(request.expected_revision, |registry| {
+        self.change(request.expected_revision, cancelled, |registry| {
             if action == "removePlugin" {
                 if request.confirmed != Some(true) { return Err("Confirm removal of this extension's activation and registration.".into()); }
                 registry.plugins.remove(&request.plugin_id).ok_or("Extension was not found.")?;
@@ -439,8 +575,12 @@ impl PluginStore {
                 return Ok(());
             }
             let installed = registry.plugins.get_mut(&request.plugin_id).ok_or("Extension was not found.")?;
-            let hash = installed.current.as_ref().ok_or("Activate a verified version before enabling or trusting it.")?.clone();
-            let version = self.verify(&request.plugin_id, &hash, installed, &|| false)?;
+            let hash = if action == "rollbackPlugin" {
+                installed.previous.as_ref().ok_or("No previous extension version is available.")?
+            } else {
+                installed.current.as_ref().ok_or("Activate a verified version before enabling or trusting it.")?
+            }.clone();
+            let version = self.verify(&request.plugin_id, &hash, installed, cancelled)?;
             match action {
                 "setPluginTrust" => {
                     let trusted = request.trusted.ok_or("trusted is required.")?;
@@ -470,13 +610,12 @@ impl PluginStore {
                     installed.auto_update = enabled;
                 }
                 "rollbackPlugin" => {
-                    let previous = installed.previous.clone().ok_or("No previous extension version is available.")?;
-                    let old = self.verify(&request.plugin_id, &previous, installed, &|| false)?;
+                    let old = version;
                     if installed.trusted_profile.as_ref().is_some_and(|profile| profile != &old.profile) {
                         if request.approval_profile_sha256.as_deref() != Some(&old.profile) { return Err("Approve the previous execution profile before rollback.".into()); }
                         installed.trusted_profile = Some(old.profile); installed.hooks_enabled = false;
                     }
-                    installed.previous = installed.current.replace(previous);
+                    installed.previous = installed.current.replace(hash);
                 }
                 _ => return Err("Unsupported extension control action.".into()),
             }
@@ -523,12 +662,124 @@ impl PluginStore {
             result.push(Arc::new(PluginLease {
                 id: id.clone(),
                 root: self.version_root(id, hash)?.join("package"),
+                application_root: self.app.clone(),
                 version,
                 hooks_enabled: installed.hooks_enabled,
                 _lease: lock,
             }));
         }
         Ok(result)
+    }
+    pub(crate) fn lease_component_version(
+        &self,
+        project: &Path,
+        id: &str,
+        sha256: &str,
+        expected_profile: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Arc<PluginLease>> {
+        if cancelled() {
+            return Err("Component version lease acquisition was cancelled.".into());
+        }
+        let root = self.version_root(id, sha256)?.join("package");
+        identity(expected_profile)?;
+        let registry = self.read()?;
+        let installed = registry
+            .plugins
+            .get(id)
+            .ok_or("Component extension was not found in this managed application.")?;
+        if installed.current.is_none()
+            || !registry
+                .projects
+                .get(&project_key(project)?)
+                .and_then(|entries| entries.get(id))
+                .copied()
+                .unwrap_or(installed.enabled)
+            || installed.trusted_profile.as_deref() != Some(expected_profile)
+        {
+            return Err("Component extension activation or approval was revoked.".into());
+        }
+        let directory = package::managed_directory(&self.root, "leases")?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join(format!("{id}-{sha256}.lock")))?;
+        lock.try_lock_shared()
+            .map_err(|_| "Extension version is being removed; retry when it is available.")?;
+        let version = self.version(id, sha256, installed)?;
+        if version.profile != expected_profile {
+            return Err("The fixed component version has a different approval profile.".into());
+        }
+        let owner = Arc::new(PluginLease {
+            id: id.into(),
+            root,
+            application_root: self.app.clone(),
+            version,
+            hooks_enabled: installed.hooks_enabled,
+            _lease: lock,
+        });
+        self.verify_component_lease(project, &owner, cancelled)?;
+        Ok(owner)
+    }
+    pub(crate) fn verify_component_lease(
+        &self,
+        project: &Path,
+        owner: &PluginLease,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        if cancelled() {
+            return Err("Component lease verification was cancelled.".into());
+        }
+        if owner.application_root != self.app
+            || owner.root
+                != self
+                    .version_root(&owner.id, owner.sha256())?
+                    .join("package")
+        {
+            return Err("Component lease does not belong to this managed application.".into());
+        }
+        let project = project_key(project)?;
+        // register persists this exact Value serialization and trailing newline.
+        let mut descriptor = serde_json::to_vec_pretty(&serde_json::to_value(&owner.version)?)?;
+        descriptor.push(b'\n');
+        let descriptor = package::digest(&descriptor);
+        let eligible = |registry: &Registry| -> Result<()> {
+            let installed = registry
+                .plugins
+                .get(&owner.id)
+                .ok_or("Component extension was removed.")?;
+            if installed.current.is_none()
+                || !registry
+                    .projects
+                    .get(&project)
+                    .and_then(|entries| entries.get(&owner.id))
+                    .copied()
+                    .unwrap_or(installed.enabled)
+                || installed.trusted_profile.as_deref() != Some(&owner.version.profile)
+            {
+                return Err("Component extension activation or approval was revoked.".into());
+            }
+            if installed.versions.get(owner.sha256()) != Some(&descriptor) {
+                return Err(
+                    "Component lease no longer matches its registered version record.".into(),
+                );
+            }
+            Ok(())
+        };
+        let registry = self.read()?;
+        eligible(&registry)?;
+        self.verify(
+            &owner.id,
+            owner.sha256(),
+            &registry.plugins[&owner.id],
+            cancelled,
+        )?;
+        if cancelled() {
+            return Err("Component lease verification was cancelled.".into());
+        }
+        eligible(&self.read()?)
     }
     pub(super) fn source_for_update(
         &self,
@@ -541,5 +792,275 @@ impl PluginStore {
             .as_ref()
             .ok_or("No installed version is available.")?;
         Ok(self.version(id, current, installed)?.source_request)
+    }
+    pub(super) fn automatic_update_source(
+        &self,
+        id: &str,
+        hash: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<reverie_protocol::PluginSourceRequest> {
+        let registry = self.read()?;
+        let installed = registry.plugins.get(id).ok_or("Extension was not found.")?;
+        if installed.current.as_deref() != Some(hash) || !installed.auto_update {
+            return Err(
+                "Extension activation or automatic update changed during its check.".into(),
+            );
+        }
+        let version = self.verify(id, hash, installed, cancelled)?;
+        if installed.trusted_profile.as_deref() != Some(&version.profile) {
+            return Err("Extension approval changed during its automatic update check.".into());
+        }
+        Ok(version.source_request)
+    }
+    pub(super) fn update_lease(
+        &self,
+        project: &Path,
+        id: &str,
+        hash: &str,
+        expected: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Arc<PluginLease>> {
+        let registry = self.read()?;
+        if registry.revision != expected {
+            return Err("Extension state changed before update health validation.".into());
+        }
+        let installed = registry.plugins.get(id).ok_or("Extension was removed.")?;
+        if !installed.auto_update
+            || !registry
+                .projects
+                .get(&project_key(project)?)
+                .and_then(|entries| entries.get(id))
+                .copied()
+                .unwrap_or(installed.enabled)
+        {
+            return Err("Extension automatic update or project activation changed.".into());
+        }
+        let directory = package::managed_directory(&self.root, "leases")?;
+        let lease = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join(format!("{id}-{hash}.lock")))?;
+        lease
+            .try_lock_shared()
+            .map_err(|_| "Extension version is being removed.")?;
+        let version = self.verify(id, hash, installed, cancelled)?;
+        if installed.trusted_profile.as_deref() != Some(&version.profile)
+            || version.verification == "candidate_approval_required"
+        {
+            return Err(
+                "This update requires explicit candidate or execution-profile approval.".into(),
+            );
+        }
+        Ok(Arc::new(PluginLease {
+            id: id.into(),
+            root: self.version_root(id, hash)?.join("package"),
+            application_root: self.app.clone(),
+            version,
+            hooks_enabled: false,
+            _lease: lease,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn directory() -> tempfile::TempDir {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".runtime/extension-commit-tests");
+        fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[test]
+    fn cancelled_edit_does_not_replace_activation_record() {
+        let app = directory();
+        let store = PluginStore::new(app.path()).unwrap();
+        store.change(None, &|| false, |_| Ok(())).unwrap();
+        let before = fs::read(store.root.join("active.json")).unwrap();
+        let cancelled = Cell::new(false);
+        let result = store.change(Some(1), &|| cancelled.get(), |registry| {
+            registry
+                .projects
+                .insert("uncommitted".into(), BTreeMap::new());
+            cancelled.set(true);
+            Ok(())
+        });
+        assert!(result.is_err(), "cancelled in-memory edit was committed");
+        assert_eq!(fs::read(store.root.join("active.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn writer_wait_cancellation_returns_before_lock_release() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        let app = directory();
+        let store = PluginStore::new(app.path()).unwrap();
+        store.change(None, &|| false, |_| Ok(())).unwrap();
+        let before = fs::read(store.root.join("active.json")).unwrap();
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store.root.join("activation.lock"))
+            .unwrap();
+        writer.try_lock().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let (waiting, ready) = mpsc::sync_channel(1);
+        let (completed, result) = mpsc::sync_channel(1);
+        let (entered_wait, finished_while_locked) = std::thread::scope(|scope| {
+            let writer = writer;
+            scope.spawn(|| {
+                let checks = Cell::new(0);
+                let result = store.change(
+                    Some(1),
+                    &|| {
+                        let checked = checks.get();
+                        checks.set(checked + 1);
+                        if checked == 1 {
+                            waiting.send(()).unwrap();
+                        }
+                        cancelled.load(Ordering::SeqCst)
+                    },
+                    |registry| {
+                        registry
+                            .projects
+                            .insert("uncommitted".into(), BTreeMap::new());
+                        Ok(())
+                    },
+                );
+                completed
+                    .send(result.map_err(|error| error.to_string()))
+                    .unwrap();
+            });
+            let entered_wait = ready.recv_timeout(Duration::from_secs(5));
+            cancelled.store(true, Ordering::SeqCst);
+            let finished_while_locked = result.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            (entered_wait, finished_while_locked)
+        });
+        entered_wait.expect("activation writer did not retry the held lock");
+        let error = finished_while_locked
+            .expect("activation writer ignored cancellation until lock release")
+            .expect_err("cancelled activation writer committed");
+        assert!(error.contains("cancel"));
+        assert_eq!(fs::read(store.root.join("active.json")).unwrap(), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_during_replacement_retry_does_not_commit() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::{Duration, Instant};
+
+        let app = directory();
+        let store = PluginStore::new(app.path()).unwrap();
+        store.change(None, &|| false, |_| Ok(())).unwrap();
+        let registry = store.root.join("active.json");
+        let before = fs::read(&registry).unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&registry)
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let (edited, ready) = mpsc::sync_channel(0);
+        let result = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                store.change(Some(1), &|| cancelled.load(Ordering::SeqCst), |registry| {
+                    registry
+                        .projects
+                        .insert("uncommitted".into(), BTreeMap::new());
+                    edited.send(()).unwrap();
+                    Ok(())
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !fs::read_dir(&store.root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp")
+            }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "atomic replacement did not start"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            cancelled.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            drop(reader);
+            pending.join().unwrap()
+        });
+        assert!(
+            result.is_err(),
+            "cancelled replacement retry committed activation"
+        );
+        assert_eq!(fs::read(&registry).unwrap(), before);
+    }
+
+    #[test]
+    fn cancelled_registration_retracts_only_the_new_version() {
+        let app = directory();
+        let store = PluginStore::new(app.path()).unwrap();
+        store.change(None, &|| false, |_| Ok(())).unwrap();
+        let before = fs::read(store.root.join("active.json")).unwrap();
+        let staging = tempfile::tempdir_in(store.root()).unwrap();
+        let package = staging.path().join("package");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("plugin.json"),
+            r#"{"name":"cancel-fixture","version":"1.0.0","license":"MIT"}"#,
+        )
+        .unwrap();
+        fs::write(package.join("LICENSE"), "MIT test fixture\n").unwrap();
+        fs::create_dir_all(package.join("skills/sample")).unwrap();
+        fs::write(
+            package.join("skills/sample/SKILL.md"),
+            "---\nname: sample\ndescription: Cancellation fixture\n---\nSample\n",
+        )
+        .unwrap();
+        let snapshot = package::inspect(&package, &|| false).unwrap();
+        let metadata = manifest::inspect(&package, None, &snapshot).unwrap();
+        let id = package::digest(b"cancel-registration");
+        let target = store.version_root(&id, &snapshot.sha256).unwrap();
+        let retained = target.parent().unwrap().join(package::digest(b"retained"));
+        fs::create_dir_all(&retained).unwrap();
+        fs::write(retained.join("evidence"), "preserve").unwrap();
+        let version = Version {
+            snapshot,
+            metadata,
+            source: json!({"kind":"directory"}),
+            source_request: serde_json::from_value(json!({"kind":"directory","location":package}))
+                .unwrap(),
+            verification: "candidate_approval_required".into(),
+            profile: package::digest(b"profile"),
+        };
+        let staging_path = staging.path().to_owned();
+        let result = store.register(&id, version, staging, Some(1), &|| target.exists());
+        assert!(result.is_err(), "cancelled registration was committed");
+        assert!(!target.exists(), "cancelled new version was left published");
+        assert!(!staging_path.exists(), "cancelled staging was not released");
+        assert_eq!(fs::read(store.root.join("active.json")).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(retained.join("evidence")).unwrap(),
+            "preserve"
+        );
     }
 }

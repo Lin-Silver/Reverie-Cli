@@ -18,8 +18,8 @@ function isolatedHtml(text: string): string {
   return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">${parsed.documentElement.outerHTML}`;
 }
 
-export function FileBrowser({ root, running, requested, onDraft }: {
-  root: string; running: boolean; requested: { path: string; line: number; sequence: number } | null; onDraft: (value: string) => void;
+export function FileBrowser({ root, sessionId, assistantId, running, requested, onDraft }: {
+  root: string; sessionId?: string; assistantId?: 'aio'; running: boolean; requested: { path: string; line: number; sequence: number } | null; onDraft: (value: string) => void;
 }) {
   const { t } = useI18n();
   const [directories, setDirectories] = useState<Record<string, DirectoryListing>>({});
@@ -41,7 +41,7 @@ export function FileBrowser({ root, running, requested, onDraft }: {
   const dirty = Boolean(document && text !== document.text);
   const draftKey = document ? `${root}\0${document.relativePath}` : "";
   const latest = useRef({ dirty, text, document }); latest.current = { dirty, text, document };
-  const call = useCallback(<T,>(operation: string, payload: Record<string, unknown> = {}) => window.reverie.workbench(operation, { ...payload, projectRoot: root }) as Promise<T>, [root]);
+  const call = useCallback(<T,>(operation: string, payload: Record<string, unknown> = {}) => window.reverie.workbench(operation, { ...payload, projectRoot: root, sessionId, assistantId }) as Promise<T>, [root,sessionId,assistantId]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current++; }; }, []);
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => { if (drafts.size) { event.preventDefault(); event.returnValue = ""; } };
@@ -140,7 +140,7 @@ export function FileBrowser({ root, running, requested, onDraft }: {
         <div className="workbench-toolbar file-editor-tools">
           {document && <button type="button" aria-pressed={editing} onClick={() => setEditing(!editing)}>{t(editing ? "预览" : "编辑文件")}</button>}
           <button type="button" disabled={busy} onClick={() => dirty ? setPending({ path: preview.relativePath, line }) : void open(preview.relativePath, line, preview.offset)}>{t("重新加载")}</button>
-          <button type="button" onClick={() => void call<{ error: string }>("open-editor", { file: preview.relativePath }).then(result => { if (result.error) setError(result.error); }).catch(cause => setError(String(cause)))}>{t("系统打开")}</button>
+          <button type="button" disabled={preview.snapshot} title={preview.snapshot ? t("安全快照仅支持应用内预览") : undefined} onClick={() => void call<{ error: string }>("open-editor", { file: preview.relativePath }).then(result => { if (result.error) setError(result.error); }).catch(cause => setError(String(cause)))}>{t("系统打开")}</button>
           {preview.kind === "image" && <><button type="button" onClick={() => setZoom(Math.max(.1, zoom - .25))}>−</button><span>{Math.round(zoom * 100)}%</span><button type="button" onClick={() => setZoom(Math.min(8, zoom + .25))}>+</button></>}
           <small>{document ? `UTF-8 · ${document.newline.toUpperCase()}` : `${preview.kind} · ${preview.size} B`}</small>
         </div>

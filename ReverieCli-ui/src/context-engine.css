@@ -26,8 +26,22 @@
 .context-evidence summary {cursor:pointer;overflow-wrap:anywhere;}
 .context-evidence summary small {display:block;margin-top:4px;}
 .context-evidence pre {white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;border-radius:8px;background:var(--panel-2);font-family:var(--font-mono);font-size:var(--font-small);}
+.project-memory>code {display:block;overflow-wrap:anywhere;}
+.project-memory pre {max-height:28rem;overflow:auto;}
 .context-remove {position:fixed;inset:50% auto auto 50%;margin:0;transform:translate(-50%,-50%);width:min(480px,calc(100vw - 32px));z-index:120;padding:24px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow);}
 .context-remove::backdrop {background:rgba(0,0,0,.45);}
 .context-remove h2 {margin:0 0 12px;font-size:var(--font-heading-md);}
 .context-remove p {margin:0 0 20px;color:var(--muted);line-height:1.6;}
+.lsp-heading {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}
+.lsp-servers {display:grid;gap:12px;min-width:0;}
+.lsp-servers article {display:grid;gap:10px;min-width:0;border-top:1px solid var(--border);padding-top:12px;}
+.lsp-servers h3 {margin:0;font-size:var(--font-body);overflow-wrap:anywhere;}
+.lsp-servers summary {cursor:pointer;color:var(--muted);}
+.lsp-identity {display:grid;gap:8px;min-width:0;margin:12px 0;}
+.lsp-identity>div {display:grid;grid-template-columns:100px minmax(0,1fr);gap:10px;}
+.lsp-identity dt {color:var(--muted);font-size:var(--font-small);}
+.lsp-identity dd {margin:0;min-width:0;overflow-wrap:anywhere;}
+.lsp-identity code {display:block;white-space:pre-wrap;font-size:var(--font-small);overflow-wrap:anywhere;}
+.lsp-review {width:min(660px,calc(100vw - 32px));max-height:74vh;overflow:auto;padding:20px;display:grid;gap:12px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow);}
+.lsp-review h2,.lsp-review p {margin:0;}
 @media(max-width:850px) {.context-fields,.context-query {grid-template-columns:minmax(0,1fr);} .context-section {padding:16px;} .context-query button {justify-self:start;}}

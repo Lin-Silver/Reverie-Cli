@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {execFileSync} from 'node:child_process';
+
+const [executableArg, reportArg] = process.argv.slice(2);
+assert(executableArg && reportArg, 'Supply the unpacked desktop executable and a new report path');
+const executable = path.resolve(executableArg), report = path.resolve(reportArg);
+assert(!fs.existsSync(report), 'Preserve previous evidence');
+const require = createRequire(path.resolve('ReverieCli-ui/package.json'));
+const asar = require('@electron/asar');
+const archive = path.join(path.dirname(executable), 'resources/app.asar');
+const manifestPath = 'dist-electron/reverie-trusted-kernels.json';
+const manifest = JSON.parse(asar.extractFile(archive, manifestPath).toString('utf8'));
+const kernel = path.join(path.dirname(executable), 'reverie.exe');
+const sha256 = createHash('sha256').update(fs.readFileSync(kernel)).digest('hex');
+const info = JSON.parse(execFileSync(kernel, ['--kernel-info'], {encoding: 'utf8', windowsHide: true}));
+assert.equal(manifest.schema, 'reverie.trusted-kernels.v1');
+assert(manifest.kernels.some(entry => entry.sha256 === sha256 && entry.version === info.version && entry.platform === info.platform && entry.arch === info.arch && entry.bridge_protocol === info.bridge_protocol), 'The immutable app manifest must bind this actual bundled kernel');
+const build = JSON.parse(asar.extractFile(archive, 'dist-electron/reverie-build.json').toString('utf8'));
+assert.equal(build.version, info.version);
+fs.mkdirSync(path.dirname(report), {recursive: true});
+fs.writeFileSync(report, JSON.stringify({passed: true, executable, archive, manifestPath, sha256, info, build}, null, 2) + '\n');
+console.log(JSON.stringify({passed: true, report, sha256, build: build.id}));

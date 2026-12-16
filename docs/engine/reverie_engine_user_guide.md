@@ -1,5 +1,7 @@
 # Reverie Engine User Guide
 
+> 历史 Python 2.5.5 内置运行时资料。它不是独立 Reverie Engine 编辑器的手册，也不证明 Rust Gamer 已完整实现。当前 [modes.rs](../../ReverieCli-rs/crates/core/src/modes.rs)仍对未迁移的完整 Gamer 工作流明确报错；3.0 四作品和导出/运行验收保留在[完整任务范围](../../tasks/rust-3.0/README.md)。官方 Live2D/Cubism 已[移除](../../tasks/rust-3.0/live2d-scope-removal-20261212.md)。
+
 ## Overview
 
 `reverie_engine` is Reverie CLI's canonical built-in runtime surface.

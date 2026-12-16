@@ -170,6 +170,7 @@ impl KernelHost {
                             .unwrap_or_default(),
                         execution_root: &run.execution_root,
                         keep_last_messages: None,
+                        plugin_command: run.plugin_command.as_ref(),
                     },
                     &pending.operation,
                     sink,

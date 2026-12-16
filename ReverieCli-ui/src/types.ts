@@ -233,6 +233,8 @@ export interface ReasoningCapability {
 }
 
 export interface ModelRecord {
+  selectable?: boolean;
+  unavailable_reason?: string;
   id: string;
   profile_id?: string;
   model?: string;
@@ -262,6 +264,7 @@ export interface ConfigField {
   label: string;
   kind: "text" | "secret" | "url" | "path" | "choice" | "bool" | "int" | "float";
   choices?: string[];
+  labels?: Record<string, string>;
   optional?: boolean;
   multiline?: boolean;
   min?: number;
@@ -350,14 +353,18 @@ export interface ModelSource {
   active: boolean;
   selected_model_id: string;
   selected_profile_id?: string | null;
-  selected_reasoning: ReasoningCapability;
+  selected_reasoning?: ReasoningCapability;
   models: ModelRecord[];
-  config_fields: ConfigField[];
+  config_fields?: ConfigField[];
   config?: {
     values: Record<string, unknown>;
     configured_secrets: Record<string, boolean>;
   };
   catalog_live?: boolean;
+  catalog_stale?: boolean;
+  catalog_status?: "live" | "stale" | "unavailable";
+  catalog_fetched_at?: string | null;
+  catalog_error?: string | null;
   modalities?: {
     live: boolean;
     llm: number;
@@ -505,6 +512,24 @@ export interface SettingsState {
   items: SettingItem[];
   config_path: string;
   workspace_mode: boolean;
+  media?: MediaConfigurationState;
+}
+
+/** Public projection from continuation06 media_settings::inspect; never contains a key value. */
+export type MediaSection = "text_to_image" | "text_to_video";
+export interface MediaConnectionState {
+  enabled: boolean;
+  api_format: "openai" | "agnes";
+  base_url: string;
+  default_model: string;
+  api_key_env: string;
+  has_api_key: boolean;
+}
+export interface MediaConfigurationState {
+  text_to_image: MediaConnectionState;
+  text_to_video: MediaConnectionState;
+  diagnostics: Record<string, unknown>[];
+  migration: { required: boolean; config_digest: string };
 }
 
 export interface PluginRecord extends Partial<Pick<NativePluginRecord,'active_sha256'|'approval_profile_sha256'|'hooks_enabled'|'auto_update'|'previous_sha256'|'source'|'candidates'>> {
@@ -582,6 +607,11 @@ export interface FileChange {
 }
 
 export interface RecoveryState {
+  available?: boolean;
+  session_id?: string;
+  revision?: number;
+  diagnostic?: { code?: string; [key: string]: unknown };
+  journals?: { id: string; checkpoint_id: string; status: string; paths: string[]; error_count: number }[];
   summary: Record<string, unknown>;
   checkpoints: CheckpointRecord[];
   operations: OperationRecord[];
@@ -603,6 +633,7 @@ export interface DesktopState {
 
 export interface PromptResult {
   success: boolean;
+  state?: string;
   prompt: string;
   output_text: string;
   thinking_text: string;
@@ -763,6 +794,7 @@ export interface ContextUsage {
 }
 
 export interface DesktopPaths {
+  pluginStartupEvents?: Record<string,unknown>[];
   desktopExecutable?: string;
   desktopBuild?: {version:string;id:string;builtAt:string;platform:string;arch:string} | null;
   projectRoot: string;

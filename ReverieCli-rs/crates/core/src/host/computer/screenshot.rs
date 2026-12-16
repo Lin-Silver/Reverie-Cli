@@ -168,6 +168,12 @@ impl Desktop {
             ));
         }
         let path = save(&run.data, &filename, &bytes).map_err(capture_error)?;
+        let receipt = json!({"schema":"reverie.computer-image.v1","image_id":image_id,"filename":filename,
+            "sha256":crate::plugins::package::digest(&bytes),"byte_length":bytes.len(),
+            "project_root":run.root,"execution_root":run.execution_root,"session_id":run.session,
+            "run_id":run.id,"assistant_id":if run.assistant {json!("aio")} else {Value::Null}});
+        crate::support_actions::save_computer_image_receipt(&run.data, &filename, &receipt)
+            .map_err(capture_error)?;
         #[cfg(windows)]
         {
             self.pointer = pointer;
@@ -182,6 +188,17 @@ impl Desktop {
         data["image_id"] = json!(image_id);
         data["path"] = json!(path);
         data["model_visible"] = json!(vision);
+        for key in [
+            "sha256",
+            "byte_length",
+            "project_root",
+            "execution_root",
+            "session_id",
+            "run_id",
+            "assistant_id",
+        ] {
+            data[key] = receipt[key].clone();
+        }
         Ok(json!({"version":"2.6","ok":true,"command":"screenshot","data":data}))
     }
 }
@@ -257,18 +274,19 @@ impl Run {
     // Adapt at the provider boundary. History contains the local artifact and window identity.
     // Group all tool responses for the same assistant turn before supplying their image blocks.
     pub(in crate::host) async fn desktop_messages(&self) -> Result<Cow<'_, [Value]>> {
+        let input = self.plugin_messages()?;
         let Some(state) = self.desktop.get() else {
-            return Ok(Cow::Borrowed(&self.messages));
+            return Ok(input);
         };
         let state = state.lock().await;
         #[cfg(windows)]
         let mut state = state;
         if state.screenshots.is_empty() {
-            return Ok(Cow::Borrowed(&self.messages));
+            return Ok(input);
         }
-        let mut projected = Vec::with_capacity(self.messages.len() + 1);
+        let mut projected = Vec::with_capacity(input.len() + 1);
         let mut blocks = Vec::new();
-        for m in &self.messages {
+        for m in input.iter() {
             if m["role"] != "tool" && !blocks.is_empty() {
                 projected.push(json!({"role":"user","content":std::mem::take(&mut blocks)}));
             }

@@ -12,7 +12,7 @@ export type DiffScope = "working" | "staged" | "commit" | "branch" | "round";
 export interface GitFile { path: string; oldPath?: string; status: string; binary: boolean; additions: number; deletions: number; directory?: boolean }
 export interface GitSnapshot { root: string; version: string; indexVersion: string; head: string; branch: string; files: GitFile[]; scope: DiffScope; base: string; conflicts: string[] }
 export interface FilePatch { path: string; version: string; text: string; totalLines: number; offset: number; next: number | null; binary: boolean; hunks: string[]; oldLine?:number;newLine?:number;hunkIndex?:number }
-export interface Preview { path: string; relativePath: string; version: string; kind: "text" | "markdown" | "image" | "pdf" | "html" | "unsupported"; text?: string; url?: string; size: number; modifiedAt: string; totalLines: number; offset: number; next: number | null }
+export interface Preview { path: string; relativePath: string; version: string; kind: "text" | "markdown" | "image" | "pdf" | "html" | "unsupported"; text?: string; url?: string; size: number; modifiedAt: string; totalLines: number; offset: number; next: number | null; snapshot?: boolean }
 export interface DirectoryEntry { name: string; path: string; directory: boolean; outside?: boolean }
 export interface DirectoryListing { directory: string; entries: DirectoryEntry[]; truncated: boolean }
 export interface EditorFile { relativePath: string; version: string; text: string; size: number; newline: "lf" | "crlf"; bom: boolean }
@@ -20,7 +20,7 @@ export interface PushPlan { version: string; head: string; branch: string; remot
 
 export async function gitOutput(root: string, args: string[]): Promise<string> {
   try { return (await run("git", args, { cwd: root, windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout: 120_000 })).stdout; }
-  catch (error) { const e = error as Error & { stderr?: string; stdout?: string }; throw new Error([e.message, e.stderr, e.stdout].filter(Boolean).join("\n")); }
+  catch (error) { const e = error as Error & { stderr?: string; stdout?: string }; const parts = [e.message]; for (const detail of [e.stderr, e.stdout]) if (detail && !parts.some(part => part.includes(detail))) parts.push(detail); throw new Error(parts.join("\n")); }
 }
 const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 async function repository(root: string): Promise<string> { return realpath((await gitOutput(root, ["rev-parse", "--show-toplevel"])).trim()); }

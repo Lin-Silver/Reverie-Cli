@@ -1,10 +1,12 @@
 # Runtime Plugin Source Tree
 
+> Scope checked on 2026-12-12: current native plugin lifecycle is in [plugins.rs](../ReverieCli-rs/crates/core/src/plugins.rs). Source-plugin `-RC` protocol and historical Python `/plugins deploy/run/models` examples below are separate from the current Rust terminal command family; use its [CLI reference](../docs/CLI_COMMANDS.md). The public [plugins-latest API](https://api.github.com/repos/Lin-Silver/Reverie-Cli/releases/tags/plugins-latest) currently lists three EXEs and one manifest; this inventory check did not run those programs.
+
 Plugins in Reverie CLI are portable software/runtime bundles, not another user-facing prompt layer beside Skills or MCP. They help users deploy and run heavyweight local environments beside `reverie.exe`, while protocol-ready plugin executables can also expose focused `rc_*` tools to the AI.
 
 ## Directory Roles
 
-- `reverie/plugin/`
+- `ReverieCli-py/reverie/plugin/` (historical Python manager; native manager is `ReverieCli-rs/crates/core/src/plugins.rs`)
   Main-process discovery, manifest parsing, protocol handshakes, dynamic `rc_*` tool exposure, and `/plugins` command integration.
 - `plugins/<plugin-id>/`
   Source for one official or optional runtime plugin before packaging.
@@ -27,7 +29,7 @@ executables are separate from these three plugin sources.
 
 ## Plugin Release
 
-Compiled official plugins use the dedicated `plugins-latest` GitHub Release, separate from the core/desktop Release. Changes under `plugins/` or the shared plugin protocol trigger the plugin workflow, which rebuilds all three official Windows x64 executables, validates their `-RC` handshakes, and prepares `plugins-manifest.json`. Every `main` push also refreshes the separate core/desktop prerelease. The Ren'Py plugin has a compiled build entry; its external SDK is installed on demand. Live2D/Cubism is no longer distributed as an official plugin, and Cubism SDK/Core files are not bundled.
+Compiled official plugins use the dedicated `plugins-latest` GitHub Release, separate from the core/desktop Release. Changes under `plugins/` or the shared plugin protocol trigger the plugin workflow, which rebuilds all three official Windows x64 executables, validates their `-RC` handshakes, and prepares `plugins-manifest.json`. A push builds candidate artifacts; the current plugin publish job requires a manual workflow run on `main`. Rust core candidate builds do not publish a core/desktop prerelease on every push. The Ren'Py plugin has a compiled build entry; its external SDK is installed on demand. Live2D/Cubism is no longer distributed as an official plugin, and Cubism SDK/Core files are not bundled.
 
 ## Fixed Protocol
 

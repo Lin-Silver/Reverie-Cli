@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { focusableElements } from "./focusable-elements";
 
 /** Native top-layer placement keeps menus above scroll containers and side panels. */
 export function FloatingMenu({ children, className, close, side = "bottom", label, autoFocus = true }: {
@@ -37,12 +38,13 @@ export function FloatingMenu({ children, className, close, side = "bottom", labe
     const outside = (event: PointerEvent) => { if (event.target instanceof Node && !element.contains(event.target) && !anchor.contains(event.target)) dismiss(); };
     const focusOutside = (event: FocusEvent) => { if (event.target instanceof Node && !element.contains(event.target) && !anchor.contains(event.target)) dismiss(); };
     const key = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); anchor.focus(); }
     };
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(position);
     observer?.observe(element);
     observer?.observe(anchor);
-    if (autoFocus) element.querySelector<HTMLElement>("input,button:not(:disabled)")?.focus();
+    if (autoFocus) focusableElements(element)[0]?.focus();
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", focusOutside);
     document.addEventListener("keydown", key, true);
@@ -63,13 +65,14 @@ export function FloatingMenu({ children, className, close, side = "bottom", labe
   }, [side, autoFocus]);
   useLayoutEffect(() => { reposition.current?.(); });
   return <><span ref={marker} hidden />{createPortal(<div ref={menu} role={label ? "dialog" : undefined} aria-label={label} popover={typeof HTMLElement.prototype.showPopover === "function" ? "manual" : undefined} className={`${className} floating-menu`} onPointerDown={event => event.stopPropagation()} onMouseDown={event => event.stopPropagation()} onKeyDown={event => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const buttons = focusableElements<HTMLButtonElement>(event.currentTarget, "button:not(:disabled)");
     if (!buttons.length) return;
     event.preventDefault(); event.stopPropagation();
     const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (current + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : current < 0 ? (event.key === "ArrowDown" ? 0 : buttons.length - 1) : (current + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
     buttons[next]?.focus();
   }}>{children}</div>, document.body)}</>;
 }

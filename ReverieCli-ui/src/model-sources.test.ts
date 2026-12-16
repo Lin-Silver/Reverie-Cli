@@ -8,10 +8,12 @@ import {
   customProviderIdOf,
   customSourceId,
   expandModelSources,
+  modelReasoningForPicker,
   settingsModelSources,
   visibleModelSources,
 } from "./model-sources";
 import type { CustomProviderModel, CustomProviderRecord, DesktopState, ModelSource, ReasoningCapability } from "./types";
+import nativeCustomFixture from "./fixtures/native-main14-custom-source.json";
 
 const noReasoning: ReasoningCapability = { control: "none", options: [], value: "" };
 const effortReasoning: ReasoningCapability = {
@@ -239,4 +241,16 @@ it("updates a custom selection without replacing unrelated catalog rows", () => 
   expect(second.models[0]).toBe(model);
   expect(second.model_context_limits[model.id]).toBe(96000);
   expect(update!.models.sources[1].selected_reasoning).toBe(effortReasoning);
+});
+
+describe("modelReasoningForPicker", () => {
+  it("uses actual model reasoning when the native Custom aggregate omits selected reasoning", () => {
+    const aggregate = structuredClone(nativeCustomFixture) as ModelSource;
+    expect(aggregate).not.toHaveProperty("selected_reasoning");
+    const active = expandModelSources([aggregate]).find(item => item.active)!;
+    const selected = active.models.find(item => item.id === active.selected_model_id)!;
+    expect(modelReasoningForPicker(active, selected)).toEqual(selected.reasoning);
+    const explicit = { ...selected.reasoning, value: "low" };
+    expect(modelReasoningForPicker({ ...active, selected_reasoning: explicit }, selected)).toEqual(explicit);
+  });
 });

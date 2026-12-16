@@ -16,10 +16,43 @@ use uuid::Uuid;
 mod manual;
 pub(super) use manual::{DeferredContext, is_tool, tool_definition};
 
+#[cfg(test)]
+mod resume_tests;
+
 pub(super) struct ResumedUser {
     pub source: ContextSource,
     pub sequence: i64,
     pub message: Value,
+    pub prompt: String,
+}
+
+fn resumed_prompt(user: &Value) -> Result<String> {
+    let content = &user["content"];
+    let mut media = false;
+    let fallback = if let Some(text) = content.as_str() {
+        text.to_owned()
+    } else if let Some(parts) = content.as_array() {
+        parts
+            .iter()
+            .filter_map(|part| match part["type"].as_str().unwrap_or("") {
+                "text" | "input_text" | "output_text" => part["text"].as_str(),
+                "local_image" | "local_video" | "image" | "image_url" | "input_image" | "video"
+                | "video_url" | "input_video" | "audio" | "input_audio" | "input_file" => {
+                    media = true;
+                    None
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
+    let prompt = user["raw_prompt"].as_str().unwrap_or(&fallback);
+    if prompt.trim().is_empty() && fallback.trim().is_empty() && !media {
+        return Err("The saved request has no recoverable text or media content.".into());
+    }
+    Ok(prompt.to_owned())
 }
 
 pub struct PendingCompaction {
@@ -46,6 +79,7 @@ struct ReductionTarget<'a> {
     system: &'a str,
     execution_root: &'a std::path::Path,
     keep_last_messages: Option<usize>,
+    plugin_command: Option<&'a super::plugin_commands::Invocation>,
 }
 
 pub(super) fn capacity(config: &Value) -> usize {
@@ -69,8 +103,60 @@ pub(crate) fn usage(messages: &[Value], config: &Value) -> Value {
         "media_estimated":counted.media_estimated,"fallback_reason":counted.fallback_reason})
 }
 
+fn message_threshold(config: &Value) -> u64 {
+    config["compaction_message_threshold"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .unwrap_or(95)
+}
+
+fn ordinary_due(config: &Value, tokens: usize, count: u64) -> bool {
+    if config["compaction_message_mode"] == true {
+        count >= message_threshold(config)
+    } else {
+        compaction::needs_compression(tokens, capacity(config))
+    }
+}
+
+pub(super) fn automatic_reduction_due(run: &Run) -> Result<bool> {
+    let tokens = compaction::count_messages(&run.plugin_messages()?).tokens;
+    let count = if run.config["compaction_message_mode"] == true {
+        lock(&run.store)?
+            .assistant_message_cycle(&run.session)?
+            .count
+    } else {
+        0
+    };
+    Ok(ordinary_due(&run.config, tokens, count)
+        || compaction::needs_handoff(tokens, capacity(&run.config)))
+}
+
+pub(crate) fn frequency_usage(
+    store: &SessionStore,
+    session: &str,
+    config: &Value,
+) -> Result<Value> {
+    let cycle = store.assistant_message_cycle(session)?;
+    Ok(
+        json!({"mode":if config["compaction_message_mode"]==true {"assistant_messages"}else{"tokens"},
+        "original_assistant_messages":cycle.count,"threshold":message_threshold(config),
+        "boundary_sequence":cycle.boundary_sequence}),
+    )
+}
+
+fn run_usage(run: &Run) -> Result<Value> {
+    let mut current = usage(&run.plugin_messages()?, &run.config);
+    let store = lock(&run.store)?;
+    current["compaction_policy"] = frequency_usage(&store, &run.session, &run.config)?;
+    current["basis"] = json!("native_next_request_estimate");
+    Ok(current)
+}
+
 impl KernelHost {
     pub(super) fn resumed_user(&self, payload: &Value) -> Result<ResumedUser> {
+        if payload["freshSession"] == true {
+            return Err("A fresh conversation cannot resume a saved request.".into());
+        }
         if payload["promptAlreadySaved"] == true {
             return Err("Ordinary resume cannot use the AiO saved-prompt flag.".into());
         }
@@ -80,9 +166,6 @@ impl KernelHost {
             .ok_or("Resuming requires a conversation identity.")?;
         let mut kernel = lock(&self.kernel)?;
         kernel.configure_assistant(payload)?;
-        if kernel.assistant_mode {
-            return Err("Use the AiO task control to resume an AiO branch.".into());
-        }
         if let Some(root) = payload["projectRoot"].as_str() {
             kernel.configure_project(root)?;
         }
@@ -93,19 +176,37 @@ impl KernelHost {
             .rev()
             .find(|entry| entry.message["role"] == "user")
             .ok_or("The conversation has no saved user request to resume.")?;
-        let text = user.message["content"].as_str().filter(|text| !text.trim().is_empty())
-            .ok_or("The saved request is not a text prompt; multimodal resume has not yet been migrated.")?;
+        let prompt = resumed_prompt(&user.message)?;
         for field in ["prompt", "message"] {
             if let Some(value) = payload.get(field)
-                && value != text
+                && value.as_str() != Some(prompt.as_str())
+                && !(user.message["raw_prompt"].as_str().is_none()
+                    && user.message.get("content") == Some(value))
             {
-                return Err("The resumed request must match the complete saved user text.".into());
+                return Err(
+                    "The resumed request must match the complete saved user prompt.".into(),
+                );
+            }
+        }
+        for key in ["attachment", "attachments"] {
+            if let Some(requested) = payload.get(key) {
+                let matches = match user.message.get(key) {
+                    Some(original) => requested == original,
+                    None => requested.is_null() || requested.as_array().is_some_and(Vec::is_empty),
+                };
+                if !matches {
+                    return Err(
+                        "The resumed attachments differ from the complete saved user payload."
+                            .into(),
+                    );
+                }
             }
         }
         Ok(ResumedUser {
             source: snapshot.source.clone(),
             sequence: user.sequence,
             message: user.message.clone(),
+            prompt,
         })
     }
 
@@ -151,14 +252,23 @@ impl KernelHost {
             .map(|root| crate::config::canonical_project(std::path::Path::new(root)))
             .transpose()?
             .unwrap_or_else(|| kernel.project_root.clone());
-        let defaults = kernel.config.effective()?;
+        let defaults = kernel.scoped_effective()?;
         let snapshot = page
             .metadata
             .get("runtime_config")
             .cloned()
             .unwrap_or_else(|| models::capture(&defaults));
-        let config = models::resolve(&defaults, &snapshot)?;
-        let model = match models::active(&config) {
+        let mut config = models::resolve(&defaults, &snapshot)?;
+        config["request_context"] = crate::request_identity::context(
+            Some(&session),
+            &kernel.project_root,
+            crate::request_identity::parent_session(&page.metadata),
+        );
+        let model = match if operation.needs_model() {
+            models::active_for_execution(&config)?
+        } else {
+            models::active(&config)
+        } {
             Some(model) => model,
             None if operation.needs_model() => {
                 return Err("Select a configured model before compacting context.".into());
@@ -174,12 +284,16 @@ impl KernelHost {
         let control = Arc::new(RunControl {
             cancel: CancellationToken::new(),
             commit_gate: Default::default(),
+            output: Default::default(),
+            pause_phase: Mutex::new(super::PausePhase::Running),
+            pause_changed: Default::default(),
             session_id: session.clone(),
             project_root: kernel.project_root.clone(),
             assistant: kernel.assistant_mode,
             approval_ready: Default::default(),
             approvals: Mutex::new(Default::default()),
             questions: Mutex::new(Default::default()),
+            shutdown_question: Default::default(),
         });
         active.insert(id.clone(), control.clone());
         Ok(PendingCompaction {
@@ -214,6 +328,7 @@ impl KernelHost {
                     system: "",
                     execution_root: &pending.execution_root,
                     keep_last_messages: None,
+                    plugin_command: None,
                 },
                 &pending.operation,
                 &sink,
@@ -240,10 +355,13 @@ impl KernelHost {
         let fields = (|| -> Result<Value> {
             let (messages, report) = result?;
             let mut store = lock(&pending.store)?;
+            let mut current_usage = usage(&messages, &pending.config);
+            current_usage["compaction_policy"] =
+                frequency_usage(&store, &pending.session, &pending.config)?;
             Ok(
                 json!({"success":report.get("success").unwrap_or(&report["changed"]),"message":report["message"],"compaction":report,
                 "session":store.page(&pending.session,None,200)?,"sessions":store.list()?,
-                "usage":usage(&messages,&pending.config),"session_id":pending.session,"run_id":pending.id,"project_root":pending.project,
+                "usage":current_usage,"session_id":pending.session,"run_id":pending.id,"project_root":pending.project,
                 "recovery":{"available":false,"status":"migration_pending","summary":{"available":false},"operations":[],"checkpoints":[]},
                 "context_engine":pending.context_engine}),
             )
@@ -279,6 +397,7 @@ impl KernelHost {
             (snapshot, checkpoint)
         };
         let options = CompactionOptions {
+            assistant_message_mode: target.config["compaction_message_mode"] == true,
             focus: focus.into(),
             system_context: target.system.into(),
             max_tokens: capacity(target.config),
@@ -286,7 +405,17 @@ impl KernelHost {
             keep_last_messages: target.keep_last_messages,
             ..Default::default()
         };
-        let Some(mut request) = compaction::prepare(&snapshot, &checkpoint, kind, &options)? else {
+        let model_snapshot = target
+            .plugin_command
+            .map(|command| command.model_snapshot(&snapshot))
+            .transpose()?;
+        let Some(mut request) = compaction::prepare(
+            model_snapshot.as_ref().unwrap_or(&snapshot),
+            &checkpoint,
+            kind,
+            &options,
+        )?
+        else {
             return Ok((
                 snapshot.messages(),
                 json!({"changed":false,"message":"No complete older context needs reduction."}),
@@ -384,9 +513,25 @@ impl KernelHost {
         sink: &EventSink,
     ) -> Result<()> {
         let max = capacity(&run.config);
-        if !compaction::needs_compression(compaction::count_messages(&run.messages).tokens, max) {
-            let mut current = usage(&run.messages, &run.config);
-            current["basis"] = json!("native_next_request_estimate");
+        let count = if run.config["compaction_message_mode"] == true {
+            lock(&run.store)?
+                .assistant_message_cycle(&run.session)?
+                .count
+        } else {
+            0
+        };
+        let regular = ordinary_due(
+            &run.config,
+            compaction::count_messages(&run.plugin_messages()?).tokens,
+            count,
+        );
+        if !regular
+            && !compaction::needs_handoff(
+                compaction::count_messages(&run.plugin_messages()?).tokens,
+                max,
+            )
+        {
+            let current = run_usage(run)?;
             sink(
                 json!({"type":"context.usage","usage":current,"session_id":run.session,"project_root":run.root,"run_id":run.id}),
             );
@@ -411,19 +556,30 @@ impl KernelHost {
             system: text,
             execution_root: &run.execution_root,
             keep_last_messages: None,
+            plugin_command: run.plugin_command.as_ref(),
         };
-        let (mut messages, report) = self
-            .reduce_context(target, CompactionKind::Compression, "", sink)
-            .await?;
-        if let Some(system) = system.clone() {
-            messages.insert(0, system);
+        if regular {
+            let (mut messages, report) = self
+                .reduce_context(target, CompactionKind::Compression, "", sink)
+                .await?;
+            if let Some(system) = system.clone() {
+                messages.insert(0, system);
+            }
+            if report["changed"] == true {
+                run.messages = messages;
+                run.activities
+                    .push(json!({"event":"context_compaction","compaction":report}));
+            } else {
+                sink(
+                    json!({"type":"context.compaction.deferred","session_id":run.session,
+                "run_id":run.id,"message":report["message"]}),
+                );
+            }
         }
-        if report["changed"] == true {
-            run.messages = messages;
-            run.activities
-                .push(json!({"event":"context_compaction","compaction":report}));
-        }
-        if compaction::needs_handoff(compaction::count_messages(&run.messages).tokens, max) {
+        if compaction::needs_handoff(
+            compaction::count_messages(&run.plugin_messages()?).tokens,
+            max,
+        ) {
             let target = ReductionTarget {
                 store: &run.store,
                 model: &run.model,
@@ -434,6 +590,7 @@ impl KernelHost {
                 system: text,
                 execution_root: &run.execution_root,
                 keep_last_messages: None,
+                plugin_command: run.plugin_command.as_ref(),
             };
             let (mut messages, report) = self
                 .reduce_context(target, CompactionKind::Handoff, "", sink)
@@ -452,17 +609,33 @@ impl KernelHost {
             run.activities
                 .push(json!({"event":"context_handoff","compaction":report}));
         }
-        if compaction::count_messages(&run.messages).tokens >= max {
+        if compaction::count_messages(&run.plugin_messages()?).tokens >= max {
             return Err(
                 "The preserved request and instructions exceed the configured context capacity."
                     .into(),
             );
         }
-        let mut current = usage(&run.messages, &run.config);
-        current["basis"] = json!("native_next_request_estimate");
+        let current = run_usage(run)?;
         sink(
             json!({"type":"context.usage","usage":current,"session_id":run.session,"project_root":run.root,"run_id":run.id}),
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod frequency_tests {
+    use super::*;
+
+    #[test]
+    fn original_assistant_message_mode_uses_n_boundaries_and_preserves_token_mode() {
+        let config = json!({"compaction_message_mode":true,"compaction_message_threshold":95,"max_context_tokens":1000});
+        assert!(!ordinary_due(&config, 800, 94));
+        assert!(ordinary_due(&config, 1, 95));
+        assert!(ordinary_due(&config, 1, 96));
+        assert!(compaction::needs_handoff(820, capacity(&config)));
+        let disabled = json!({"compaction_message_mode":false,"compaction_message_threshold":1,"max_context_tokens":1000});
+        assert!(!ordinary_due(&disabled, 699, 100));
+        assert!(ordinary_due(&disabled, 700, 0));
     }
 }

@@ -10,10 +10,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
-    process::Stdio,
 };
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+#[path = "markets/process.rs"]
+mod process;
+pub(crate) use process::{bare_git, catalog_git, prefetch_package_objects};
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -377,9 +378,40 @@ pub fn entries(app: &Path, request: &MarketRequest) -> Result<Value> {
 }
 
 fn parse(source: &MarketSource, bytes: &[u8]) -> Result<(Vec<MarketEntry>, String)> {
+    parse_catalog(&source.id, source.kind == MarketKind::McpRegistry, bytes)
+}
+
+pub(crate) fn retained_plugin_entry(
+    app: &Path,
+    market_id: &str,
+    entry_id: &str,
+    catalog_sha256: &str,
+) -> Result<MarketEntry> {
+    if !crate::plugins::package::valid_digest(catalog_sha256) {
+        return Err("Installed extension has no valid original catalog identity.".into());
+    }
+    let path = crate::plugins::package::checked_path(
+        &root(app),
+        &format!("catalogs/{catalog_sha256}.json"),
+    )?;
+    let bytes = crate::plugins::package::bounded_text(&path, MAX_MANIFEST_BYTES)?;
+    if digest(&bytes) != catalog_sha256 {
+        return Err("Original extension catalog changed; activation was refused.".into());
+    }
+    parse_catalog(market_id, false, &bytes)?
+        .0
+        .into_iter()
+        .find(|entry| entry.id == entry_id)
+        .ok_or_else(|| "Installed extension is absent from its original catalog.".into())
+}
+
+fn parse_catalog(
+    market_id: &str,
+    registry: bool,
+    bytes: &[u8],
+) -> Result<(Vec<MarketEntry>, String)> {
     let document: Value = serde_json::from_slice(bytes)?;
     let hash = digest(bytes);
-    let registry = source.kind == MarketKind::McpRegistry;
     let list = document[if registry { "servers" } else { "plugins" }]
         .as_array()
         .ok_or("Marketplace response lacks its plugins or servers array.")?;
@@ -410,13 +442,13 @@ fn parse(source: &MarketSource, bytes: &[u8]) -> Result<(Vec<MarketEntry>, Strin
             relative(path)?;
         }
         let id = if registry {
-            format!("{}:{name}@{version}", source.id)
+            format!("{market_id}:{name}@{version}")
         } else {
-            format!("{}:{name}", source.id)
+            format!("{market_id}:{name}")
         };
         let entry = MarketEntry {
             id: id.clone(),
-            market_id: source.id.clone(),
+            market_id: market_id.into(),
             name: name.into(),
             description: manifest["description"].as_str().unwrap_or("").into(),
             version: version.into(),
@@ -437,33 +469,6 @@ fn parse(source: &MarketSource, bytes: &[u8]) -> Result<(Vec<MarketEntry>, Strin
     ))
 }
 
-pub(crate) async fn git(arguments: &[String], cancel: &CancellationToken) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
-    command
-        .args([
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "core.hooksPath=",
-            "-c",
-            "core.longpaths=true",
-        ])
-        .args(arguments)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let output = tokio::select! {_=cancel.cancelled()=>return Err("Marketplace refresh cancelled.".into()),output=command.output()=>output?};
-    if !output.status.success() {
-        return Err(format!(
-            "Git marketplace read failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(output.stdout)
-}
 async fn read_source(
     app: &Path,
     source: &MarketSource,
@@ -494,29 +499,14 @@ async fn read_source(
             }
             let directory = repository.to_string_lossy().into_owned();
             if !repository.join("HEAD").exists() {
-                git(&["init".into(), "--bare".into(), directory.clone()], cancel).await?;
+                bare_git(&directory, &["init".into(), "--bare".into()], cancel).await?;
             }
-            git(
-                &[
-                    "-C".into(),
-                    directory.clone(),
-                    "fetch".into(),
-                    "--depth=1".into(),
-                    "--no-tags".into(),
-                    source.location.clone(),
-                    "HEAD".into(),
-                ],
-                cancel,
-            )
-            .await?;
+            process::fetch_catalog(&directory, &source.location, cancel).await?;
             let commit = String::from_utf8(
-                git(
-                    &[
-                        "-C".into(),
-                        directory.clone(),
-                        "rev-parse".into(),
-                        "FETCH_HEAD".into(),
-                    ],
+                process::catalog_git(
+                    &directory,
+                    &source.location,
+                    &["rev-parse".into(), "FETCH_HEAD".into()],
                     cancel,
                 )
                 .await?,
@@ -540,14 +530,10 @@ async fn read_source(
                 if cancel.is_cancelled() {
                     return Err("Marketplace refresh cancelled.".into());
                 }
-                if let Ok(size) = git(
-                    &[
-                        "-C".into(),
-                        directory.clone(),
-                        "cat-file".into(),
-                        "-s".into(),
-                        format!("{commit}:{path}"),
-                    ],
+                if let Ok(size) = process::catalog_git(
+                    &directory,
+                    &source.location,
+                    &["cat-file".into(), "-s".into(), format!("{commit}:{path}")],
                     cancel,
                 )
                 .await
@@ -558,13 +544,10 @@ async fn read_source(
                 } else {
                     continue;
                 }
-                if let Ok(bytes) = git(
-                    &[
-                        "-C".into(),
-                        directory.clone(),
-                        "show".into(),
-                        format!("{commit}:{path}"),
-                    ],
+                if let Ok(bytes) = process::catalog_git(
+                    &directory,
+                    &source.location,
+                    &["show".into(), format!("{commit}:{path}")],
                     cancel,
                 )
                 .await

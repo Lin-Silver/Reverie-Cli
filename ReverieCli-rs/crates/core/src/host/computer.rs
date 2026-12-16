@@ -254,6 +254,39 @@ pub(super) fn full_control(config: &Value) -> bool {
         == "full_control"
 }
 
+pub(super) fn execution_available(config: &Value) -> bool {
+    cfg!(windows) && full_control(config) && native::Native::open().is_ok()
+}
+
+pub(super) fn session_allowed(
+    assistant: bool,
+    session: &str,
+    metadata: &Map<String, Value>,
+    mode: &str,
+    project_root: &std::path::Path,
+) -> bool {
+    if !assistant {
+        return true;
+    }
+    if mode != "aio" || metadata.get("assistant_id").and_then(Value::as_str) != Some("aio") {
+        return false;
+    }
+    if session == crate::modes::aio::MAINLINE {
+        return true;
+    }
+    metadata.get("executor_role").and_then(Value::as_str) == Some("main")
+        && metadata.get("parent").and_then(Value::as_str) == Some(crate::modes::aio::MAINLINE)
+        && metadata
+            .get("task_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && metadata
+            .get("workspace_path")
+            .and_then(Value::as_str)
+            .and_then(|path| crate::config::canonical_project(std::path::Path::new(path)).ok())
+            .is_some_and(|path| path == project_root)
+}
+
 pub(super) fn definitions(mode: &str, config: &Value) -> Vec<Value> {
     if mode == "writer" {
         return Vec::new();
@@ -335,6 +368,12 @@ impl Run {
         p: &Value,
         control: &super::RunControl,
     ) -> Result<ToolResult> {
+        if !self.desktop_allowed {
+            return Err("Only the main AiO role may access the desktop.".into());
+        }
+        if name != "computer_status" && !full_control(&self.config) {
+            return Err("Desktop access requires the full_control permission level.".into());
+        }
         let cancel = &control.cancel;
         let index = TOOLS
             .iter()
@@ -653,6 +692,58 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assistant_desktop_access_uses_durable_role_and_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = crate::config::canonical_project(directory.path()).unwrap();
+        let mut metadata = json!({"assistant_id":"aio","executor_role":"main",
+            "parent":crate::modes::aio::MAINLINE,"task_id":"task-1","workspace_path":root});
+        let allowed = |metadata: &Value, mode| {
+            session_allowed(true, "branch-1", metadata.as_object().unwrap(), mode, &root)
+        };
+        assert!(allowed(&metadata, "aio"));
+        assert!(!allowed(&metadata, "reverie"));
+        for key in [
+            "assistant_id",
+            "executor_role",
+            "parent",
+            "task_id",
+            "workspace_path",
+        ] {
+            let mut missing = metadata.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                !allowed(&missing, "aio"),
+                "missing {key} must deny desktop access"
+            );
+        }
+        metadata["executor_role"] = json!("worker");
+        assert!(!allowed(&metadata, "aio"));
+        assert!(session_allowed(
+            true,
+            crate::modes::aio::MAINLINE,
+            metadata.as_object().unwrap(),
+            "aio",
+            &root
+        ));
+        assert!(!session_allowed(
+            true,
+            crate::modes::aio::MAINLINE,
+            &Map::new(),
+            "aio",
+            &root
+        ));
+        assert!(session_allowed(
+            false,
+            "ordinary",
+            &Map::new(),
+            "reverie",
+            &root
+        ));
+        assert!(!execution_available(
+            &json!({"security":{"permission_level":"read_only"}})
+        ));
+    }
     #[cfg(windows)]
     #[test]
     fn application_escape_requires_an_exact_window_and_has_no_global_override() {

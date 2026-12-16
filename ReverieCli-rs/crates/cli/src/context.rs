@@ -72,8 +72,12 @@ pub fn run(args: &[String]) -> Result<()> {
             reverie_context::database_status(Path::new(database))?
         }
         [operation, database, request] if operation == "lookup" => {
-            ContextEngine::from_database(Path::new(database))?
-                .lookup(&serde_json::from_str(request)?)?
+            let request: serde_json::Value = serde_json::from_str(request)?;
+            let max_tokens = request["max_tokens"].as_u64().unwrap_or(12000) as usize;
+            let details = ContextEngine::from_database(Path::new(database))?.lookup(&request)?;
+            let bounded = reverie_context::bounded_output(details, max_tokens)?;
+            print!("{}", bounded.output);
+            return Ok(());
         }
         [operation, database, input, rest @ ..]
             if rest.len() <= 1 && ["search", "chunks", "paths"].contains(&operation.as_str()) =>

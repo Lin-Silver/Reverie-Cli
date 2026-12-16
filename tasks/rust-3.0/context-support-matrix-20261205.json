@@ -1,0 +1,1805 @@
+{
+  "schema": "reverie.context-completion.support-matrix.v1",
+  "observed_at": "2026-12-05T15:47:49.273Z",
+  "scope": "Implementation inventory and acceptance backlog; not a completion score or full-language claim",
+  "source_commit": "070fa25b07692c90c56a6b00a9a969ff2abb7804",
+  "source_inputs": [
+    {
+      "relative": "ReverieCli-rs/crates/context/src/scan.rs",
+      "sha256": "91a31ce9b0ffb378f402c1a00c48c1a36065c4d7fdf29479c629875674672004"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/parsing.rs",
+      "sha256": "6c6a412b8b1784cf45575711633e020467220b199e5b3b6c08d177d44dd5d26e"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/inspect.rs",
+      "sha256": "1d3d404f613523770f78e4285bb94566b6ebcf065668cc60822604a9e92381e6"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/documents.rs",
+      "sha256": "0d66347583d302e63c6cae28579778412d9fc10e48dca929c3a5af3512724626"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/tests/languages.rs",
+      "sha256": "f2967a55e9f00abf71ff3b89491efa65ecf042350b86dbb999c65445392454a0"
+    }
+  ],
+  "dimensions": [
+    "A behavior",
+    "B public contract/wiring",
+    "C actual process/integration",
+    "D formal quality",
+    "E formal performance",
+    "F native platforms/distribution"
+  ],
+  "formats": [
+    {
+      "extension": "py",
+      "format": "python",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "PythonParser/TreeSitterParser",
+      "rust_implementation": "tree-sitter-python",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "pyi",
+      "format": "python",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "PythonParser/TreeSitterParser",
+      "rust_implementation": "tree-sitter-python",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "pyw",
+      "format": "python",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "PythonParser/TreeSitterParser",
+      "rust_implementation": "tree-sitter-python",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "js",
+      "format": "javascript",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-javascript",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "jsx",
+      "format": "javascript",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-javascript",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "mjs",
+      "format": "javascript",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-javascript",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "cjs",
+      "format": "javascript",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-javascript",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "ts",
+      "format": "typescript",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-typescript/typescript",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "tsx",
+      "format": "tsx",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser; Tiled .tsx must be distinguished by content",
+      "rust_implementation": "tree-sitter-typescript/tsx",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance",
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/continuation02-configurations-independent/case-1H6xBr/report.json verifies XML tiles.tsx versus code view.tsx on continuation02 only"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "rs",
+      "format": "rust",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-rust",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "c",
+      "format": "c",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-c",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "h",
+      "format": "c",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-c",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "cpp",
+      "format": "cpp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-cpp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "cc",
+      "format": "cpp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-cpp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "cxx",
+      "format": "cpp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-cpp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "hpp",
+      "format": "cpp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-cpp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "hh",
+      "format": "cpp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-cpp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "hxx",
+      "format": "cpp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-cpp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "cs",
+      "format": "csharp",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-c-sharp",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "go",
+      "format": "go",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-go",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "java",
+      "format": "java",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-java",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "zig",
+      "format": "zig",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-zig + Reverie definition queries",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "html",
+      "format": "html",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-html + Reverie definition queries",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "htm",
+      "format": "html",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-html + Reverie definition queries",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "css",
+      "format": "css",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "TreeSitterParser",
+      "rust_implementation": "tree-sitter-css + Reverie definition queries",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "lua",
+      "format": "lua",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "LuaParser",
+      "rust_implementation": "tree-sitter-lua",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "gd",
+      "format": "gdscript",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "GDScriptParser",
+      "rust_implementation": "tree-sitter-gdscript + Reverie definition queries",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "native syntax facts for matched definitions; lexical/inferred/ambiguous/unresolved graph edges remain labelled"
+    },
+    {
+      "extension": "md",
+      "format": "markdown",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "DocumentParser",
+      "rust_implementation": "native lexical section/chapter/anchor extraction",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "documents RED→GREEN; Context28/28; documents-process-v1/case-MKTppm on BFDC EXE"
+      ],
+      "certainty": "lexical document structure, not compiler/LSP precision"
+    },
+    {
+      "extension": "mdx",
+      "format": "markdown",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "DocumentParser",
+      "rust_implementation": "native lexical section/chapter/anchor extraction",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "documents RED→GREEN; Context28/28; documents-process-v1/case-MKTppm on BFDC EXE"
+      ],
+      "certainty": "lexical document structure, not compiler/LSP precision"
+    },
+    {
+      "extension": "rst",
+      "format": "rst",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "DocumentParser",
+      "rust_implementation": "native section and chapter extraction",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "documents RED→GREEN; Context28/28; documents-process-v1/case-MKTppm on BFDC EXE"
+      ],
+      "certainty": "lexical document structure, not compiler/LSP precision"
+    },
+    {
+      "extension": "txt",
+      "format": "text",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "DocumentParser",
+      "rust_implementation": "native Chinese/English chapter extraction + bounded source text",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "documents RED→GREEN; Context28/28; documents-process-v1/case-MKTppm on BFDC EXE"
+      ],
+      "certainty": "lexical document structure, not compiler/LSP precision"
+    },
+    {
+      "extension": "json",
+      "format": "json",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser recursive object/array/key structure",
+      "rust_implementation": "Native validated JSON with exact source spans for nested object keys, arrays and scalars; arrays opaque; syntax_error distinguished from ready",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented JSON structure slice; resource-specific graph/schema coverage remains open",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance",
+        "configurations-v1-json/source-manifest.json; configurations-json-green full Context 34 passed"
+      ],
+      "certainty": "Exact tested JSON fixtures, current source integrated; actual new analysis-version release process and complete format acceptance pending"
+    },
+    {
+      "extension": "yaml",
+      "format": "yaml",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser YAML BaseLoader or explicit lexical fallback",
+      "rust_implementation": "Self-developed native Reverie YAML source reader; block/flow mappings and opaque sequences, scalars, nonconstructing tags and physical anchor/alias graph; original byte hashes and explicit syntax/decoding/resource status",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented YAML source slice; full declared grammar/real-corpus conformance remains open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v3-yaml/source-manifest.json SHA 61e806ba389051c74692c497b948e87ea5f4b817bc265e471f899ce26033be8d",
+        "Current closure debug/release 60/60, strict locked Clippy/fmt; continuation02 actual missing-lane failure retained; new public GREEN pending"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "yml",
+      "format": "yaml",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser YAML BaseLoader or explicit lexical fallback",
+      "rust_implementation": "Self-developed native Reverie YAML source reader; block/flow mappings and opaque sequences, scalars, nonconstructing tags and physical anchor/alias graph; original byte hashes and explicit syntax/decoding/resource status",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented YAML source slice; full declared grammar/real-corpus conformance remains open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v3-yaml/source-manifest.json SHA 61e806ba389051c74692c497b948e87ea5f4b817bc265e471f899ce26033be8d",
+        "Current closure debug/release 60/60, strict locked Clippy/fmt; continuation02 actual missing-lane failure retained; new public GREEN pending"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "xml",
+      "format": "xml",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser elements, attributes and text",
+      "rust_implementation": "Self-developed native Reverie XML source reader; elements/attributes, comments/CDATA, exact physical lines; external entities disabled; resource-specific graph remains open",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented XML source slice; full XML/Tiled semantic coverage remains open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v1-xml-ini/source-manifest.json SHA 067d5e6f55be6f551cd9612249b57faa05077908469b40304847cc92fc3679fc",
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/continuation02-configurations-independent/case-1H6xBr/report.json (settings.xml and broken.xml only; fixed continuation02 EXE)"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "toml",
+      "format": "toml",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser hierarchy or explicit lexical fallback",
+      "rust_implementation": "Self-developed native Reverie TOML source reader; dotted/quoted keys, tables/inline tables, arrays/array-tables, multiline strings, original UTF-8 grammar and exact lines",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented TOML source slice; complete conformance remains open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v2-toml/source-manifest.json SHA e9431f44df0ed14fbdb1758d2aa208639a723ad30eb73d5084eb2d1f2097f5b3",
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/continuation02-configurations-independent/case-1H6xBr/report.json (graphics.toml and failure fixtures only; fixed continuation02 EXE)"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "ini",
+      "format": "ini",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser sections and keys",
+      "rust_implementation": "Self-developed native INI source reader; section/default/option structure, continuations and exact source identity",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented INI source slice; complete syntax and format-specific compatibility remain open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v1-xml-ini/source-manifest.json SHA 067d5e6f55be6f551cd9612249b57faa05077908469b40304847cc92fc3679fc",
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/continuation02-configurations-independent/case-1H6xBr/report.json (render.ini only; fixed continuation02 EXE)"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "cfg",
+      "format": "ini",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser sections and keys",
+      "rust_implementation": "Self-developed native INI source reader; section/default/option structure, continuations and exact source identity",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented INI source slice; complete syntax and format-specific compatibility remain open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v1-xml-ini/source-manifest.json SHA 067d5e6f55be6f551cd9612249b57faa05077908469b40304847cc92fc3679fc",
+        "Native INI dispatch/source and focused fixtures; dedicated public extension-specific coverage remains open"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "conf",
+      "format": "ini",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "ConfigParser sections and keys",
+      "rust_implementation": "Self-developed native INI source reader; section/default/option structure, continuations and exact source identity",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented INI source slice; complete syntax and format-specific compatibility remain open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v1-xml-ini/source-manifest.json SHA 067d5e6f55be6f551cd9612249b57faa05077908469b40304847cc92fc3679fc",
+        "Native INI dispatch/source and focused fixtures; dedicated public extension-specific coverage remains open"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; structural gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "scss",
+      "format": "style-preprocessors",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "declared scan + applicable frozen parser behavior requires final inventory",
+      "rust_implementation": "bounded text only; no native grammar claim",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "sass",
+      "format": "style-preprocessors",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "declared scan + applicable frozen parser behavior requires final inventory",
+      "rust_implementation": "bounded text only; no native grammar claim",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "less",
+      "format": "style-preprocessors",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "declared scan + applicable frozen parser behavior requires final inventory",
+      "rust_implementation": "bounded text only; no native grammar claim",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "shader",
+      "format": "shaders",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "SimpleScriptParser and game resource metadata",
+      "rust_implementation": "bounded text only; declaration/call/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "glsl",
+      "format": "shaders",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "SimpleScriptParser and game resource metadata",
+      "rust_implementation": "bounded text only; declaration/call/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "hlsl",
+      "format": "shaders",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "SimpleScriptParser and game resource metadata",
+      "rust_implementation": "bounded text only; declaration/call/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "vert",
+      "format": "shaders",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "SimpleScriptParser and game resource metadata",
+      "rust_implementation": "bounded text only; declaration/call/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "frag",
+      "format": "shaders",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "SimpleScriptParser and game resource metadata",
+      "rust_implementation": "bounded text only; declaration/call/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "tscn",
+      "format": "godot-data",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "game resource inventory/references",
+      "rust_implementation": "bounded text only; section/node/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "tres",
+      "format": "godot-data",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "game resource inventory/references",
+      "rust_implementation": "bounded text only; section/node/resource gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "tmx",
+      "format": "tiled",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "game resource inventory/references; .tsx has a format ambiguity",
+      "rust_implementation": "Self-developed native Reverie XML source reader; elements/attributes, comments/CDATA, exact physical lines; external entities disabled; resource-specific graph remains open",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented XML source slice; full XML/Tiled semantic coverage remains open",
+      "acceptance_status": "open on final integrated candidate; implementation receipts are not full-format acceptance",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v1-xml-ini/source-manifest.json SHA 067d5e6f55be6f551cd9612249b57faa05077908469b40304847cc92fc3679fc",
+        "TMX dispatch/source inspected; dedicated actual TMX/resource-reference acceptance remains open"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open",
+      "initial_observation": {
+        "rust_implementation": "bounded text only; XML/resource gap",
+        "implementation_status": "partial; construct and edge coverage remains explicit",
+        "evidence": [
+          "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+        ]
+      }
+    },
+    {
+      "extension": "gltf",
+      "format": "gltf",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "game asset inventory/references",
+      "rust_implementation": "Native validated JSON with exact source spans for nested object keys, arrays and scalars; arrays opaque; syntax_error distinguished from ready",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "implemented JSON structure slice; resource-specific graph/schema coverage remains open",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance",
+        "configurations-v1-json/source-manifest.json; configurations-json-green full Context 34 passed"
+      ],
+      "certainty": "Exact tested JSON fixtures, current source integrated; actual new analysis-version release process and complete format acceptance pending"
+    },
+    {
+      "extension": "obj",
+      "format": "wavefront",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "game asset inventory (must distinguish text model from object-code binary)",
+      "rust_implementation": "bounded text only; asset/object/material gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    },
+    {
+      "extension": "svg",
+      "format": "svg",
+      "requirement_source": [
+        "user Context assignment §4",
+        "frozen Python 070fa25b",
+        "current scan.rs EXTENSIONS"
+      ],
+      "frozen_python": "game image metadata and frozen supplemental source text",
+      "rust_implementation": "bounded text only; XML/anchor/reference gap",
+      "public_entries": [
+        "CLI --context-engine lookup",
+        "SDK queryContext",
+        "Agent codebase-retrieval/codebase_retrieval",
+        "GUI Context search",
+        "TUI /context search"
+      ],
+      "implementation_status": "partial; construct and edge coverage remains explicit",
+      "acceptance_status": "open on final integrated candidate",
+      "owner": "Context; shared dispatch by core; UI by GUI/TUI",
+      "verification": "Exact nested definition/import/export/reference/type/scope or format-specific structure; body/hash/revision/freshness; actual public process and restart",
+      "evidence": [
+        "current parsing.rs and languages.rs are implementation/limited fixture evidence, not whole-format acceptance"
+      ],
+      "certainty": "text retrieval verified only to applicable candidate; structured support remains open"
+    }
+  ],
+  "queries": [
+    {
+      "query": "symbol",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "file",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "search",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "dependencies",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "outline",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "explore",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "task",
+      "implementation": "native Context lookup",
+      "contract": "advertised main enum and aliases exist; applicable parameter semantics require remaining coverage",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "memory",
+      "implementation": "MemoryOS v6 and frozen Context merge adapter delivered; Memory02 real tools/request/SQLite/restart passed, codebase public union pending",
+      "contract": "missing in main advertised enum; core integrating",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    },
+    {
+      "query": "lsp",
+      "implementation": "Main independent authorization/query leaves delivered; core public/runtime integration in progress; execution-root/cancellable initialization delta under test",
+      "contract": "missing in main advertised enum; core integrating",
+      "acceptance": "open on final candidate; existing narrow BFDC process receipts do not certify newly integrated hooks"
+    }
+  ],
+  "sdk_actions": [
+    {
+      "action": "getContextStatus",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/lib.rs direct; native Host routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "indexWorkspace",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "queryContext",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "workspaceMentions",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/lib.rs direct; native Host routing",
+      "consumers": "SDK/workspace mention clients",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "getSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "installSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "selectSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "rollbackSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "disableSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "removeSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "warmSemanticResources",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "unloadSemanticModels",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "indexSemanticWorkspace",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    },
+    {
+      "action": "stopContextOperation",
+      "declaration": "core/lib.rs ACTIONS; frontend core-protocol.ts",
+      "dispatch": "core/context_jobs.rs accepted jobs / core/host.rs control routing",
+      "consumers": "SDK; applicable ContextEngineView and terminal/context.rs",
+      "acceptance": "declaration/dispatch/caller found; all payload/event/error/cancel/permission/owner conditions remain open on final candidate"
+    }
+  ],
+  "remaining_nontext_assets": "Inventory every frozen declared binary asset extension and distinguish metadata-only scanning from searchable decoded source. No binary format is certified by body-only text checks.",
+  "external": "Formal frozen quality/performance and Linux/macOS arm64/macOS x64 native runs remain open; Windows cannot certify those platforms.",
+  "current_receipts": {
+    "memory_host": {
+      "report": ".runtime/rust-3.0/context-completion-20261205T124048Z/memory-process-v2-independent/case-jz70ih/report.json",
+      "executable_sha256": "04af374e2fa29419f83abd1e1d70bd5d64dfd4f1c75f8a8d502957ca15ea15ad",
+      "checks": 6,
+      "requests": 23,
+      "scope": "Windows real SDK bridge, Agent tool loop, loopback Provider capture and independent SQLite/second process. Does not certify all MemoryIndexer, migration/UI/fault, formal quality/performance or native platforms."
+    },
+    "continuation08_memory_management_read": {
+      "contract": ".runtime/kst-1205/continuation08-shared/delivery01/API.md",
+      "contract_sha256": "8cb79094ea61a597f73e3a0586047c34dfdef752507550359de8d5641a422c09",
+      "executable_sha256": "eee63bc37b7eb3ad83a22879bb31b18e31bf88dc46a6143087e5401bd0352b2f",
+      "absent_legacy_report": ".runtime/kst-1205/candidates/continuation08/verification/memory-absent-legacy-read.json",
+      "absent_legacy_report_sha256": "eea8f3571528b8844e727544c07508b47737ecb0c3fd33b10f9eea047f343962",
+      "native_report": ".runtime/kst-1205/candidates/continuation08/verification/memory-native-read.json",
+      "native_report_sha256": "3ea9aa3671c3e09f5ae7f09612a7da1d71232d91e432261845329bcf666b2d65",
+      "scope": "Actual getMemoryManagement raw read, absent/legacy-only behavior, owner/path rejection and second-process/SQLite readback. Correction/deletion mutation and controlled import remain unconnected."
+    },
+    "continuation08_workspace_tests": {
+      "receipt": ".runtime/kst-1205/continuation08-workspace-tests01/receipt.json",
+      "receipt_sha256": "7882b1a4120941ebd11f1576b77621d47f5e925fda1efe1e6616939f41882aaf",
+      "summary": ".runtime/kst-1205/continuation08-workspace-tests01/summary.json",
+      "summary_sha256": "be404af5071b0ab3d7177fde042a44cd13d7d3882b2e789ff13cd87950b8ce69",
+      "executable_sha256": "eee63bc37b7eb3ad83a22879bb31b18e31bf88dc46a6143087e5401bd0352b2f",
+      "result": "exit 0; 25 suites; 1100 passed, 0 failed, 6 ignored",
+      "authored_source_drift": 0,
+      "raw_source_drift": 31,
+      "scope": "Continuation08 full release workspace/all-target test result. The six ignored tests remain unaccepted; this does not certify main, GUI/TUI, formal quality/performance or non-Windows platforms."
+    },
+    "ctx2_memory_path_preview": {
+      "delivery_manifest": ".runtime/rust-3.0/context-completion-20261206T001415Z/legacy-import-plan-readonly/delivery-v1/manifest.json",
+      "delivery_manifest_sha256": "0627fb3105e4ac66e2c633de68f831e57ac2f86cd7b244e887de38c8b2603970",
+      "focused_receipt": ".runtime/rust-3.0/context-completion-20261206T001415Z/legacy-import-plan-readonly/green-receipt.json",
+      "focused_receipt_sha256": "ee8896ac93f8424b000a1871bf9b9ef517d68424ea66f5f8cb18d289246ac71e",
+      "related_receipt": ".runtime/rust-3.0/context-completion-20261206T001415Z/legacy-import-plan-readonly/memory-history-suite-receipt.json",
+      "related_receipt_sha256": "2347bed9ae3b46af936d524f9910b7d8af6067aa0b556ce9f16ed4668afd9a1f",
+      "scope": "Focused helper GREEN 1/0/0 and existing private test executable name filters memory 36/0/0, history 13/0/0, source drift 0. Delivery is not integrated into shared Host or main."
+    },
+    "managed_correction_event_redaction": {
+      "delivery_manifest": ".runtime/ctx2-1205/deliveries/managed-event-redaction-v1/source-manifest.json",
+      "delivery_manifest_sha256": "d2a79093a654434cba04fe2f25b78178ecc6810619069ab1c33c510ae98d17c7",
+      "delivery_package_manifest": ".runtime/kst-1205/continuation09-memory/delivery01/manifest.json",
+      "delivery_package_manifest_sha256": "da5edb3c319e03b67a786c56d8d70b04fd73f659278b75ce7ef81e8a96ef777f",
+      "erratum": ".runtime/ctx2-1205/deliveries/managed-event-redaction-v1/ERRATUM.md",
+      "erratum_sha256": "69f8e32304528b9498942b6ea2f02c52727b0318c53ae9052f03fc8ddfd9d272",
+      "source_after_sha256": {
+        "crates/core/src/memory.rs": "98188624e2e561d54f32cd3f7103e0eb72dadb880b3f1bd379168aaa6112f4ba",
+        "crates/core/src/memory/events.rs": "b800ff128fe39a0cc1f302b949fcb3b271c8d9bf03f7cbcc8409768bc925abb4",
+        "crates/core/src/memory/tests.rs": "e7c11b05612a6f84fad539e51c94543f2b5db8959b95cdbf21c11de4a4256e97"
+      },
+      "focused_red": "exit 101; 0 passed / 1 failed / 0 ignored",
+      "focused_green": "exit 0; 1 passed / 0 failed / 0 ignored",
+      "memory_suite": "exit 0; 34 passed / 0 failed / 0 ignored on the same test executable",
+      "rustfmt": "exit 0; three owned leaves; no source drift",
+      "strict_clippy": "RED; exit 101 with 18 diagnostics in private Modes Writer/Atlas baseline, 0 Memory-path diagnostics; not a pass",
+      "c09_native_pipeline02": {
+        "receipt": ".runtime/kst-1205/continuation09-memory/native-pipeline02/receipt.json",
+        "receipt_sha256": "4bb06fa1056e82851c7ad1cf3a7e0793e6be736636b6c023f59d83809d3a3783",
+        "actual_test_manifest_sha256": "41fa00da4a40de8c2925db30bb077da752132eb573dcb789b6cd45ee3874f97b",
+        "host_test_sha256": "2ec6f1aca1600b8f2821783e5ebd0113a6ac3388afdec0c073837d8a031b7dc8",
+        "counts": "Host write 8/0/0; raw read 4/0/0; Memory-related 42/0/0",
+        "scope": "Separate opt0 native verification of the Context after bytes; not a release/full workspace or UI acceptance."
+      }
+    },
+    "continuation08_ignore_watch_process": {
+      "receipt": ".runtime/ctx2-1205/main08-ignore-watch-continued01/receipt.json",
+      "receipt_sha256": "10fbe3bc4f033009272b7b70b400e8c204f3d44a3b7e6156249b4583df1c7f16",
+      "report": ".runtime/ctx2-1205/main08-ignore-watch-continued01/case-IdQtUK/report.json",
+      "report_sha256": "fc594f3bc32ca18c3264ca9495d39b5c53f7efeb5d90fce24e05409b5fa61049",
+      "script_sha256": "54b15c4d6f69fc3c537e54dcad3f155705f0013d3bcb1243b252adf46ee5b425",
+      "executable_sha256": "eee63bc37b7eb3ad83a22879bb31b18e31bf88dc46a6143087e5401bd0352b2f",
+      "candidate_identity_sha256": "c7582c831b00fd41f11d9ebb92b3d6f6d398294077904e0ed11ad6ba6361e24a",
+      "exit_code": 0,
+      "checks": 19,
+      "input_drift": [],
+      "scope": "Continuation08 Windows release process only: Git/nested-repository excludes, watcher changes, pause/restart/resume and persisted SQLite. No semantic model, network filesystem, other platforms or full concurrency matrix."
+    },
+    "continuation08_linked_worktree_process": {
+      "receipt": ".runtime/ctx2-1205/main08-linked-worktree-continued01/receipt.json",
+      "receipt_sha256": "ae427f8afcdd7e814438cbd99203a42a60bde5bfe251843c36d24e5478cb8478",
+      "report": ".runtime/ctx2-1205/main08-linked-worktree-continued01/case-Wjmgao/report.json",
+      "report_sha256": "b0ad4f068d83d7413d094ced2dd7869eeee0e7ae4633be2631749d45c43be061",
+      "script_sha256": "a38c3ae7da3eddc8a804e6944645153a7f5ee60489c55fe332d1d696f027da0f",
+      "executable_sha256": "eee63bc37b7eb3ad83a22879bb31b18e31bf88dc46a6143087e5401bd0352b2f",
+      "candidate_identity_sha256": "c7582c831b00fd41f11d9ebb92b3d6f6d398294077904e0ed11ad6ba6361e24a",
+      "exit_code": 0,
+      "checks": 15,
+      "input_drift": [],
+      "scope": "Continuation08 Windows release process only: real linked/separate Git directories, common-dir/exclude transitions, metadata noise, restart/resume and persisted SQLite. Other platforms, semantic quality, packages and full fault/concurrency matrices remain open."
+    },
+    "continuation09_memory_management_contract_review": {
+      "package_manifest": ".runtime/kst-1205/continuation09-memory/delivery01/manifest.json",
+      "package_manifest_sha256": "da5edb3c319e03b67a786c56d8d70b04fd73f659278b75ce7ef81e8a96ef777f",
+      "api": ".runtime/kst-1205/continuation09-memory/delivery01/API.md",
+      "api_sha256": "c141ba802824fb1051ea30d7e87db78fef24b884b01680a49285152f9aebe8df",
+      "candidate_executable_sha256": "52371286558e40cdb03796af0ac0cf65b6e350fa589779a08feef8e02ad47437",
+      "candidate_identity_sha256": "72afda74fc0e14cc62fafd18e3c639179a1c0562df85ae6688c37b2c85df4073",
+      "candidate_workspace_manifest_sha256": "1c75ac27dc5503adcd07dc7377fdd295312c6261d8a6293fdf0ba21660a555dd",
+      "context_after_leaves_verified": 3,
+      "contract_findings": "No action payload/response mismatch found in the frozen implementation. Permission is checked before asynchronous work and rechecked after native open. GUI/TUI correction, deletion and import consumers remain absent; this is an integration gap, not a missing Core envelope field.",
+      "workspace_gate": "continuation09-workspace-tests01 is running; terminal result not yet read back; no full-suite acceptance inferred."
+    },
+    "json_structure": {
+      "manifest": ".runtime/rust-3.0/context-completion-20261205T124048Z/configurations-v1-json/source-manifest.json",
+      "sha256": "73ba7ed8d9f4770815158de2301c73346be9d61d1e02b2f15ca0371f2b6e85f3",
+      "analysis_version": 4
+    },
+    "formal_quality": "not run on a final candidate",
+    "formal_performance": "not run in a controlled window",
+    "native_platforms": "Windows slices only; Linux and both Macs remain open",
+    "configurations_continuation02": {
+      "report": ".runtime/rust-3.0/context-completion-20261206T001415Z/continuation02-configurations-independent/case-1H6xBr/report.json",
+      "sha256": "2aef16cacf0af157ba206684c7ea45ec092ff5f59b61bbacad0305e999fda30e",
+      "executable_sha256": "e8fd1ddc459a277f41577c5b4fc76a14315f6cc09cf6d04bc8a6d470905c3040",
+      "script_sha256": "cb0d758982ec2bd23e94f6ec539fc44d87b2a227c607c782701a27481df2e9d3",
+      "scope": "Actual configuration CLI/JSONL SDK/Agent/Provider/SQLite/restart slice; not full-format conformance, formal quality/performance or other platforms."
+    },
+    "yaml_source": {
+      "path": ".runtime/rust-3.0/context-completion-20261206T001415Z/self-configurations-v3-yaml/source-manifest.json",
+      "sha256": "61e806ba389051c74692c497b948e87ea5f4b817bc265e471f899ce26033be8d"
+    },
+    "history_long_path": {
+      "path": ".runtime/rust-3.0/context-completion-20261206T001415Z/memory-v14-history-longpath/source-manifest.json",
+      "sha256": "7c32d405f85813e96b9f468b66be00541304b34f090eca15b6c6035afabb7a7f"
+    },
+    "task_git_history": {
+      "path": ".runtime/rust-3.0/context-completion-20261206T001415Z/task-git-history-v1/source-manifest.json",
+      "sha256": "0f10bed379f459fdfe468ca197370f83a93fa3407a87beda4a6a6163d8c9f192"
+    }
+  },
+  "updated_at": "2026-12-07T02:54:40.000Z",
+  "latest_source_inputs": [
+    {
+      "relative": "ReverieCli-rs/crates/context/src/lib.rs",
+      "sha256": "d46c6aeff32e9a5288344c191d6feaba33ef5722580d5d34a769e1bf0e3aad9d"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/inspect.rs",
+      "sha256": "5274405b0fac3bfc08baba73adad76f5464c7696957865cc42f67fee0519c079"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/parsing.rs",
+      "sha256": "b2fe37310c7841518f6f0cc87bd80920e36ebb7fe9ffa9adf75cdc8d32acf8b5"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/configurations.rs",
+      "sha256": "1803914a90fdd0845569c9c862932836ba0d671d6f04c9edaa38c5f758242863"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/src/configurations/yaml.rs",
+      "sha256": "eb4f8b340115d09c37d098333b2e22190f0e9dea21b9a0a10a013b8438cd6894"
+    },
+    {
+      "relative": "ReverieCli-rs/crates/context/tests/config_yaml.rs",
+      "sha256": "1c5ffcda765f5a9940603204718090ee1f9b18b551e88d13d41eb8cf6bf166d1"
+    }
+  ],
+  "coordination": {
+    "core": "01a249d7-7ab4-7c43-869a-7f5b35d137ff",
+    "provider": "01a24a71-64fe-7083-9fff-58457744d1ad",
+    "gui_tui": "01a2497d-1c0e-7512-ba75-60ef3e6f4c88",
+    "modes": "01a24a26-af65-7d31-824f-798b859a41fd",
+    "pending": "Continuation09-sdk02 now carries the exact Context three-leaf managed-event-redaction delivery, the legacy-only preview helper, and Core's four explicit Memory management SDK actions; package manifest da5edb3c319e03b67a786c56d8d70b04fd73f659278b75ce7ef81e8a96ef777f binds candidate 52371286558e40cdb03796af0ac0cf65b6e350fa589779a08feef8e02ad47437. Source/API review found no missing Core envelope field; GUI/TUI mutation/import consumers and main integration remain open. The locked/offline release workspace gate continuation09-workspace-tests01 is running and unaccepted. Formal quality/performance and Linux/macOS native gates remain open."
+  }
+}

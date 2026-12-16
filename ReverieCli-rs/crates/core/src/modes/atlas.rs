@@ -3,8 +3,61 @@ use uuid::Uuid;
 
 const STATE: &str = "artifacts/atlas/atlas_state.json";
 
+#[derive(Clone)]
+pub(crate) struct ConfirmationRequest {
+    /// Displayed by Host's user-owned structured question.
+    pub(crate) question: String,
+    /// Only `confirm_contract` can produce an approval.
+    pub(crate) option_ids: Vec<String>,
+    /// Binds the exact proposed contract and document baseline.
+    pub(crate) contract_digest: String,
+    /// Rejects an answer when Atlas state advanced while the question was open.
+    pub(crate) expected_revision: u64,
+    workspace: PathBuf,
+}
+
+pub(crate) struct ConfirmationApproval {
+    question_id: String,
+    run_id: String,
+    session_id: String,
+    selected_option_id: String,
+    contract_digest: String,
+    expected_revision: u64,
+    workspace: PathBuf,
+}
+
+impl ConfirmationRequest {
+    pub(crate) fn approve(
+        self,
+        question_id: String,
+        run_id: String,
+        session_id: String,
+        selected_option_id: String,
+    ) -> Result<ConfirmationApproval> {
+        if question_id.trim().is_empty()
+            || run_id.trim().is_empty()
+            || session_id.trim().is_empty()
+            || selected_option_id != "confirm_contract"
+        {
+            return Err(
+                "Atlas confirmation requires the explicit contract option from its bound question."
+                    .into(),
+            );
+        }
+        Ok(ConfirmationApproval {
+            question_id,
+            run_id,
+            session_id,
+            selected_option_id,
+            contract_digest: self.contract_digest,
+            expected_revision: self.expected_revision,
+            workspace: self.workspace,
+        })
+    }
+}
+
 fn defaults() -> Value {
-    json!({"objective":"","delivery_mode":"full_delivery","complexity_tier":"tier3","contract_summary":"","user_requested_implementation":true,"contract_confirmed":false,"confirmation_notes":"","master_document_path":"artifacts/Master Document.md","appendix_paths":[],"success_criteria":[],"constraints":[],"document_manifest":[],"slices":[],"verifications":[],"blockers":[],"checkpoints":[],"created_at":crate::session::now(),"updated_at":crate::session::now(),"last_action":"","final_report_path":"artifacts/atlas/final_delivery_report.md","native_revision":0})
+    json!({"objective":"","delivery_mode":"full_delivery","complexity_tier":"tier3","contract_summary":"","user_requested_implementation":true,"contract_confirmed":false,"contract_confirmation":null,"confirmation_notes":"","master_document_path":"artifacts/Master Document.md","appendix_paths":[],"success_criteria":[],"constraints":[],"document_manifest":[],"slices":[],"verifications":[],"blockers":[],"checkpoints":[],"created_at":crate::session::now(),"updated_at":crate::session::now(),"last_action":"","final_report_path":"artifacts/atlas/final_delivery_report.md","native_revision":0})
 }
 
 fn load(root: &Path) -> Result<Value> {
@@ -98,7 +151,6 @@ pub(super) fn definition() -> Value {
         );
     }
     for key in [
-        "contract_confirmed",
         "user_requested_implementation",
         "create_placeholders",
         "replace_existing_slices",
@@ -141,6 +193,231 @@ fn snapshots(root: &Path, state: &Value) -> Result<Vec<Value>> {
     }).collect()
 }
 
+fn contract_fields(state: &Value) -> Value {
+    json!({
+        "objective":state["objective"],
+        "contract_summary":state["contract_summary"],
+        "delivery_mode":state["delivery_mode"],
+        "complexity_tier":state["complexity_tier"],
+        "master_document_path":state["master_document_path"],
+        "appendix_paths":state["appendix_paths"],
+        "success_criteria":state["success_criteria"],
+        "constraints":state["constraints"],
+        "user_requested_implementation":state["user_requested_implementation"]
+    })
+}
+
+fn contract_fields_digest(state: &Value) -> Result<String> {
+    Ok(digest(&serde_json::to_vec(&contract_fields(state))?))
+}
+
+fn contract_digest(
+    root: &Path,
+    state: &Value,
+    create_placeholders: bool,
+) -> Result<(String, Vec<Value>)> {
+    let mut documents = snapshots(root, state)?;
+    if create_placeholders {
+        let placeholder = b"# Document\n\n";
+        for document in &mut documents {
+            if document["exists"] != true {
+                document["exists"] = json!(true);
+                document["nonempty"] = json!(false);
+                document["sha256"] = json!(digest(placeholder));
+                document["bytes"] = json!(placeholder.len());
+                document["headings"] = json!(["# Document"]);
+            }
+        }
+    }
+    let canonical = json!({
+        "contract":contract_fields(state),
+        "document_baseline":documents,
+        "create_placeholders":create_placeholders
+    });
+    Ok((digest(&serde_json::to_vec(&canonical)?), documents))
+}
+
+fn apply_contract(root: &Path, state: &mut Value, args: &Value) -> Result<()> {
+    for key in [
+        "objective",
+        "contract_summary",
+        "delivery_mode",
+        "complexity_tier",
+        "master_document_path",
+        "confirmation_notes",
+    ] {
+        if args.get(key).is_some() {
+            state[key] = json!(text(args, key));
+        }
+    }
+    if text(state, "objective").is_empty() {
+        return Err("Atlas objective is required.".into());
+    }
+    if ![
+        "research_only",
+        "documentation_only",
+        "full_delivery",
+        "session_continuation",
+    ]
+    .contains(&text(state, "delivery_mode"))
+        || !["tier1", "tier2", "tier3", "tier4"].contains(&text(state, "complexity_tier"))
+    {
+        return Err("Invalid Atlas delivery mode or complexity tier.".into());
+    }
+    if let Some(value) = args.get("user_requested_implementation") {
+        if !value.is_boolean() {
+            return Err("Atlas user_requested_implementation must be an explicit boolean.".into());
+        }
+        state["user_requested_implementation"] = value.clone();
+    }
+    for key in ["appendix_paths", "success_criteria", "constraints"] {
+        if args.get(key).is_some() {
+            state[key] = json!(strings(args, key)?);
+        }
+    }
+    if args.get("appendix_titles").is_some() && args.get("appendix_paths").is_none() {
+        state["appendix_paths"] = json!(
+            strings(args, "appendix_titles")?
+                .iter()
+                .enumerate()
+                .map(|(i, title)| format!(
+                    "artifacts/Appendix {} - {}.md",
+                    i + 1,
+                    title.replace(['/', '\\', ':'], "_")
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    safe_path(root, text(state, "master_document_path"))?;
+    for path in strings(state, "appendix_paths")? {
+        safe_path(root, &path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn confirmation_request(root: &Path, args: &Value) -> Result<ConfirmationRequest> {
+    if text(args, "action") != "register_contract" {
+        return Err("Atlas confirmation can only be requested for register_contract.".into());
+    }
+    let state = load(root)?;
+    let expected_revision = state["native_revision"].as_u64().unwrap_or(0);
+    let mut candidate = state;
+    apply_contract(root, &mut candidate, args)?;
+    let create_placeholders = args["create_placeholders"] == true;
+    let (contract_digest, documents) = contract_digest(root, &candidate, create_placeholders)?;
+    let question = format!(
+        "Confirm this Atlas delivery contract? Objective: {}. Summary: {}. Delivery: {}. Complexity: {}. Implementation requested: {}. Master document: {}. Appendices: {}. Success criteria: {}. Constraints: {}. Document baseline: {}. Create missing placeholders: {}. Confirmation records the scope and document baseline; it does not grant tool permissions.",
+        text(&candidate, "objective"),
+        text(&candidate, "contract_summary"),
+        text(&candidate, "delivery_mode"),
+        text(&candidate, "complexity_tier"),
+        candidate["user_requested_implementation"],
+        text(&candidate, "master_document_path"),
+        serde_json::to_string(&candidate["appendix_paths"])?,
+        serde_json::to_string(&candidate["success_criteria"])?,
+        serde_json::to_string(&candidate["constraints"])?,
+        serde_json::to_string(&documents)?,
+        create_placeholders,
+    );
+    Ok(ConfirmationRequest {
+        question,
+        option_ids: vec![
+            "confirm_contract".into(),
+            "revise_contract".into(),
+            "cancel".into(),
+        ],
+        contract_digest,
+        expected_revision,
+        workspace: root.canonicalize()?,
+    })
+}
+
+fn dependency<'a>(state: &'a Value, reference: &str) -> Result<&'a Value> {
+    state["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|slice| text(slice, "slice_id") == reference || text(slice, "title") == reference)
+        .ok_or_else(|| {
+            format!("Atlas dependency or impacted slice was not found: {reference}").into()
+        })
+}
+
+fn ancestors<'a>(
+    state: &'a Value,
+    slice: &'a Value,
+    visiting: &mut Vec<String>,
+) -> Result<Vec<&'a Value>> {
+    let id = text(slice, "slice_id");
+    if visiting.iter().any(|prior| prior == id) {
+        return Err(format!("Atlas slice dependency cycle includes {id}.").into());
+    }
+    visiting.push(id.into());
+    let mut result = Vec::new();
+    for reference in strings(slice, "dependencies")? {
+        let parent = dependency(state, &reference)?;
+        result.push(parent);
+        result.extend(ancestors(state, parent, visiting)?);
+    }
+    visiting.pop();
+    Ok(result)
+}
+
+fn validate_plan(root: &Path, state: &Value) -> Result<()> {
+    for slice in state["slices"].as_array().unwrap() {
+        ancestors(state, slice, &mut vec![])?;
+        for path in strings(slice, "document_paths")? {
+            safe_path(root, &path)?;
+        }
+    }
+    for blocker in state["blockers"].as_array().unwrap() {
+        for reference in strings(blocker, "impacted_slices")? {
+            dependency(state, &reference)?;
+        }
+    }
+    Ok(())
+}
+
+fn dependency_issues(state: &Value, slice: &Value) -> Result<Vec<String>> {
+    let upstream = ancestors(state, slice, &mut vec![])?;
+    let mut issues = upstream
+        .iter()
+        .filter(|parent| parent["status"] != "completed")
+        .map(|parent| {
+            format!(
+                "Dependency {} is {}.",
+                text(parent, "slice_id"),
+                text(parent, "status")
+            )
+        })
+        .collect::<Vec<_>>();
+    for blocker in state["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|blocker| blocker["status"] == "open")
+    {
+        let impacted = strings(blocker, "impacted_slices")?;
+        if impacted.is_empty()
+            || impacted.iter().any(|reference| {
+                std::iter::once(slice)
+                    .chain(upstream.iter().copied())
+                    .any(|parent| {
+                        text(parent, "slice_id") == reference || text(parent, "title") == reference
+                    })
+            })
+        {
+            issues.push(format!(
+                "Open blocker {} affects this slice or a dependency.",
+                text(blocker, "blocker_id")
+            ));
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    Ok(issues)
+}
+
 fn criteria_coverage(state: &Value) -> Result<Vec<Value>> {
     let mut evidence = vec![
         text(state, "objective").to_owned(),
@@ -168,15 +445,44 @@ fn criteria_coverage(state: &Value) -> Result<Vec<Value>> {
     }).collect())
 }
 
+fn valid_confirmation(state: &Value) -> Result<bool> {
+    let confirmation = &state["contract_confirmation"];
+    Ok(state["contract_confirmed"] == true
+        && confirmation.is_object()
+        && !text(confirmation, "question_id").is_empty()
+        && !text(confirmation, "run_id").is_empty()
+        && !text(confirmation, "session_id").is_empty()
+        && text(confirmation, "selected_option_id") == "confirm_contract"
+        && !text(confirmation, "contract_digest").is_empty()
+        && text(confirmation, "contract_fields_digest") == contract_fields_digest(state)?)
+}
+
 fn assess(root: &Path, state: &Value) -> Result<Value> {
     let documents = snapshots(root, state)?;
     let mut missing = Vec::new();
+    if let Err(error) = validate_plan(root, state) {
+        missing.push(error.to_string());
+    } else {
+        for slice in state["slices"].as_array().unwrap() {
+            if ["in_progress", "completed"].contains(&text(slice, "status")) {
+                for issue in dependency_issues(state, slice)? {
+                    missing.push(format!("{}: {issue}", text(slice, "slice_id")));
+                }
+            }
+            if slice["status"] == "cancelled" && text(slice, "notes").is_empty() {
+                missing.push(format!(
+                    "Cancelled slice {} needs its explicit justification.",
+                    text(slice, "slice_id")
+                ));
+            }
+        }
+    }
     if text(state, "objective").is_empty() {
         missing.push("Atlas objective is missing.".to_owned());
     }
     if state["user_requested_implementation"] == true
         && state["delivery_mode"] == "full_delivery"
-        && state["contract_confirmed"] != true
+        && !valid_confirmation(state)?
     {
         missing.push("The user has not confirmed the document baseline.".into());
     }
@@ -231,6 +537,32 @@ fn assess(root: &Path, state: &Value) -> Result<Value> {
             "Success criterion not covered: {}",
             text(criterion, "criterion")
         ));
+    }
+    if state["user_requested_implementation"] == true {
+        for slice in state["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["status"] == "completed")
+        {
+            let verified = state["verifications"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["slice_id"] == slice["slice_id"] && item["passed"] == true);
+            if !verified {
+                missing.push(format!(
+                    "Completed slice {} has no passing verification record.",
+                    text(slice, "slice_id")
+                ));
+            }
+            if strings(slice, "delivered_changes")?.is_empty() {
+                missing.push(format!(
+                    "Completed slice {} has no documented delivered changes.",
+                    text(slice, "slice_id")
+                ));
+            }
+        }
     }
     for verification in state["verifications"].as_array().unwrap() {
         if let Some(evidence) = verification["evidence_hashes"].as_object() {
@@ -302,73 +634,87 @@ fn render(root: &Path, state: &Value) -> Result<()> {
 }
 
 pub(super) fn execute(args: &Value, root: &Path) -> Result<Value> {
+    execute_inner(args, root, None, &|| false)
+}
+
+pub(crate) fn execute_confirmed(
+    args: &Value,
+    root: &Path,
+    approval: &ConfirmationApproval,
+    run_id: &str,
+    session_id: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Value> {
+    if cancelled() {
+        return Err("Atlas contract confirmation was cancelled before commit.".into());
+    }
+    if approval.run_id != run_id || approval.session_id != session_id {
+        return Err("Atlas confirmation belongs to a different run or session.".into());
+    }
+    if approval.workspace != root.canonicalize()? {
+        return Err("Atlas confirmation belongs to a different workspace.".into());
+    }
+    execute_inner(args, root, Some(approval), cancelled)
+}
+
+fn execute_inner(
+    args: &Value,
+    root: &Path,
+    approval: Option<&ConfirmationApproval>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Value> {
     let action = text(args, "action");
+    if approval.is_some() && action != "register_contract" {
+        return Err("Atlas confirmation can only commit register_contract.".into());
+    }
     if action == "assess_completion" {
         return object_result(assess(root, &load(root)?)?);
     }
     let _lock = lock(&safe_path(root, "artifacts/atlas/native.lock")?)?;
+    if cancelled() {
+        return Err("Atlas contract confirmation was cancelled before commit.".into());
+    }
     let mut state = load(root)?;
+    let starting_revision = state["native_revision"].as_u64().unwrap_or(0);
     match action {
         "bootstrap_delivery" | "register_contract" => {
-            for key in [
-                "objective",
-                "contract_summary",
-                "delivery_mode",
-                "complexity_tier",
-                "master_document_path",
-                "confirmation_notes",
-            ] {
-                if args.get(key).is_some() {
-                    state[key] = json!(text(args, key));
+            apply_contract(root, &mut state, args)?;
+            if !valid_confirmation(&state)? {
+                state["contract_confirmed"] = json!(false);
+                state["contract_confirmation"] = Value::Null;
+            }
+            if let Some(approval) = approval {
+                if approval.selected_option_id != "confirm_contract"
+                    || approval.expected_revision != starting_revision
+                {
+                    return Err("Atlas confirmation option or state revision is stale.".into());
                 }
-            }
-            if text(&state, "objective").is_empty() {
-                return Err("Atlas objective is required.".into());
-            }
-            if ![
-                "research_only",
-                "documentation_only",
-                "full_delivery",
-                "session_continuation",
-            ]
-            .contains(&text(&state, "delivery_mode"))
-                || !["tier1", "tier2", "tier3", "tier4"].contains(&text(&state, "complexity_tier"))
-            {
-                return Err("Invalid Atlas delivery mode or complexity tier.".into());
-            }
-            for key in ["user_requested_implementation", "contract_confirmed"] {
-                if let Some(value) = args.get(key) {
-                    if !value.is_boolean() {
-                        return Err("Atlas confirmation fields require explicit booleans.".into());
-                    }
-                    state[key] = value.clone();
+                let create_placeholders = args["create_placeholders"] == true;
+                let (actual_digest, document_baseline) =
+                    contract_digest(root, &state, create_placeholders)?;
+                if actual_digest != approval.contract_digest {
+                    return Err("Atlas contract or document baseline changed while confirmation was pending.".into());
                 }
-            }
-            for key in ["appendix_paths", "success_criteria", "constraints"] {
-                if args.get(key).is_some() {
-                    state[key] = json!(strings(args, key)?);
-                }
-            }
-            if args.get("appendix_titles").is_some() && args.get("appendix_paths").is_none() {
-                state["appendix_paths"] = json!(
-                    strings(args, "appendix_titles")?
-                        .iter()
-                        .enumerate()
-                        .map(|(i, title)| format!(
-                            "artifacts/Appendix {} - {}.md",
-                            i + 1,
-                            title.replace(['/', '\\', ':'], "_")
-                        ))
-                        .collect::<Vec<_>>()
-                );
-            }
-            safe_path(root, text(&state, "master_document_path"))?;
-            for path in strings(&state, "appendix_paths")? {
-                safe_path(root, &path)?;
+                state["contract_confirmed"] = json!(true);
+                state["contract_confirmation"] = json!({
+                    "question_id":approval.question_id,
+                    "run_id":approval.run_id,
+                    "session_id":approval.session_id,
+                    "selected_option_id":approval.selected_option_id,
+                    "contract_digest":actual_digest,
+                    "contract_fields_digest":contract_fields_digest(&state)?,
+                    "document_baseline":document_baseline,
+                    "confirmed_at":crate::session::now()
+                });
             }
             if args["create_placeholders"] == true {
                 for document in snapshots(root, &state)? {
                     if document["exists"] != true {
+                        if cancelled() {
+                            return Err(
+                                "Atlas contract confirmation was cancelled before commit.".into()
+                            );
+                        }
                         write_bytes(
                             &safe_path(root, text(&document, "path"))?,
                             b"# Document\n\n",
@@ -451,6 +797,14 @@ pub(super) fn execute(args: &Value, root: &Path) -> Result<Value> {
                 }
             }
             slice["updated_at"] = json!(crate::session::now());
+            validate_plan(root, &state)?;
+            let slice = dependency(&state, &id)?;
+            if ["in_progress", "completed"].contains(&text(slice, "status")) {
+                let issues = dependency_issues(&state, slice)?;
+                if !issues.is_empty() {
+                    return Err(format!("Atlas slice {id} is blocked: {}", issues.join(" ")).into());
+                }
+            }
         }
         "record_verification" => {
             let id = slice_id(&state, args)?;
@@ -468,7 +822,15 @@ pub(super) fn execute(args: &Value, root: &Path) -> Result<Value> {
             if text(args, "title").is_empty() {
                 return Err("Atlas blocker title is required.".into());
             }
-            state["blockers"].as_array_mut().unwrap().push(json!({"blocker_id":format!("blocker-{}",Uuid::new_v4().simple()),"title":text(args,"title"),"detail":text(args,"detail"),"severity":text(args,"severity"),"status":"open","impacted_slices":strings(args,"impacted_slices")?,"unblockers":strings(args,"unblockers")?,"created_at":crate::session::now()}));
+            let severity = match text(args, "severity").to_ascii_lowercase().as_str() {
+                "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "critical" => "critical",
+                _ => "medium",
+            };
+            state["blockers"].as_array_mut().unwrap().push(json!({"blocker_id":format!("blocker-{}",Uuid::new_v4().simple()),"title":text(args,"title"),"detail":text(args,"detail"),"severity":severity,"status":"open","impacted_slices":strings(args,"impacted_slices")?,"unblockers":strings(args,"unblockers")?,"created_at":crate::session::now()}));
+            validate_plan(root, &state)?;
         }
         "resolve_blocker" => {
             let blocker = state["blockers"]
@@ -548,6 +910,9 @@ pub(super) fn execute(args: &Value, root: &Path) -> Result<Value> {
             .checked_add(1)
             .ok_or("Atlas revision overflow.")?
     );
+    if cancelled() {
+        return Err("Atlas contract confirmation was cancelled before commit.".into());
+    }
     render(root, &state)?;
     write_json(&safe_path(root, STATE)?, &state)?;
     object_result(json!({"state":state,"state_path":STATE}))
@@ -556,6 +921,405 @@ pub(super) fn execute(args: &Value, root: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_dependencies_and_open_blockers_prevent_premature_execution() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        execute(
+            &json!({"action":"bootstrap_delivery","objective":"Verified dependency delivery"}),
+            p,
+        )
+        .unwrap();
+        execute(
+            &json!({"action":"plan_slices","slice_titles":["Research","Implement","Verify"]}),
+            p,
+        )
+        .unwrap();
+        execute(
+            &json!({"action":"record_slice","slice_id":"slice-002","dependencies":["slice-001"]}),
+            p,
+        )
+        .unwrap();
+        execute(
+            &json!({"action":"record_slice","slice_id":"slice-003","dependencies":["Implement"]}),
+            p,
+        )
+        .unwrap();
+        let before = fs::read(safe_path(p, STATE).unwrap()).unwrap();
+        assert!(
+            execute(
+                &json!({"action":"record_slice","slice_id":"slice-002","status":"completed"}),
+                p
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(safe_path(p, STATE).unwrap()).unwrap(), before);
+        execute(
+            &json!({"action":"record_slice","slice_id":"slice-001","status":"completed"}),
+            p,
+        )
+        .unwrap();
+        execute(
+            &json!({"action":"record_slice","slice_id":"slice-002","status":"completed"}),
+            p,
+        )
+        .unwrap();
+        let blocked = execute(&json!({"action":"record_blocker","title":"Source unavailable","impacted_slices":["slice-001"]}), p).unwrap();
+        let blocker_id = blocked["data"]["state"]["blockers"][0]["blocker_id"].clone();
+        assert!(
+            execute(
+                &json!({"action":"record_slice","slice_id":"slice-003","status":"in_progress"}),
+                p
+            )
+            .is_err()
+        );
+        execute(&json!({"action":"resolve_blocker","blocker_id":blocker_id,"notes":"Original source restored and inspected."}), p).unwrap();
+        execute(
+            &json!({"action":"record_slice","slice_id":"slice-003","status":"in_progress"}),
+            p,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn invalid_dependency_graph_and_escaped_document_paths_preserve_state() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        execute(
+            &json!({"action":"bootstrap_delivery","objective":"Validate dependency identities"}),
+            p,
+        )
+        .unwrap();
+        execute(
+            &json!({"action":"plan_slices","slice_titles":["First","Second"]}),
+            p,
+        )
+        .unwrap();
+        for args in [
+            json!({"action":"record_slice","slice_id":"slice-001","dependencies":["missing"]}),
+            json!({"action":"record_slice","slice_id":"slice-001","dependencies":["First"]}),
+            json!({"action":"record_slice","slice_id":"slice-001","document_paths":["../escape.md"]}),
+            json!({"action":"record_blocker","title":"Unknown target","impacted_slices":["missing"]}),
+        ] {
+            let before = fs::read(safe_path(p, STATE).unwrap()).unwrap();
+            assert!(execute(&args, p).is_err(), "{args}");
+            assert_eq!(fs::read(safe_path(p, STATE).unwrap()).unwrap(), before);
+        }
+        execute(
+            &json!({"action":"record_slice","slice_id":"slice-002","dependencies":["slice-001"]}),
+            p,
+        )
+        .unwrap();
+        let before = fs::read(safe_path(p, STATE).unwrap()).unwrap();
+        assert!(execute(&json!({"action":"record_slice","slice_id":"slice-001","dependencies":["slice-002"]}), p).is_err());
+        assert_eq!(fs::read(safe_path(p, STATE).unwrap()).unwrap(), before);
+    }
+
+    #[test]
+    fn atlas_validates_blocker_severity_and_per_slice_completion_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        write_bytes(
+            &safe_path(p, "artifacts/Master Document.md").unwrap(),
+            b"# Scope\n\nConfirmed shared implementation evidence.\n",
+        )
+        .unwrap();
+        execute(&json!({"action":"bootstrap_delivery","objective":"Implement two verified slices","contract_summary":"shared implementation evidence","delivery_mode":"documentation_only","user_requested_implementation":true,"contract_confirmed":true,"success_criteria":["shared implementation evidence"]}),p).unwrap();
+        execute(
+            &json!({"action":"plan_slices","slice_titles":["First","Second"]}),
+            p,
+        )
+        .unwrap();
+        execute(&json!({"action":"record_slice","slice_id":"slice-001","status":"completed","delivered_changes":["shared implementation evidence"]}),p).unwrap();
+        execute(&json!({"action":"record_slice","slice_id":"slice-002","status":"completed","delivered_changes":["shared implementation evidence"]}),p).unwrap();
+        write_bytes(
+            &safe_path(p, "proof.txt").unwrap(),
+            b"Verified first slice only\n",
+        )
+        .unwrap();
+        execute(&json!({"action":"record_verification","slice_id":"slice-001","summary":"First slice verified","passed":true,"evidence_paths":["proof.txt"]}),p).unwrap();
+        let assessment = assess(p, &load(p).unwrap()).unwrap();
+        assert_eq!(
+            assessment["ready"], false,
+            "A passing result for one slice cannot certify every completed slice."
+        );
+        assert!(
+            assessment["missing_conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item.as_str().unwrap().contains("slice-002"))
+        );
+        execute(&json!({"action":"record_verification","slice_id":"slice-002","summary":"Second slice verified","passed":true,"evidence_paths":["proof.txt"]}),p).unwrap();
+        assert_eq!(assess(p, &load(p).unwrap()).unwrap()["ready"], true);
+        let result=execute(&json!({"action":"record_blocker","title":"Invalid severity","severity":"catastrophic"}),p).unwrap();
+        assert_eq!(result["data"]["state"]["blockers"][0]["severity"], "medium");
+    }
+
+    #[test]
+    fn model_filled_contract_confirmation_does_not_record_user_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        execute(
+            &json!({
+                "action":"register_contract",
+                "objective":"Documented scope",
+                "contract_summary":"Explicit requirement and delivery boundary",
+                "delivery_mode":"full_delivery",
+                "complexity_tier":"tier2",
+                "contract_confirmed":true
+            }),
+            root.path(),
+        )
+        .unwrap();
+
+        assert_eq!(load(root.path()).unwrap()["contract_confirmed"], false);
+    }
+
+    #[test]
+    fn atlas_confirmation_request_is_a_read_only_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let args = json!({
+            "action":"register_contract",
+            "objective":"A documented task",
+            "contract_summary":"Bounded scope",
+            "delivery_mode":"documentation_only",
+            "complexity_tier":"tier1"
+        });
+        let request = confirmation_request(root.path(), &args).unwrap();
+        assert!(!root.path().join("artifacts").exists());
+        assert!(request.expected_revision == 0);
+        assert!(request.question.contains("Bounded scope"));
+        assert!(request.question.contains("tier1"));
+    }
+
+    #[test]
+    fn unchanged_contract_keeps_its_existing_user_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let args = json!({"action":"register_contract","objective":"Keep the approved scope","contract_summary":"Reviewed delivery"});
+        let approval = confirmation_request(root.path(), &args)
+            .unwrap()
+            .approve(
+                "question".into(),
+                "run".into(),
+                "session".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        execute_confirmed(&args, root.path(), &approval, "run", "session", &|| false).unwrap();
+        let provenance = load(root.path()).unwrap()["contract_confirmation"].clone();
+        execute(&args, root.path()).unwrap();
+        let state = load(root.path()).unwrap();
+        assert!(valid_confirmation(&state).unwrap());
+        assert_eq!(state["contract_confirmation"], provenance);
+        execute(
+            &json!({"action":"register_contract","contract_summary":"A different scope"}),
+            root.path(),
+        )
+        .unwrap();
+        let state = load(root.path()).unwrap();
+        assert!(!valid_confirmation(&state).unwrap());
+        assert_eq!(state["contract_confirmation"], Value::Null);
+    }
+
+    #[test]
+    fn confirmation_cancelled_while_waiting_for_state_lock_preserves_originals() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let root = tempfile::tempdir().unwrap();
+        execute(
+            &json!({"action":"bootstrap_delivery","objective":"Original scope"}),
+            root.path(),
+        )
+        .unwrap();
+        let before = fs::read(root.path().join(STATE)).unwrap();
+        let args = json!({"action":"register_contract","objective":"Proposed scope","master_document_path":"pending.md","create_placeholders":true});
+        let approval = confirmation_request(root.path(), &args)
+            .unwrap()
+            .approve(
+                "question".into(),
+                "run".into(),
+                "session".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        let guard = lock(&root.path().join("artifacts/atlas/native.lock")).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_root = root.path().to_path_buf();
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            execute_confirmed(&args, &worker_root, &approval, "run", "session", &|| {
+                let value = worker_cancelled.load(Ordering::SeqCst);
+                sender.send(()).unwrap();
+                value
+            })
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        cancelled.store(true, Ordering::SeqCst);
+        drop(guard);
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(fs::read(root.path().join(STATE)).unwrap(), before);
+        assert!(!root.path().join("pending.md").exists());
+    }
+
+    #[test]
+    fn pending_confirmation_cannot_be_submitted_in_another_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let args = json!({"action":"register_contract","objective":"Bound to this workspace"});
+        let approval = confirmation_request(root.path(), &args)
+            .unwrap()
+            .approve(
+                "question".into(),
+                "run".into(),
+                "session".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        assert!(
+            execute_confirmed(&args, other.path(), &approval, "run", "session", &|| false).is_err()
+        );
+        assert!(!other.path().join(STATE).exists());
+    }
+
+    #[test]
+    fn only_a_fresh_explicit_host_bound_option_records_contract_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        fs::create_dir_all(p.join("artifacts")).unwrap();
+        fs::write(
+            p.join("artifacts/Master Document.md"),
+            "# Contract\n\nOriginal baseline.\n",
+        )
+        .unwrap();
+        let args = json!({
+            "action":"register_contract",
+            "objective":"Bounded Atlas task",
+            "contract_summary":"Research, document and verify this defined scope.",
+            "delivery_mode":"full_delivery",
+            "complexity_tier":"tier2",
+            "master_document_path":"artifacts/Master Document.md",
+            "appendix_paths":[],
+            "success_criteria":["Verified outcome"],
+            "constraints":["Preserve unrelated files"],
+            "user_requested_implementation":true,
+            "contract_confirmed":true
+        });
+        let request = confirmation_request(p, &args).unwrap();
+        assert_eq!(
+            request.option_ids,
+            ["confirm_contract", "revise_contract", "cancel"]
+        );
+        assert!(request.question.contains("does not grant tool permissions"));
+        assert!(
+            request
+                .clone()
+                .approve(
+                    "question-1".into(),
+                    "run-1".into(),
+                    "session-1".into(),
+                    "custom answer".into(),
+                )
+                .is_err()
+        );
+        let approval = request
+            .approve(
+                "question-2".into(),
+                "run-1".into(),
+                "session-1".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        execute_confirmed(&args, p, &approval, "run-1", "session-1", &|| false).unwrap();
+        let state = load(p).unwrap();
+        assert_eq!(state["contract_confirmed"], true);
+        assert_eq!(state["contract_confirmation"]["question_id"], "question-2");
+        assert_eq!(
+            state["contract_confirmation"]["selected_option_id"],
+            "confirm_contract"
+        );
+        assert!(valid_confirmation(&state).unwrap());
+
+        let before = fs::read(safe_path(p, STATE).unwrap()).unwrap();
+        fs::write(
+            p.join("artifacts/Master Document.md"),
+            "# Contract\n\nChanged while a confirmation was pending.\n",
+        )
+        .unwrap();
+        let request = confirmation_request(p, &args).unwrap();
+        let approval = request
+            .approve(
+                "question-3".into(),
+                "run-2".into(),
+                "session-2".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        let updated = json!({"action":"register_contract","objective":"Bounded Atlas task","contract_summary":"Changed contract"});
+        assert!(
+            execute_confirmed(&updated, p, &approval, "run-2", "session-2", &|| false).is_err()
+        );
+        assert_eq!(fs::read(safe_path(p, STATE).unwrap()).unwrap(), before);
+
+        let request = confirmation_request(p, &args).unwrap();
+        let approval = request
+            .approve(
+                "question-4".into(),
+                "run-3".into(),
+                "session-3".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        assert!(
+            execute_confirmed(&args, p, &approval, "other-run", "session-3", &|| false).is_err()
+        );
+        assert!(execute_confirmed(&args, p, &approval, "run-3", "session-3", &|| true).is_err());
+
+        let stale_root = tempfile::tempdir().unwrap();
+        let stale_args = json!({
+            "action":"register_contract",
+            "objective":"Revision-bound request",
+            "delivery_mode":"documentation_only",
+            "complexity_tier":"tier1"
+        });
+        let stale_request = confirmation_request(stale_root.path(), &stale_args).unwrap();
+        let stale_approval = stale_request
+            .approve(
+                "question-revision".into(),
+                "run-revision".into(),
+                "session-revision".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        execute(
+            &json!({"action":"bootstrap_delivery","objective":"Another state change","delivery_mode":"documentation_only"}),
+            stale_root.path(),
+        )
+        .unwrap();
+        let before = fs::read(safe_path(stale_root.path(), STATE).unwrap()).unwrap();
+        assert!(
+            execute_confirmed(
+                &stale_args,
+                stale_root.path(),
+                &stale_approval,
+                "run-revision",
+                "session-revision",
+                &|| false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(safe_path(stale_root.path(), STATE).unwrap()).unwrap(),
+            before
+        );
+    }
+
     #[test]
     fn completion_checks_criterion_coverage_and_explicit_implementation_intent() {
         let root = tempfile::tempdir().unwrap();
@@ -603,7 +1367,26 @@ mod tests {
     fn atlas_resumes_and_rejects_missing_or_changed_evidence() {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
-        execute(&json!({"action":"bootstrap_delivery","objective":"Implement a bounded feature","success_criteria":["Real verification"],"contract_confirmed":true,"create_placeholders":true}),p).unwrap();
+        execute(&json!({"action":"bootstrap_delivery","objective":"Implement a bounded feature","success_criteria":["Real verification"],"user_requested_implementation":true,"create_placeholders":true}),p).unwrap();
+        let register = json!({"action":"register_contract","objective":"Implement a bounded feature","contract_summary":"Implement and verify the bounded feature.","delivery_mode":"full_delivery","complexity_tier":"tier2","success_criteria":["Real verification"],"user_requested_implementation":true});
+        let request = confirmation_request(p, &register).unwrap();
+        let approval = request
+            .approve(
+                "question-atlas-resume".into(),
+                "run-atlas-resume".into(),
+                "session-atlas-resume".into(),
+                "confirm_contract".into(),
+            )
+            .unwrap();
+        execute_confirmed(
+            &register,
+            p,
+            &approval,
+            "run-atlas-resume",
+            "session-atlas-resume",
+            &|| false,
+        )
+        .unwrap();
         execute(
             &json!({"action":"plan_slices","slice_titles":["Implementation"]}),
             p,

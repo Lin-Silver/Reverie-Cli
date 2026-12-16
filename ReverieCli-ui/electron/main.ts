@@ -7,6 +7,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   findRepositoryCoreRoot,
   kernelExecutableName,
@@ -22,11 +23,14 @@ import { CoreBridge } from "./core-bridge";
 import { DesktopBrowser, type BrowserPanelCommand } from "./desktop-browser";
 import { createGitBranch, getGitWorkspaceStatus, switchGitBranch } from "./git-workspace";
 import { importAttachments, saveClipboardImage, validateAttachments, type ComposerAttachment } from "./attachments";
+import { saveSessionExport, type SessionExportRequest } from "./session-export";
 import { gitSnapshot, gitPatch, gitMutate, gitCommit, gitPushPlan, gitPush, gitOutput, readPreview, listDirectory, readEditorFile, saveEditorFile, type DiffScope, type PushPlan } from "./workbench";
+import { computerImagePreview } from "./computer-image-preview";
 import { TerminalManager, RunJournal, actions, saveActions, loadGoal, saveGoal, goalInstructions, readJson, atomicJson, type ProjectAction, type Goal, type LocalNotification } from "./session-workspace";
 import { isolateTask, incorporateTask } from './task-isolation';
 import { verificationEvidence } from './task-verification';
 import { AiOHost } from './aio-host';
+import { acceptancePrompt, hostResumeContract } from './host-resume';
 import { ExecutionCoordinator } from "./execution-coordinator";
 import { WorkerPool } from "./worker-pool";
 import { createManaged, listManaged, copyPlan, archivePlan, archiveManaged, restoreManaged, workingSnapshot } from "./isolated-workspaces";
@@ -137,7 +141,7 @@ async function selectKernelPath(preferExternal = true): Promise<string> {
   const selection = await resolveKernelSelection({
     internalPath: internalKernelPath(),
     externalHome: executableHome,
-    manifestPath: path.join(app.getAppPath(), "build", "generated", TRUSTED_KERNELS_FILENAME),
+    manifestPath: path.join(app.getAppPath(), "dist-electron", TRUSTED_KERNELS_FILENAME),
     preferExternal,
   });
   activeKernelPath = selection.path;
@@ -291,7 +295,7 @@ let bridge: CoreBridge | null = null;
 let desktopBrowser: DesktopBrowser | null = null;
 const terminals = new TerminalManager(message => mainWindow?.webContents.send("core:event", message));
 const journal = new RunJournal();
-const executors = new Map<string, { worker: CoreBridge; root: string; sessionId: string; runId: string; interactionId?: string; assistantId?: 'aio' }>();
+const executors = new Map<string, { worker: CoreBridge; root: string; sessionId: string; runId: string; nativeRunId?: string; interactionId?: string; assistantId?: 'aio' }>();
 const compactions = new Map<string, { worker: CoreBridge; root: string; sessionId: string; runId: string; assistantId?: 'aio' }>();
 const workerPool = new WorkerPool<CoreBridge>(4, worker => worker.stop("Idle kernel released.", true));
 const approvalOwners = new Map<string, string>();
@@ -507,8 +511,8 @@ async function recoverBackgroundRuns(){
     const response=await bridge.request('recoverConversationRuns',{projectRoot:root});
     for(const run of response.runs as JsonRecord[]){
       const request=run.request as JsonRecord;
-      if(!request.prompt){void log(`Queued task ${run.id} has no durable prompt; user review is required.`);continue;}
-      void executeCoreRequest(assertCoreAction('runPrompt'),{...request,projectRoot:root,sessionId:run.session_id,configuration:run.configuration,restoredRunId:run.id}).catch(error=>log(`Recovered task ${run.id} failed: ${String(error)}`));
+      if(typeof request.prompt!=="string"||(!request.prompt&&(!Array.isArray(request.attachments)||request.attachments.length===0))){void log(`Queued task ${run.id} has no durable prompt; user review is required.`);continue;}
+      void executeCoreRequest(assertCoreAction('runPrompt'),{...request,projectRoot:root,sessionId:run.session_id,configuration:run.configuration,restoredRunId:run.id},request,run).catch(error=>log(`Recovered task ${run.id} failed: ${String(error)}`));
     }
   }
 }
@@ -518,6 +522,10 @@ ipcMain.handle("core:request", async (_event, rawAction: unknown, rawPayload?: u
   if (!mainWindow || _event.sender !== mainWindow.webContents || _event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error("Only the trusted top frame may use core IPC.");
   const action = assertCoreAction(rawAction);
   const payload = normalizeCorePayload(rawPayload);
+  if(action==='resumePrompt' && payload.assistantId==='aio' && payload.sessionId!=='aio-mainline'){
+    if(!aioHost)throw new Error('AiO task recovery is unavailable while the application is closing.');
+    return aioHost.resume(payload);
+  }
   return executeCoreRequest(action,payload);
 });
 
@@ -526,7 +534,7 @@ ipcMain.handle("desktop:browser-panel", (event, root: string, sessionId: string,
   return desktopBrowser?.panel(root, sessionId, command) ?? [];
 });
 
-async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,payload:JsonRecord):Promise<JsonRecord> {
+async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,payload:JsonRecord,restoredRequest?:JsonRecord,restoredRun?:JsonRecord):Promise<JsonRecord> {
   if(!bridge)throw new Error('Reverie core bridge is not initialized.');
   if (action === "wstyleCommand") {
     const root=path.resolve(String(payload.projectRoot || bridge.getProjectRoot()));
@@ -579,48 +587,114 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
     }
   }
   if (["runPrompt", "resumePrompt", "callViewTool"].includes(action)) {
-    const admin = bridge; const root = attachmentRoot(String(payload.projectRoot || admin.getProjectRoot())); const sessionId = String(payload.sessionId || "");
+    const admin = bridge; const root = attachmentRoot(String(payload.projectRoot || admin.getProjectRoot()));
+    const queuedRun = payload.restoredRunId === undefined ? undefined : restoredRun;
+    if(payload.restoredRunId !== undefined){
+      const saved=queuedRun?.request as JsonRecord|undefined;
+      if(action!=='runPrompt' || payload.freshSession===true || !queuedRun || !saved || !restoredRequest
+        || queuedRun.id!==payload.restoredRunId || queuedRun.session_id!==payload.sessionId || queuedRun.state!=='queued'
+        || typeof queuedRun.revision!=='number' || !Number.isSafeInteger(queuedRun.revision) || queuedRun.revision<1
+        || saved._native_started===true || '_native_recovery_invalidated' in saved
+        || !isDeepStrictEqual(saved,restoredRequest) || !queuedRun.configuration
+        || payload.configuration!==undefined && !isDeepStrictEqual(payload.configuration,queuedRun.configuration)
+        || saved.projectRoot!==undefined && !samePath(String(saved.projectRoot),root)
+        || saved.sessionId!==undefined && saved.sessionId!==payload.sessionId
+        || saved.runId!==undefined && saved.runId!==queuedRun.id
+        || saved.configuration!==undefined && !isDeepStrictEqual(saved.configuration,queuedRun.configuration)
+        || saved.assistantId!==payload.assistantId || typeof queuedRun.execution_root!=='string' || !path.isAbsolute(queuedRun.execution_root))throw new Error('The original native queued task and its owner must be loaded before recovery.');
+      payload.configuration=queuedRun.configuration;
+    }
+    if (payload.freshSession === true) {
+      if (action !== "runPrompt" || payload.assistantId === "aio") throw new Error("Fresh sessions are supported only for new project prompts.");
+      const sourceSessionId = String(payload.sessionId || "");
+      const created = await admin.request("createSession", { projectRoot: root, ...(sourceSessionId ? { sourceSessionId } : {}), ...(payload.configuration !== undefined ? { configuration: payload.configuration } : {}) });
+      if (created.error) throw new Error(String(created.error));
+      const createdId = (created.session as JsonRecord | undefined)?.id;
+      if (typeof createdId !== "string" || !createdId) throw new Error("Fresh session creation did not return a conversation identity.");
+      payload.sessionId = createdId;
+      payload.freshSession = false;
+    }
+    const sessionId = String(payload.sessionId || "");
     const viewCall = action === "callViewTool";
+    const recovery=action==='resumePrompt'?hostResumeContract((await admin.request('listConversationRuns',{projectRoot:root,sessionId,...(payload.assistantId==='aio'?{assistantId:'aio'}:{})})).runs as JsonRecord[],{projectRoot:root,sessionId,assistantId:payload.assistantId}):undefined;
+    const resumedReview=recovery?.review;
+    if(resumedReview){const saved=recovery!.run.request as JsonRecord;payload.configuration=recovery!.run.configuration;payload.runType=saved.runType;payload.acceptance=saved.acceptance;payload.acceptanceResumeFrom=resumedReview.id;}
     const fixed = viewCall ? null : await admin.request("getConversationConfig",{projectRoot:root,sessionId,summaryOnly:true,...(payload.assistantId==='aio'?{assistantId:'aio'}:{}),...(payload.configuration?{executionConfiguration:payload.configuration}:{})});
     if (fixed?.error) throw new Error(String(fixed.error));
     const ownership=fixed?.ownership as JsonRecord|undefined;
     if(payload.assistantId==='aio' && sessionId!=='aio-mainline' && ownership?.workspace && !samePath(root,String(ownership.workspace)))throw new Error(`This AiO branch belongs to ${ownership.workspace}. Open its original workspace to continue.`);
     if (fixed && !payload.configuration) payload.configuration = fixed.configuration;
+    let previousTask:Awaited<ReturnType<RunJournal['list']>>[number]|undefined;
+    if(action==='resumePrompt'){
+      const previous=recovery?.run;
+      const saved=previous?.request as JsonRecord|undefined;
+      if(saved?.hostManaged===true){
+        if(previous!.session_id!==sessionId || !samePath(root,String(saved.projectRoot)) || saved.assistantId!==payload.assistantId)throw new Error('The original task belongs to a different conversation or workspace.');
+        if(!samePath(root,String(previous!.execution_root))){
+          previousTask=(await journal.list(root)).find(run=>run.id===previous!.id);
+          if(!previousTask || previousTask.sessionId!==sessionId || !samePath(previousTask.projectRoot,root) || (previousTask.input as JsonRecord)?.assistantId!==payload.assistantId || !previousTask.executionRoot || !samePath(previousTask.executionRoot,String(previous!.execution_root)))throw new Error('The original task recovery record is unavailable; verify its retained worktree before continuing.');
+        }
+      }
+    }
+    if(queuedRun){
+      const previous=(await journal.list(root)).find(run=>run.id===queuedRun.id);
+      if(previous && (previous.sessionId!==sessionId || !samePath(previous.projectRoot,root) || (previous.input as JsonRecord)?.assistantId!==payload.assistantId))throw new Error('The queued task journal belongs to a different conversation or workspace.');
+      if(previous?.beforeRef && previous.beforeRef!==`refs/reverie/runs/${queuedRun.id}/before`)throw new Error('The original queued task before reference needs review before continuing.');
+      if(previous?.taskWorkspaceId || previous?.executionRoot && !samePath(previous.executionRoot,root)){
+        if(!previous?.executionRoot || !previous.taskWorkspaceId || previous.beforeRef!==`refs/reverie/runs/${queuedRun.id}/before`
+          || !samePath(String(queuedRun.execution_root),root) && !samePath(String(queuedRun.execution_root),previous.executionRoot))throw new Error('The original queued task worktree and byte base need review before continuing.');
+        previousTask=previous;
+      }else if(!samePath(String(queuedRun.execution_root),root))throw new Error('The original queued task worktree is unavailable; no replacement will be created.');
+      if(previous?.beforeRef && !previousTask){
+        try{await gitOutput(root,['rev-parse','--verify',`${previous.beforeRef}^{commit}`]);}
+        catch{throw new Error('The original queued task before reference is unavailable; review its retained evidence before continuing.');}
+      }
+    }
     const activeModel = fixed?.active_model ?? (fixed?.models as JsonRecord | undefined)?.active_model;
     const record = await journal.start(root, sessionId, payload, JSON.stringify(activeModel ?? {}),payload.restoredRunId?String(payload.restoredRunId):undefined); payload.runId = record.id; payload.projectRoot = root; payload.hostManaged = true;
     let leaseId = ""; let worker: CoreBridge | null = null;
-    let runRevision=0;
+    const revisionOf=(value:unknown)=>{if(typeof value!=='number' || !Number.isSafeInteger(value) || value<1)throw new Error('The native task revision is unavailable; read its saved state before continuing.');return value;};
+    let runRevision=queuedRun?revisionOf(queuedRun.revision):0;
     let finalized=false;
     let runWrites:Promise<void>=Promise.resolve();
     const writeRun=(state:string,result?:JsonRecord,executionRoot?:string)=>{
       if(viewCall)return Promise.resolve();
       runWrites=runWrites.then(async()=>{
         const response=await admin.request('updateConversationRun',{projectRoot:root,sessionId,runId:record.id,revision:runRevision,state,result,executionRoot,...(payload.assistantId==='aio'?{assistantId:'aio'}:{})});
-        runRevision=Number(response.revision);
+        runRevision=revisionOf(response.revision);
       });
       return runWrites;
     };
     try {
-      if(!viewCall){const queued=await admin.request('queueConversationRun',{projectRoot:root,sessionId,runId:record.id,configuration:payload.configuration,configurationRevision:fixed!.revision,request:payload,...(payload.assistantId==='aio'?{assistantId:'aio'}:{})});runRevision=Number(queued.revision);}
+      if(!viewCall && !queuedRun){const queued=await admin.request('queueConversationRun',{projectRoot:root,sessionId,runId:record.id,deferRecoveryBinding:true,configuration:payload.configuration,configurationRevision:fixed!.revision,request:payload,...(payload.assistantId==='aio'?{assistantId:'aio'}:{})});runRevision=revisionOf(queued.revision);}
       const lease = await coordinator.acquire(root, sessionId, payload.runType === "review", !viewCall, !viewCall,payload.assistantId==='aio'?'aio':undefined); leaseId = lease.id;
+      for(const previous of resumedReview?[recovery!.run,...(recovery!.abandoned || [])]:[])if(previous.state!=='interrupted')await admin.request('updateConversationRun',{projectRoot:root,sessionId,runId:previous.id,revision:previous.revision,state:'interrupted',...(payload.assistantId==='aio'?{assistantId:'aio'}:{})});
       if(payload.assistantId==='aio'){
         let control=(await admin.request('aioState',{assistantId:'aio'})).aio as JsonRecord;
-        if(control.paused)await writeRun('paused');
+        const paused=Boolean(control.paused);
+        if(paused)await writeRun('paused');
         while(control.enabled && control.paused && !stopBeforeStart.has(lease.id)){
           await new Promise(resolve=>setTimeout(resolve,500));
           control=(await admin.request('aioState',{assistantId:'aio'})).aio as JsonRecord;
         }
         if(!control.enabled || stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
+        if(paused)await writeRun('queued');
       }
-      const task = lease.gitCheckout && !lease.readOnly && !viewCall ? await coordinator.incorporate(lease.id,()=>isolateTask(root,record.id)) : null;
+      if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
+      const task = lease.gitCheckout && !lease.readOnly && !viewCall ? await coordinator.incorporate(lease.id,()=>isolateTask(root,record.id,previousTask)) : null;
       if(task){const executionRoot=path.join(task.path,path.relative(task.sourceRoot,root));payload.executionRoot=executionRoot;await journal.update(record.id,{executionRoot,taskWorkspaceId:task.id,beforeRef:`refs/reverie/runs/${record.id}/before`});}
+      else if(!viewCall){payload.executionRoot=root;await journal.update(record.id,{executionRoot:root});}
+      if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
       payload.goalContext = payload.runType === "review" ? "" : goalInstructions(await loadGoal(root, sessionId));
       if(task)payload.goalContext=[String(payload.goalContext),`This task belongs to workspace ${root}, and executes in the managed isolated directory ${payload.executionRoot}. Resolve requested workspace files relative to that execution directory, including paths originally expressed under ${root}. Work and verify only there. The host incorporates verified task changes into the original workspace afterward; their absence in the original directory before incorporation is expected.`].filter(Boolean).join('\n\n');
       await journal.update(record.id, { goalContext: String(payload.goalContext) });
       const acquired = { worker: admin, reused: true };
       worker = acquired.worker;
       const onEvent = (message: JsonRecord) => {
-        const event: JsonRecord = { ...(message.event as JsonRecord), project_root: root, session_id: sessionId, run_id: record.id,assistant_id:payload.assistantId };
+        const nativeEvent = message.event as JsonRecord;
+        const decision = nativeEvent.type === 'user.question' || nativeEvent.type === 'approval.request';
+        const event: JsonRecord = { ...nativeEvent, project_root: root, session_id: sessionId, run_id: decision ? nativeEvent.run_id || record.id : record.id,assistant_id:payload.assistantId };
+        if(event.type==='run.started')event.prompt_already_saved=nativeEvent.run_id===record.id && payload.promptAlreadySaved===true;
         journal.event(record.id, event);
         if (event.type === "approval.request") { approvalOwners.set(String(event.approval_id), lease.id); void publishNotification(root, sessionId, record.id, `approval:${event.approval_id}`, "Reverie 需要审批 / Approval needed", String(event.command || event.tool || event.message || ""),payload.assistantId==='aio'?'aio':undefined); }
         if (event.type === "user.question") { questionOwners.set(String(event.question_id), lease.id); void publishNotification(root,sessionId,record.id,`question:${event.question_id}`,"Reverie 需要回答 / Answer needed",String(event.question || ""),payload.assistantId==='aio'?'aio':undefined); }
@@ -631,33 +705,53 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
       if (viewCall) mainWindow?.webContents.send("core:event", { type: "prompt.event", event: { type: "view.run", state: "running", project_root: root, session_id: sessionId, run_id: record.id } });
       const preparation = await Promise.allSettled([
         acquired.reused ? Promise.resolve() : worker.request("initialize", { projectRoot: root, executionRoot: payload.executionRoot, deferPayloads: true }),
-        task ? Promise.resolve() : workingSnapshot(root, `refs/reverie/runs/${record.id}/before`).then(() => journal.update(record.id,{beforeRef:`refs/reverie/runs/${record.id}/before`})).catch(error => { journal.event(record.id,{type:"snapshot.unavailable",error:String(error)}); }),
+        task || (queuedRun && record.beforeRef) ? Promise.resolve() : workingSnapshot(root, `refs/reverie/runs/${record.id}/before`).then(() => journal.update(record.id,{beforeRef:`refs/reverie/runs/${record.id}/before`})).catch(error => { journal.event(record.id,{type:"snapshot.unavailable",error:String(error)}); }),
       ]);
       for (const result of preparation) if (result.status === "rejected") throw result.reason;
-      coordinator.pid(lease.id, worker.getPid() || 0); await journal.update(record.id, { state: "running", pid: worker.getPid() });
-      await writeRun('running',undefined,String(payload.executionRoot || root));
+      if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
+      await writeRun('queued',undefined,String(payload.executionRoot || root));
+      if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
+      if(resumedReview){
+        await writeRun('verifying');
+        if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
+      }
+      coordinator.pid(lease.id, worker.getPid() || 0); await journal.update(record.id, { state: resumedReview ? "verifying" : "running", pid: worker.getPid() });
       if (stopBeforeStart.has(lease.id)) throw new Error("Run stopped before tools started.");
       if (viewCall) viewInstances.require(payload);
-      if (!viewCall) await desktopBrowser?.prepare(root, record.id);
       let response: JsonRecord;
       let keepTabs = false;
       try {
-        response = await worker.request(action, payload, onEvent);
+        if (!viewCall) await desktopBrowser?.prepare(root, record.id);
+        if (stopBeforeStart.has(lease.id)) throw new Error("Run stopped before tools started.");
+        const continued=resumedReview?{...payload,runId:`${record.id}-review`,hostManaged:false,promptAlreadySaved:false,runType:'review',prompt:(resumedReview.request as JsonRecord).prompt}:payload;
+        if(resumedReview)executors.get(lease.id)!.nativeRunId=String(continued.runId);
+        response = await worker.request(action, continued, onEvent);
         keepTabs = (response.result as JsonRecord | undefined)?.success === true;
       } finally {
         if (!viewCall) desktopBrowser?.finish(record.id, !keepTabs);
       }
-      runRevision = Number(response.run_revision ?? runRevision);
+      if(!resumedReview)runRevision = Number(response.run_revision ?? runRevision);
       const result = viewCall ? { success: response.status === "success", output_text: response.output, error: response.error } : response.result as JsonRecord;
-      const cancelled = result.state === "cancelled" || !result.success && stopBeforeStart.has(lease.id);
+      let cancelled = result.state === "cancelled" || !result.success && stopBeforeStart.has(lease.id);
       let completionState=result.success ? 'completed' : cancelled ? 'cancelled' : 'failed';
-      if(result.success && payload.acceptance && !viewCall){
+      if(resumedReview && !cancelled){
+        const evidence=verificationEvidence(result);result.verification=evidence;
+        if(!evidence.passed){result.success=false;result.error=`Acceptance needs review: ${evidence.evidence}`;completionState='waiting_user';}
+      }else if(result.success && payload.acceptance && !viewCall){
         await journal.update(record.id,{state:'verifying'});
         await writeRun('verifying');
-        const verification=await worker.request('runPrompt',{...payload,runId:`${record.id}-review`,hostManaged:false,promptAlreadySaved:false,runType:'review',prompt:`Verify this task against its acceptance conditions: ${payload.acceptance}. Inspect the actual artifacts in the execution directory and tool evidence. For exact text, encoding or line-ending conditions, read the complete file with native file_ops read and inspect its byte size with file_ops info; line-numbered search snippets and creation acknowledgements are insufficient. Report unmet conditions. Return only a JSON object {"passed":true|false,"evidence":"specific observed evidence"}.`});
-        const evidence=verificationEvidence(verification.result as JsonRecord);
-        result.verification=evidence;
-        if(!evidence.passed){result.success=false;result.error=`Acceptance needs review: ${evidence.evidence}`;completionState='waiting_user';}
+        if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
+        const reviewRunId=`${record.id}-review`;
+        executors.get(lease.id)!.nativeRunId=reviewRunId;
+        const verification=await worker.request('runPrompt',{...payload,runId:reviewRunId,hostManaged:false,promptAlreadySaved:false,runType:'review',prompt:acceptancePrompt(payload.acceptance)},onEvent);
+        const reviewed=verification.result as JsonRecord;
+        if(reviewed.state==='cancelled' || stopBeforeStart.has(lease.id)){
+          cancelled=true;result.success=false;result.state='cancelled';result.error=reviewed.error || 'Run stopped.';completionState='cancelled';
+        }else{
+          const evidence=verificationEvidence(reviewed);
+          result.verification=evidence;
+          if(!evidence.passed){result.success=false;result.error=`Acceptance needs review: ${evidence.evidence}`;completionState='waiting_user';}
+        }
       }
       if(task)result.execution_root=String(payload.executionRoot);
       if(task && result.success){
@@ -703,8 +797,9 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
     if (entry && !executor && action === "stopPrompt") { stopBeforeStart.add(entry.id); return { type:"run.control",state:"stopping",run_id:"" }; }
     if(payload.assistantId==='aio' && entry && !executor)return {type:'run.control',state:action==='pausePrompt'?'paused':'queued',run_id:''};
     if (!entry || !executor) throw new Error("No active run belongs to this project and conversation.");
+    if (payload.runId && payload.runId !== executor.runId) throw new Error('The selected run is no longer active.');
     if (action === "stopPrompt") { stopBeforeStart.add(entry.id); if (!executor.worker.hasActivePrompt()) return { type:"run.control",state:"stopping",run_id:executor.runId }; }
-    return assertCoreResponse(action, await executor.worker.request(action,payload));
+    return assertCoreResponse(action, await executor.worker.request(action,{...payload,...(payload.runId?{runId:executor.nativeRunId || executor.runId}:{})}));
   }
   if (action === "resolveApproval" || action === "resolveUserInput") {
     const owners = action === "resolveApproval" ? approvalOwners : questionOwners;
@@ -751,11 +846,11 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
   if (["initialize", "loadSession", "createSession", "deleteSession", "deleteSessions", "forkSession", "rewindSession", "deleteProjectData"].includes(action)) { viewInstances.clear(); viewHost.releaseAll(); }
   const response = await bridge.request(action, payload);
   if(action==='aioControl'){
-    await aioHost?.controlsChanged();
+    const controlled=await aioHost?.controlsChanged() ?? [];
     const changes=payload.changes as JsonRecord|undefined;
-    if(changes && ('paused' in changes || changes.enabled===false))for(const entry of executors.values())if(entry.assistantId==='aio'){
+    if(changes && ('paused' in changes || changes.enabled===false))for(const entry of executors.values())if(entry.assistantId==='aio' && !controlled.some(item=>item.sessionId===entry.sessionId && samePath(item.projectRoot,entry.root))){
       const control=changes.enabled===false?'stopPrompt':changes.paused?'pausePrompt':'continuePrompt';
-      void entry.worker.request(control,{projectRoot:entry.root,sessionId:entry.sessionId}).catch(error=>log(`AiO control failed: ${String(error)}`));
+      void entry.worker.request(control,{projectRoot:entry.root,sessionId:entry.sessionId,assistantId:'aio'}).catch(error=>log(`AiO control failed: ${String(error)}`));
     }
   }
   if (action === "initialize") {
@@ -891,6 +986,22 @@ ipcMain.handle("desktop:delete-workspace", async (_event, projectRoot: string) =
   };
 });
 
+ipcMain.handle("desktop:export-session", async (_event, request: SessionExportRequest) => {
+  if (!mainWindow || !bridge) throw new Error("Reverie desktop is not initialized.");
+  if (typeof request?.projectRoot !== "string" || !request.projectRoot.trim()) throw new Error("A session export requires an explicit project.");
+  const parent = mainWindow;
+  const projectRoot = attachmentRoot(request?.projectRoot);
+  return saveSessionExport({ ...request, projectRoot }, async () => {
+    const preferences = normalizeUiPreferences((await readDesktopSettings()).ui);
+    const result = await dialog.showOpenDialog(parent, {
+      title: localizedUiText(preferences.language, "选择会话导出目录（将创建独立子目录）", "Choose an export destination (a new subfolder will be created)"),
+      defaultPath: projectRoot,
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return result.canceled ? null : result.filePaths[0] || null;
+  }, owner => executeCoreRequest("exportSession", owner));
+});
+
 ipcMain.handle("desktop:select-attachment", async (_event, requestedRoot?: string) => {
   if (!mainWindow || !bridge) return null;
   const projectRoot = attachmentRoot(requestedRoot);
@@ -927,6 +1038,31 @@ ipcMain.handle("desktop:retry-attachment", async (_event, requestedRoot: string,
 ipcMain.handle("desktop:git-status", async () => bridge ? getGitWorkspaceStatus(bridge.getProjectRoot()) : null);
 ipcMain.handle("desktop:workbench", async (_event, operation: string, payload: JsonRecord = {}) => {
   if (!bridge) throw new Error("Core is not initialized.");
+  if (operation === "terminals" || operation.startsWith("terminal-") || operation === "action-run") {
+    if (!mainWindow || _event.sender !== mainWindow.webContents || _event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error("Only the trusted top frame may use user terminals.");
+    if (payload.assistantId !== undefined && payload.assistantId !== "aio") throw new Error("Invalid terminal owner.");
+  }
+  const assistantId = payload.assistantId as "aio" | undefined;
+  if (operation === "terminal-run-block") {
+    const {projectRoot, sessionId, requestId, language, code} = payload;
+    const absoluteRoot = (value:unknown):value is string => typeof value === "string" && path.isAbsolute(value)
+      && (process.platform !== "win32" || path.parse(value).root.length > 1) && !value.includes("\0");
+    if (!absoluteRoot(projectRoot)
+      || typeof sessionId !== "string" || !sessionId.trim() || sessionId.includes("\0")
+      || typeof requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+      || typeof language !== "string" || !["bash","sh","powershell","cmd","python","javascript"].includes(language)
+      || typeof code !== "string" || !code.trim() || code.includes("\0")) throw new Error("Invalid Markdown command or owner.");
+    const root = attachmentRoot(projectRoot);
+    const owner = {projectRoot:root, sessionId, ...(assistantId ? {assistantId} : {})};
+    const admin = bridge;
+    const response = assertCoreResponse("getSession", await admin.request("getSession", {...owner, select:false, markRead:false, limit:1}));
+    const session = response.session as JsonRecord | undefined;
+    const metadata = session?.metadata as JsonRecord | undefined;
+    if (admin !== bridge || !mainWindow || _event.sender !== mainWindow.webContents || _event.senderFrame !== mainWindow.webContents.mainFrame
+      || session?.id !== sessionId || !absoluteRoot(metadata?.workspace_path)
+      || !samePath(metadata.workspace_path, root) || (metadata.assistant_id ?? undefined) !== assistantId) throw new Error("Markdown reply owner does not match this workspace and conversation.");
+    return terminals.runBlock({...owner, requestId, language, code});
+  }
   const root = attachmentRoot(String(payload.projectRoot || bridge.getProjectRoot()));
   const sessionId = String(payload.sessionId || "");
   if (["mutate", "commit", "push", "fetch"].includes(operation) && (coordinator.list().some(item=>samePath(item.projectRoot,root)) || terminals.active(root).length)) throw new Error("Wait for the active run and user terminals before changing this repository.");
@@ -938,15 +1074,15 @@ ipcMain.handle("desktop:workbench", async (_event, operation: string, payload: J
   if (operation === "worktree-archive-plan") return archivePlan(root, String(payload.id || ""));
   if (operation === "worktree-archive") { const plan = await archivePlan(root, String(payload.id || "")); if (coordinator.list().some(item=>samePath(item.projectRoot,plan.workspace.path)) || terminals.active(plan.workspace.path).length) throw new Error("Stop this worktree's runs and terminals before archiving."); if (payload.confirmed !== true) throw new Error("Confirm archive scope first."); return archiveManaged(root, String(payload.id || ""), String(payload.version || ""), payload.preserveIgnored as string[] || [], payload.discardIgnored as string[] || []); }
   if (operation === "worktree-restore") return restoreManaged(root, String(payload.id || ""));
-  if (operation === "terminals") return { terminals: await terminals.load(root, sessionId), active: terminals.active().length };
-  if (operation === "terminal-create") return terminals.create(root, sessionId, String(payload.cwd || "."));
-  if (operation === "terminal-write") { terminals.write(String(payload.id || ""), root, sessionId, String(payload.data || "")); return { written: true }; }
-  if (operation === "terminal-resize") { terminals.resize(String(payload.id || ""), root, sessionId, Number(payload.cols), Number(payload.rows)); return { resized: true }; }
-  if (operation === "terminal-read") return terminals.read(String(payload.id || ""), root, sessionId);
-  if (operation === "terminal-close") { if (payload.confirmed !== true) throw new Error("Confirm ending the selected terminal and its children."); await terminals.close(String(payload.id || ""), root, sessionId); return { closed: true }; }
+  if (operation === "terminals") return { terminals: await terminals.load(root, sessionId, assistantId), active: terminals.active().length };
+  if (operation === "terminal-create") return terminals.create(root, sessionId, String(payload.cwd || "."), undefined, assistantId);
+  if (operation === "terminal-write") { terminals.write(String(payload.id || ""), root, sessionId, String(payload.data || ""), assistantId, payload.requestId); return { written: true }; }
+  if (operation === "terminal-resize") { terminals.resize(String(payload.id || ""), root, sessionId, Number(payload.cols), Number(payload.rows), assistantId, payload.requestId); return { resized: true }; }
+  if (operation === "terminal-read") return terminals.read(String(payload.id || ""), root, sessionId, assistantId, payload.requestId);
+  if (operation === "terminal-close") { if (payload.confirmed !== true) throw new Error("Confirm ending the selected terminal and its children."); await terminals.close(String(payload.id || ""), root, sessionId, assistantId, payload.requestId); return { closed: true }; }
   if (operation === "actions") return { actions: await actions(root) };
   if (operation === "save-actions") { await saveActions(root, payload.actions as ProjectAction[]); return { saved: true }; }
-  if (operation === "action-run") { if (payload.confirmed !== true) throw new Error("Inspect and confirm the action command before running."); const action = (await actions(root)).find(item => item.id === payload.id); if (!action) throw new Error("Action no longer exists."); return terminals.create(root, sessionId, action.cwd, action); }
+  if (operation === "action-run") { if (payload.confirmed !== true) throw new Error("Inspect and confirm the action command before running."); const action = (await actions(root)).find(item => item.id === payload.id); if (!action) throw new Error("Action no longer exists."); return terminals.create(root, sessionId, action.cwd, action, assistantId); }
   if (operation === "goal") return { goal: await loadGoal(root, sessionId) };
   if (operation === "save-goal") { await saveGoal(root, sessionId, payload.goal as Goal | null); return { saved: true }; }
   if (operation === "runs") return { runs: await journal.list(root) };
@@ -967,10 +1103,11 @@ ipcMain.handle("desktop:workbench", async (_event, operation: string, payload: J
     const relative = path.relative(root, path.resolve(root, file));
     let preview;
     if (path.isAbsolute(file) && (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))) {
-      const image = await bridge.request("resolveComputerImage", { projectRoot: root, file });
-      if (image.type !== "computer.image" || typeof image.path !== "string") throw new Error(String(image.error || "Desktop image is unavailable."));
-      preview = await readPreview(path.dirname(image.path), path.basename(image.path));
-      preview.relativePath = image.path;
+      if (payload.assistantId !== undefined && payload.assistantId !== 'aio') throw new Error("Invalid desktop image owner.");
+      const assistantId = payload.assistantId as 'aio' | undefined;
+      const image = await bridge.request("resolveComputerImage", { projectRoot: root, sessionId, assistantId, file });
+      preview = computerImagePreview(image, {sessionId,assistantId});
+      if (operation === "open-editor") return {error:"安全快照仅支持应用内预览 / Verified snapshots can only be previewed in the app."};
     } else {
       preview = await readPreview(root, file, Number(payload.offset || 0));
     }
@@ -1030,6 +1167,7 @@ ipcMain.handle("desktop:paths", async () => ({
   runtimeRoot,
   desktopExecutable: process.execPath,
   desktopBuild: await readJson(path.join(app.getAppPath(), "dist-electron", "reverie-build.json"), null),
+  pluginStartupEvents: bridge?.getPluginStartupEvents() ?? [],
 }));
 
 ipcMain.handle("desktop:appearance", () => appearancePayload());
@@ -1286,10 +1424,13 @@ app.on("window-all-closed", () => {
 });
 
 let coreStoppedForQuit = false;
+let coreStoppingForQuit = false;
 app.on("before-quit", (event) => {
   quitRequested = true;
   if (coreStoppedForQuit) return;
   event.preventDefault();
+  if (coreStoppingForQuit) return;
+  coreStoppingForQuit = true;
   const activeBridge = bridge;
   aioHost?.stop();
   bridge = null;

@@ -1,6 +1,6 @@
 import type { LiveTurn, SessionMessage, SessionState, ViewSegment } from "./types";
-import { isThinkTool } from "./thinking-tool";
-import { parseRenderViewResult } from "./view-events";
+import { isThinkTool, thinkToolResult } from "./thinking-tool";
+import { parseRenderViewResult, parseViewEvent, toViewSegment } from "./view-events";
 
 export interface ToolCallRecord {
   name: string;
@@ -122,9 +122,22 @@ export function groupTranscriptMessages(messages: SessionMessage[], sessionId = 
     rows.push({ kind: "view", index, view });
   };
   for (const [index, message] of messages.entries()) {
+    if (message.role === "user") calls.clear();
     if (message.role === "tool") {
       const callId = message.tool_call_id ?? "";
-      const mcpViewResult = String(calls.get(callId)?.tool_name ?? message.name ?? "").startsWith("mcp_") && parseRenderViewResult(message.content);
+      const mcpResult = String(calls.get(callId)?.tool_name ?? message.name ?? "").startsWith("mcp_");
+      if (mcpResult && typeof message.content === "string") {
+        try {
+          const result = JSON.parse(message.content);
+          const view = result?.success === true && result.data?.view;
+          const parsed = view && parseViewEvent({ ...view, event: "view_ready" });
+          if (parsed?.kind === "view_ready" && parsed.sessionId === sessionId) {
+            placeView(index, toViewSegment(parsed));
+            continue;
+          }
+        } catch { /* Legacy MCP results are plain text. */ }
+      }
+      const mcpViewResult = mcpResult && parseRenderViewResult(message.content);
       if (renderViewCalls.has(callId) || mcpViewResult) {
         const parsed = parseRenderViewResult(message.content);
         if (parsed) {
@@ -141,12 +154,21 @@ export function groupTranscriptMessages(messages: SessionMessage[], sessionId = 
         // render_view FAILED (no handle in the text): fall through so the failure
         // stays a visible activity row and nothing fabricates a view.
       }
-      const event = calls.get(callId) ?? {
+      const event: Record<string, unknown> = calls.get(callId) ?? {
         tool_name: message.name || (renderViewCalls.has(callId) ? "render_view" : "tool"), tool_call_id: message.tool_call_id,
       };
-      if (!calls.has(callId)) appendEvent(event, index);
-      const success = !/^\s*(error|\[error|failed|exception)/i.test(textFragments(message.content));
-      Object.assign(event, { event: "tool_result", output: message.content, success, status: success ? "success" : "error", detail: "" });
+      if (!calls.has(callId)) {
+        appendEvent(event, index);
+        if (callId) calls.set(callId, event);
+      }
+      const native = thinkToolResult(message.content);
+      const thinking = isThinkTool(event.tool_name) || !message.name && event.tool_name === "tool" && !!native?.arguments;
+      if (thinking && native?.arguments) {
+        if (!isThinkTool(event.tool_name)) event.tool_name = "deep_think";
+        if (event.arguments === undefined) event.arguments = native.arguments;
+      }
+      const success = thinking && native ? native.success : !/^\s*(error|\[error|failed|exception)/i.test(textFragments(message.content));
+      Object.assign(event, { event: "tool_result", output: message.content, success, status: success ? "success" : "error", detail: "", ...(thinking && native ? { error: native.error } : {}) });
       continue;
     }
     const pureThinkingCall = message.role === "assistant" && !!message.tool_calls?.length
@@ -164,6 +186,7 @@ export function groupTranscriptMessages(messages: SessionMessage[], sessionId = 
         renderViewCalls.add(call.id);
         continue;
       }
+      if (call.id && isThinkTool(name) && isThinkTool(calls.get(call.id)?.tool_name)) continue;
       const event = {
         event: "tool_start", tool_name: name, message: name,
         tool_call_id: call.id, status: "warning", detail: "No saved result. This operation may have been interrupted.",

@@ -1,5 +1,7 @@
 # Harness Engineering
 
+> Historical Python architecture: `ReverieInterface`, the `/doctor` command and Python report functions below belong to [the Python baseline](legacy/README.md). This page preserves design rationale; it does not assert that Rust supplies those same command/API entry points. Native commands are in [CLI_COMMANDS.md](CLI_COMMANDS.md).
+
 Reverie treats its agent stack as three connected layers:
 
 - Prompt engineering states the task and local rules.

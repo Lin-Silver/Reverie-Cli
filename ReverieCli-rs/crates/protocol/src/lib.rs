@@ -63,8 +63,22 @@ pub struct UserQuestion {
     pub question: String,
     pub reason: String,
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub option_ids: Option<Vec<String>>,
     pub custom_answer: bool,
     pub multiple: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LspControlRequest {
+    pub server_id: String,
+    pub identity_sha256: String,
+    #[ts(type = "number")]
+    pub authorization_revision: u64,
+    pub trusted: Option<bool>,
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -308,6 +322,7 @@ pub fn typescript_types() -> String {
         SessionInfo::decl(),
         PromptResult::decl(),
         UserQuestion::decl(),
+        LspControlRequest::decl(),
         SkillRecord::decl(),
         SkillIssue::decl(),
         SkillShadow::decl(),

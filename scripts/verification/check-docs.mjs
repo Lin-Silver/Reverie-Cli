@@ -8,18 +8,23 @@ const LINK = /!?\[[^\]\n]*\]\((<[^>\n]+>|[^\s)]+)(?:\s+["'][^\n]*?["'])?\)/g;
 const REFERENCE = /^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)/gm;
 
 export function prose(text) {
-  let fence='';
+  let fence='';let length=0;
   return text.replace(/^\uFEFF/,'').split(/\r?\n/).map(line=>{
-    const marker=line.match(/^\s{0,3}(`{3,}|~{3,})/)?.[1][0];
-    if(marker){if(!fence)fence=marker;else if(fence===marker)fence='';return '';}
+    const marker=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if(marker){
+      if(!fence){fence=marker[1][0];length=marker[1].length;}
+      else if(fence===marker[1][0]&&marker[1].length>=length&&!marker[2].trim())fence='';
+      return '';
+    }
     return fence?'':line;
   }).join('\n');
 }
 
 export function anchors(text) {
-  const result=new Set([...text.matchAll(/\bid=["']([^"']+)["']/g)].map(match=>match[1]));
+  const body=prose(text);
+  const result=new Set([...body.matchAll(/\bid=["']([^"']+)["']/g)].map(match=>match[1]));
   const counts=new Map();
-  for(const line of prose(text).split('\n')){
+  for(const line of body.split('\n')){
     const title=line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/)?.[1];
     if(!title)continue;
     const slug=title.replace(/<[^>]+>/g,'').toLowerCase().replace(/\[([^\]]+)\]\([^)]*\)/g,'$1').replace(/[^\p{L}\p{N}_ -]/gu,'').replaceAll(' ','-');
@@ -30,12 +35,13 @@ export function anchors(text) {
 
 function markdownFiles(directory) {
   if(!fs.existsSync(directory))return [];
-  return fs.readdirSync(directory,{withFileTypes:true}).flatMap(item=>item.isDirectory()?markdownFiles(path.join(directory,item.name)):item.name.endsWith('.md')?[path.join(directory,item.name)]:[]).sort();
+  return fs.readdirSync(directory,{withFileTypes:true}).flatMap(item=>item.isSymbolicLink()||item.name==='before'?[]:item.isDirectory()?markdownFiles(path.join(directory,item.name)):item.name.endsWith('.md')?[path.join(directory,item.name)]:[]).sort();
 }
 
 export function defaultPaths(root=ROOT) {
   const files=['README.md','SECURITY.md','ReverieCli-py/README.md','ReverieCli-rs/README.md','ReverieCli-ui/README.md','plugins/README.md','plugins/blender/README.md','plugins/game_models/README.md'];
-  return [...files.map(file=>path.join(root,file)),...markdownFiles(path.join(root,'docs')),...markdownFiles(path.join(root,'tasks/rust-3.0'))];
+  const optional=['Plan.md','plugins/blender/VERIFICATION.md','scripts/verification/fixtures/mcp-apps/README.md','testdata/context-evaluation/README.md'];
+  return [...files.map(file=>path.join(root,file)),...optional.map(file=>path.join(root,file)).filter(file=>fs.existsSync(file)),...markdownFiles(path.join(root,'docs')),...markdownFiles(path.join(root,'tasks'))];
 }
 
 export function check(paths,root=ROOT) {

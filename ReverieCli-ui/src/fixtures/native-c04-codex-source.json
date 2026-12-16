@@ -1,0 +1,142 @@
+{
+  "candidate_exe_sha256": "652649ad63cfa0939175ded5c2b740a492cd478e45cbd9a36fa3e9f65576ac26",
+  "action": "initialize",
+  "source": {
+    "active": false,
+    "api_key_configured": false,
+    "catalog_live": false,
+    "catalog_status": "missing",
+    "display_name": "Codex",
+    "enabled": true,
+    "id": "codex",
+    "models": [
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "Highest-capability Codex model for complex, polished work.",
+        "display_name": "GPT-5.6 Sol",
+        "id": "gpt-5.6-sol",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "list",
+        "vision": true
+      },
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "General-purpose Codex workhorse for everyday development.",
+        "display_name": "GPT-5.6 Terra",
+        "id": "gpt-5.6-terra",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "list",
+        "vision": true
+      },
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "Codex model optimized for clear, repeatable work.",
+        "display_name": "GPT-5.6 Luna",
+        "id": "gpt-5.6-luna",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "list",
+        "vision": true
+      },
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "Frontier model for complex coding, research, and real-world work.",
+        "display_name": "GPT-5.5",
+        "id": "gpt-5.5",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "list",
+        "vision": true
+      },
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "Strong model for everyday coding.",
+        "display_name": "GPT-5.4",
+        "id": "gpt-5.4",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "list",
+        "vision": true
+      },
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "Small, fast, and cost-efficient model for simpler coding tasks.",
+        "display_name": "GPT-5.4-Mini",
+        "id": "gpt-5.4-mini",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "list",
+        "vision": true
+      },
+      {
+        "catalog_source": "builtin",
+        "context_length": 272000,
+        "description": "Automatic approval review model for Codex.",
+        "display_name": "Codex Auto Review",
+        "id": "codex-auto-review",
+        "reasoning": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tool_calling": true,
+        "transport": "codex",
+        "visibility": "hide",
+        "vision": true
+      }
+    ],
+    "selected_model_id": null
+  }
+}

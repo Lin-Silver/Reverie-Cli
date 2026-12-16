@@ -1,4 +1,5 @@
 use super::{
+    client_requests::{ClientRequestCall, ClientRequestRouter, Dispatch},
     config::{PROTOCOL_VERSION, ServerConfig, Transport, endpoint, expand_env},
     sse::{Decoder, MESSAGE_LIMIT},
 };
@@ -19,7 +20,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
     sync::{Mutex, mpsc},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -65,13 +66,21 @@ fn failed(
 pub type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 
 #[derive(Clone, Copy)]
-pub struct RequestContext<'a> {
+pub(super) struct RequestContext<'a> {
     pub config: &'a ServerConfig,
     pub project: &'a Path,
     pub auth: &'a BTreeMap<String, String>,
     pub protocol: &'a str,
     pub dirty: &'a AtomicBool,
     pub notify: &'a Notify,
+    pub client_requests: Option<ClientRequestCall<'a>>,
+}
+
+fn client_request(message: &Value) -> bool {
+    matches!(
+        message["method"].as_str(),
+        Some("sampling/createMessage" | "elicitation/create")
+    )
 }
 
 fn server_reply(message: &Value, project: &Path) -> Option<Value> {
@@ -137,9 +146,28 @@ async fn line(reader: &mut BufReader<tokio::process::ChildStdout>) -> Result<Opt
 }
 
 async fn write_stdin(writer: &Mutex<ChildStdin>, message: &Value) -> Result<()> {
+    write_owned_stdin(writer, message, None).await
+}
+async fn write_owned_stdin(
+    writer: &Mutex<ChildStdin>,
+    message: &Value,
+    owner: Option<&CancellationToken>,
+) -> Result<()> {
     let mut bytes = serde_json::to_vec(message)?;
     bytes.push(b'\n');
-    let mut writer = writer.lock().await;
+    let mut writer = if let Some(owner) = owner {
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => return Ok(()),
+            writer = writer.lock() => writer,
+        }
+    } else {
+        writer.lock().await
+    };
+    if owner.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(());
+    }
+    // Once a JSONL frame starts, finish it under the lock rather than corrupting the next frame.
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
@@ -159,6 +187,7 @@ impl StdioConnection {
         project: &Path,
         dirty: Arc<AtomicBool>,
         notify: Notify,
+        router: Arc<ClientRequestRouter>,
     ) -> Result<Self> {
         let mut command = Command::new(&config.command);
         command.args(&config.args);
@@ -205,18 +234,47 @@ impl StdioConnection {
         let project = project.to_owned();
         let reader = tokio::spawn(async move {
             let mut stdout = BufReader::new(stdout);
+            let mut replies = JoinSet::new();
             loop {
-                match line(&mut stdout).await {
+                let incoming = tokio::select! {
+                    result = replies.join_next(), if !replies.is_empty() => {
+                        if !matches!(result, Some(Ok(Ok(())))) { break; }
+                        continue;
+                    }
+                    incoming = line(&mut stdout) => incoming,
+                };
+                match incoming {
                     Ok(Some(message)) => {
-                        if notification(&message, &dirty, &notify) {
+                        if router.cancel(&message) || notification(&message, &dirty, &notify) {
                             continue;
                         }
-                        if let Some(reply) = server_reply(&message, &project) {
+                        if client_request(&message) {
+                            match router.dispatch(&message) {
+                                Dispatch::Immediate(reply) => {
+                                    if write_stdin(&reply_writer, &reply).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Dispatch::Pending(owner, future) => {
+                                    let writer = reply_writer.clone();
+                                    replies.spawn(async move {
+                                        if let Some(reply) = future.await {
+                                            write_owned_stdin(&writer, &reply, Some(&owner))
+                                                .await?;
+                                        }
+                                        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                                    });
+                                }
+                            }
+                        } else if let Some(reply) = server_reply(&message, &project) {
                             if write_stdin(&reply_writer, &reply).await.is_err() {
                                 break;
                             }
-                        } else if sender.send(Ok(message)).await.is_err() {
-                            break;
+                        } else {
+                            router.complete_parent(&message);
+                            if sender.send(Ok(message)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -230,6 +288,7 @@ impl StdioConnection {
                     }
                 }
             }
+            router.close();
         });
         Ok(Self {
             child,
@@ -260,6 +319,7 @@ async fn read_http(
     url: &str,
     headers: reqwest::header::HeaderMap,
     context: RequestContext<'_>,
+    router: &Arc<ClientRequestRouter>,
 ) -> Result<Value> {
     let RequestContext {
         project,
@@ -274,19 +334,49 @@ async fn read_http(
         .is_some_and(|value| value.starts_with("text/event-stream"));
     let mut decoder = Decoder::default();
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        failed(
-            format!("MCP response disconnected: {}", error.without_url()),
-            Delivery::Unknown,
-        )
-    })? {
+    let mut replies = JoinSet::new();
+    loop {
+        let chunk = tokio::select! {
+            result = replies.join_next(), if !replies.is_empty() => {
+                result.ok_or("MCP client reply task disappeared.")?? ?;
+                continue;
+            }
+            chunk = response.chunk() => chunk,
+        };
+        let Some(chunk) = chunk.map_err(|error| {
+            failed(
+                format!("MCP response disconnected: {}", error.without_url()),
+                Delivery::Unknown,
+            )
+        })?
+        else {
+            break;
+        };
         if streaming {
             for event in decoder.push(&chunk)? {
                 let message: Value = serde_json::from_str(&event.data)?;
-                if notification(&message, dirty, notify) {
+                if router.cancel(&message) || notification(&message, dirty, notify) {
                     continue;
                 }
-                if let Some(reply) = server_reply(&message, project) {
+                if client_request(&message) {
+                    match router.dispatch(&message) {
+                        Dispatch::Immediate(reply) => {
+                            send_http_reply(client, url, headers.clone(), reply).await?
+                        }
+                        Dispatch::Pending(owner, future) => {
+                            let client = client.clone();
+                            let url = url.to_owned();
+                            let headers = headers.clone();
+                            replies.spawn(async move {
+                                if let Some(reply) = future.await {
+                                    send_owned_http_reply(&client, &url, headers, reply, &owner)
+                                        .await?;
+                                }
+                                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                            });
+                        }
+                    }
+                } else if let Some(reply) = server_reply(&message, project) {
                     let response = client
                         .post(url)
                         .headers(headers.clone())
@@ -301,6 +391,7 @@ async fn read_http(
                         })?;
                     status(&response, Delivery::Unknown)?;
                 } else if message.get("id") == Some(id) {
+                    router.complete_parent(&message);
                     return rpc_response(message, id);
                 }
             }
@@ -321,6 +412,40 @@ async fn read_http(
     }
 }
 
+async fn send_http_reply(
+    client: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    reply: Value,
+) -> Result<()> {
+    let response = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.post(url).headers(headers).json(&reply).send(),
+    )
+    .await
+    .map_err(|_| failed("MCP client reply timed out.", Delivery::Unknown))?
+    .map_err(|error| {
+        failed(
+            format!("MCP client reply failed: {}", error.without_url()),
+            Delivery::Unknown,
+        )
+    })?;
+    status(&response, Delivery::Unknown)
+}
+async fn send_owned_http_reply(
+    client: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    reply: Value,
+    owner: &CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = owner.cancelled() => Ok(()),
+        result = send_http_reply(client, url, headers, reply) => result,
+    }
+}
+
 async fn open_sse(
     config: &ServerConfig,
     project: &Path,
@@ -328,6 +453,7 @@ async fn open_sse(
     dirty: Arc<AtomicBool>,
     notify: Notify,
     cancel: &CancellationToken,
+    router: Arc<ClientRequestRouter>,
 ) -> Result<SseConnection> {
     let client = http_client()?;
     let base = endpoint(&config.endpoint)?;
@@ -364,11 +490,21 @@ async fn open_sse(
             let mut decoder = Decoder::default();
             let mut endpoint_sender = Some(endpoint_sender);
             let mut post_endpoint = None;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| format!("MCP SSE stream disconnected: {}", error.without_url()))?
-            {
+            let mut replies = JoinSet::new();
+            loop {
+                let chunk = tokio::select! {
+                    result = replies.join_next(), if !replies.is_empty() => {
+                        result.ok_or("MCP SSE client reply task disappeared.")?? ?;
+                        continue;
+                    }
+                    chunk = response.chunk() => chunk,
+                };
+                let Some(chunk) = chunk.map_err(|error| {
+                    format!("MCP SSE stream disconnected: {}", error.without_url())
+                })?
+                else {
+                    break;
+                };
                 for event in decoder.push(&chunk)? {
                     if event.kind == "endpoint" {
                         let address = base.join(event.data.trim())?;
@@ -389,10 +525,45 @@ async fn open_sse(
                         continue;
                     }
                     let message: Value = serde_json::from_str(&event.data)?;
-                    if notification(&message, &dirty, &notify) {
+                    if router.cancel(&message) || notification(&message, &dirty, &notify) {
                         continue;
                     }
-                    if let Some(reply) = server_reply(&message, &project) {
+                    if client_request(&message) {
+                        let address = post_endpoint.as_ref().ok_or("MCP SSE requested a client capability before its endpoint was advertised.")?;
+                        let mut reply_headers = headers.clone();
+                        reply_headers.insert(
+                            "mcp-protocol-version",
+                            reqwest::header::HeaderValue::from_str(&router.protocol())?,
+                        );
+                        match router.dispatch(&message) {
+                            Dispatch::Immediate(reply) => {
+                                send_http_reply(
+                                    &post_client,
+                                    address.as_str(),
+                                    reply_headers,
+                                    reply,
+                                )
+                                .await?
+                            }
+                            Dispatch::Pending(owner, future) => {
+                                let client = post_client.clone();
+                                let address = address.clone();
+                                replies.spawn(async move {
+                                    if let Some(reply) = future.await {
+                                        send_owned_http_reply(
+                                            &client,
+                                            address.as_str(),
+                                            reply_headers,
+                                            reply,
+                                            &owner,
+                                        )
+                                        .await?;
+                                    }
+                                    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                                });
+                            }
+                        }
+                    } else if let Some(reply) = server_reply(&message, &project) {
                         let address=post_endpoint.as_ref().ok_or("MCP SSE requested client capabilities before its endpoint was advertised.")?;
                         let response = post_client
                             .post(address.clone())
@@ -404,14 +575,18 @@ async fn open_sse(
                                 format!("MCP SSE client reply failed: {}", error.without_url())
                             })?;
                         status(&response, Delivery::Unknown)?;
-                    } else if sender.send(Ok(message)).await.is_err() {
-                        return Ok(());
+                    } else {
+                        router.complete_parent(&message);
+                        if sender.send(Ok(message)).await.is_err() {
+                            return Ok(());
+                        }
                     }
                 }
             }
             Err::<(), Box<dyn std::error::Error + Send + Sync>>("MCP SSE stream closed.".into())
         };
         let result = tokio::select! {_=stream_token.cancelled()=>Ok(()),result=read=>result};
+        router.close();
         if let Err(error) = result {
             let _ = sender.send(Err(error)).await;
         }
@@ -469,6 +644,7 @@ impl Drop for SseConnection {
 pub struct Connection {
     kind: Kind,
     invalid: bool,
+    router: Arc<ClientRequestRouter>,
 }
 enum Kind {
     Stdio(StdioConnection),
@@ -586,22 +762,28 @@ impl Connection {
         notify: Notify,
         cancel: &CancellationToken,
     ) -> Result<Self> {
+        let router = ClientRequestRouter::new();
         let kind = match config.transport {
-            Transport::Stdio => {
-                Kind::Stdio(StdioConnection::spawn(config, project, dirty, notify)?)
-            }
+            Transport::Stdio => Kind::Stdio(StdioConnection::spawn(
+                config,
+                project,
+                dirty,
+                notify,
+                router.clone(),
+            )?),
             Transport::Http => Kind::Http(HttpConnection {
                 client: http_client()?,
                 session: None,
                 headers: reqwest::header::HeaderMap::new(),
             }),
-            Transport::Sse => {
-                Kind::Sse(open_sse(config, project, auth, dirty, notify, cancel).await?)
-            }
+            Transport::Sse => Kind::Sse(
+                open_sse(config, project, auth, dirty, notify, cancel, router.clone()).await?,
+            ),
         };
         Ok(Self {
             kind,
             invalid: false,
+            router,
         })
     }
     pub fn live(&mut self) -> bool {
@@ -634,6 +816,30 @@ impl Connection {
                 Delivery::NotStarted,
             ));
         }
+        self.router.set_protocol(protocol);
+        let active = if let Some(call) = context.client_requests {
+            if message["method"] != "tools/call" {
+                return Err(failed(
+                    "MCP client requests require an approved tools/call owner.",
+                    Delivery::NotStarted,
+                ));
+            }
+            let id = message
+                .get("id")
+                .ok_or("An approved MCP tool call requires a request identity.")?;
+            Some(self.router.activate(
+                call.support,
+                call.owner,
+                call.server_id,
+                call.generation,
+                protocol,
+                id.clone(),
+                cancel,
+            )?)
+        } else {
+            None
+        };
+        let router = self.router.clone();
         let operation = async {
             match &mut self.kind {
                 Kind::Stdio(connection) => {
@@ -702,6 +908,7 @@ impl Connection {
                         &config.endpoint,
                         request_headers(config, auth, protocol, connection.session.as_deref())?,
                         context,
+                        &router,
                     )
                     .await
                 }
@@ -734,6 +941,7 @@ impl Connection {
                             connection.endpoint.as_str(),
                             request_headers(config, auth, protocol, None)?,
                             context,
+                            &router,
                         )
                         .await;
                     }
@@ -754,6 +962,7 @@ impl Connection {
             _=cancel.cancelled()=>(Err(failed("MCP request cancelled after transmission; delivery is uncertain.",Delivery::Unknown)),true),
             result=tokio::time::timeout(Duration::from_millis(config.timeout_ms),operation)=>match result {Ok(result)=>(result,false),Err(_)=>(Err(failed("MCP request timed out; delivery is uncertain.",Delivery::Unknown)),true)},
         };
+        drop(active);
         if interrupted
             && message["method"] != "initialize"
             && let Some(id) = message.get("id")
@@ -815,6 +1024,7 @@ impl Connection {
         auth: &BTreeMap<String, String>,
         protocol: &str,
     ) {
+        self.router.close();
         match &mut self.kind {
             Kind::Stdio(connection) => connection.close().await,
             Kind::Http(connection) => {

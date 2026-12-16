@@ -3,9 +3,14 @@ mod context;
 mod cursor_backend;
 mod input;
 mod input_events;
+mod lsp;
 mod markets;
+mod media;
+mod memory;
 mod models;
 mod plugins;
+mod question;
+mod recovery;
 mod screen;
 mod skills;
 mod transcript;
@@ -29,16 +34,33 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+// Connector account integration is deferred until after 3.0; ordinary MCP remains available.
+const CONNECTORS_IN_RELEASE: bool = false;
+
 enum PanelKind {
     Question,
     Approval,
     Models,
     ModelRemoval,
-    ModelScopeKey { activate: bool },
-    ModelScopeUrl,
+    RequestHeaders,
+    RequestHeadersConfirmation,
+    MediaKey,
+    MediaConfirmation,
+    MemoryCorrectionInput,
+    MemoryConfirmation,
+    ProviderKey {
+        source: &'static str,
+        activate: bool,
+    },
+    ProviderUrl {
+        source: &'static str,
+        field: &'static str,
+    },
     Sessions,
     TranscriptRewind,
+    RecoveryConfirmation,
     ContextRemoval,
+    LspConfirmation,
     PluginConfirmation,
     ConnectorChoice,
     ConnectorInput,
@@ -47,10 +69,22 @@ enum PanelKind {
 }
 impl PanelKind {
     fn is_secret(&self) -> bool {
-        matches!(self, Self::ConnectorSecret | Self::ModelScopeKey { .. })
+        matches!(
+            self,
+            Self::ConnectorSecret
+                | Self::ProviderKey { .. }
+                | Self::RequestHeaders
+                | Self::MediaKey
+        )
     }
     fn is_provider_input(&self) -> bool {
-        matches!(self, Self::ModelScopeKey { .. } | Self::ModelScopeUrl)
+        matches!(
+            self,
+            Self::ProviderKey { .. }
+                | Self::ProviderUrl { .. }
+                | Self::RequestHeaders
+                | Self::MediaKey
+        )
     }
     fn is_connector(&self) -> bool {
         matches!(
@@ -61,11 +95,18 @@ impl PanelKind {
                 | Self::ConnectorConfirmation
         )
     }
+    fn is_memory(&self) -> bool {
+        matches!(self, Self::MemoryCorrectionInput | Self::MemoryConfirmation)
+    }
     fn accepts_input(&self) -> bool {
         self.is_provider_input()
             || matches!(
                 self,
-                Self::Question | Self::Approval | Self::ConnectorInput | Self::ConnectorSecret
+                Self::Question
+                    | Self::Approval
+                    | Self::ConnectorInput
+                    | Self::ConnectorSecret
+                    | Self::MemoryCorrectionInput
             )
     }
 }
@@ -93,8 +134,12 @@ struct Tui {
     active_owner: Option<context::RunOwner>,
     background: Option<tokio::task::JoinHandle<Reply>>,
     background_id: String,
+    background_control: Option<Value>,
+    plugin_startup: Option<tokio::task::JoinHandle<()>>,
+    plugin_startup_id: String,
     compaction_owner: Option<context::RunOwner>,
     context_usage: Value,
+    memory_ui: memory::MemoryUiState,
     connectors: connectors::ConnectorUiState,
     queue: VecDeque<String>,
     pending: String,
@@ -187,10 +232,15 @@ impl Tui {
         multiple: bool,
     ) {
         let draft = std::mem::take(&mut self.input);
+        let selected = if matches!(kind, PanelKind::Question) && source["option_ids"].is_array() {
+            options.len() - 1
+        } else {
+            0
+        };
         self.panel = Some(Panel {
             title,
             options,
-            selected: 0,
+            selected,
             multiple,
             checked: HashSet::new(),
             kind,
@@ -205,11 +255,36 @@ impl Tui {
         if panel.kind.is_connector() {
             return self.submit_connector_panel(cancelled).await;
         }
+        if panel.kind.is_memory() {
+            return self.submit_memory_panel(cancelled);
+        }
+        if matches!(panel.kind, PanelKind::RecoveryConfirmation) {
+            return self.submit_recovery_panel(cancelled).await;
+        }
+        if matches!(
+            panel.kind,
+            PanelKind::MediaKey | PanelKind::MediaConfirmation
+        ) {
+            return self.submit_media_panel(cancelled).await;
+        }
         if panel.kind.is_provider_input() {
-            return self.submit_modelscope_input(cancelled).await;
+            return self.submit_provider_input(cancelled).await;
         }
         let index = panel.selected;
         match panel.kind {
+            PanelKind::RequestHeadersConfirmation => {
+                let panel = self.panel.take().unwrap();
+                self.input = panel.draft;
+                if !cancelled && index == 1 {
+                    let action = panel.source["action"]
+                        .as_str()
+                        .ok_or("Missing header action.")?;
+                    self.request(action, panel.source["payload"].clone())
+                        .await?;
+                    self.screen.print("Custom request headers saved.")?;
+                }
+                return self.refresh().await;
+            }
             PanelKind::TranscriptRewind => {
                 let panel = self.panel.take().unwrap();
                 self.input = panel.draft;
@@ -243,6 +318,13 @@ impl Tui {
                     self.start_context_operation("removeSemanticResources", payload)?;
                 }
             }
+            PanelKind::LspConfirmation => {
+                if !cancelled && index == 1 {
+                    let reply = self.request("setLspTrust", panel.source.clone()).await?;
+                    self.screen
+                        .print(&display_text(&serde_json::to_string_pretty(&reply)?))?;
+                }
+            }
             PanelKind::Approval => {
                 let decision = if cancelled {
                     "deny"
@@ -252,26 +334,25 @@ impl Tui {
                 self.request("resolveApproval", json!({"approvalId":panel.source["approval_id"],"runId":panel.source["run_id"],"sessionId":panel.source["session_id"],"decision":decision,"message":self.input.text})).await?;
             }
             PanelKind::Question => {
-                let custom = index == panel.options.len() - 1;
-                let answer = if custom {
-                    self.input.text.clone()
-                } else if panel.multiple {
-                    panel
-                        .options
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| panel.checked.contains(i))
-                        .map(|(_, label)| label.clone())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    panel.options[index].clone()
-                };
-                self.request("resolveUserInput", json!({"questionId":panel.source["question_id"],"runId":panel.source["run_id"],"sessionId":panel.source["session_id"],"answer":answer,"cancelled":cancelled})).await?;
+                let payload = question::response(panel, &self.input.text, cancelled)?;
+                self.request("resolveUserInput", payload).await?;
             }
             PanelKind::Models if !cancelled => {
                 let row = &panel.source[index];
-                self.request("selectModel", json!({"sessionId":self.session,"source":row["source"],"modelId":row["id"],"profileId":row["profile_id"]})).await?;
+                self.request("selectModel", json!({"sessionId":self.session,"source":row["source"],"modelId":row["id"],"profileId":row["profile_id"],"reasoning":row["reasoning"]})).await?;
+                let source = match row["source"].as_str() {
+                    Some("nvidia") => Some("nvidia"),
+                    Some("modelscope") => Some("modelscope"),
+                    Some("opencode") => Some("opencode"),
+                    _ => None,
+                };
+                if row.get("reasoning").is_none()
+                    && let Some(source) = source
+                {
+                    self.input = self.panel.take().unwrap().draft;
+                    self.refresh().await?;
+                    return self.show_provider_reasoning(source).await;
+                }
             }
             PanelKind::Sessions if !cancelled => {
                 self.session = panel.source[index]["id"]
@@ -286,7 +367,11 @@ impl Tui {
         self.refresh().await
     }
     fn start_prompt(&mut self, prompt: String) -> Result<()> {
-        if self.active.is_some() || self.compaction_owner.is_some() {
+        if self.active.is_some()
+            || self.compaction_owner.is_some()
+            || self.background_id.starts_with("terminal-recovery-")
+            || self.background_id.starts_with("terminal-memory-mutation-")
+        {
             return Err("Finish or stop the active conversation operation first.".into());
         }
         let owner = self.new_run_owner("prompt")?;
@@ -326,9 +411,24 @@ impl Tui {
         } else {
             self.stop_context_operation().await?;
         }
+        self.stop_plugin_startup().await?;
         Ok(())
     }
     async fn command(&mut self, text: &str) -> Result<()> {
+        if (self.background_id.starts_with("terminal-recovery-")
+            || self.background_id.starts_with("terminal-memory-mutation-"))
+            && !matches!(
+                text.split_whitespace().next(),
+                Some("/stop" | "/cancel" | "/quit" | "/exit" | "/q" | "/help" | "/h")
+            )
+            && !(self.background_id.starts_with("terminal-memory-mutation-")
+                && memory::permits_pending_control(text))
+        {
+            if self.background_id.starts_with("terminal-memory-mutation-") {
+                return Err("Memory management is pending; wait for its original result before another command.".into());
+            }
+            return Err("Checkpoint recovery is pending; wait for its original result before another command.".into());
+        }
         if let Some(args) = text
             .strip_prefix("/wstyle")
             .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -345,9 +445,10 @@ impl Tui {
         match args.first().map(String::as_str) {
             Some("/quit" | "/exit" | "/q") => { self.stop().await?; self.quitting = true; }
             Some("/stop" | "/cancel") => self.stop().await?,
-            Some("/help" | "/h") => self.screen.print("/model [id] · /model add <id> <base_url> [api_key_env] [--provider <transport>]\n/model delete <number> · /model remove <number>\nTransports: openai-chat (default), openai-responses, anthropic, gemini\n/modelscope [status | key | activate | model [id [reasoning]] | key-env <name> | endpoint [URL] | refresh]\n/session new [name] · /sessions · /settings\n/fork [message-count] · /rewind <message-count> · /export [json|markdown] [path]\n/mode [reverie | atlas | writer] · /wstyle help\n/permission strict|normal|auto|full_access · /permission fallback wait|deny · /context index · /context usage · /compact [focus] · /resume\n/skills help · /markets help · /plugins help · /mcp help · /connectors help · /stop · /quit\nEnter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Paste never submits.\nArrow keys edit; Up/Down recalls prompts on one line. Native terminal scrollback and copy remain available.")?,
+            Some("/help" | "/h") => self.screen.print("/model [id] · /model add <id> <base_url> [api_key_env] [--provider <transport>]\n/model delete <number> · /model remove <number>\n/model headers <number> · /opencode headers · /codex headers (masked replacement or explicit clear)\nTransports: openai-chat (default), openai-responses, anthropic, gemini\n/modelscope [status | key | activate | model [id [reasoning]] | thinking [choice] | key-env <name> | endpoint [URL] | refresh]\n/nvidia [status | key | activate | model [id [reasoning]] | thinking [choice] | key-env <name> | url [URL] | endpoint [override] | refresh]\n/opencode [status | key | activate | model [id] | key-env <name> | url [URL] | refresh] · /opencode preset reverie|opencode|codex|claude-code\n/compaction mode on|off · /compaction threshold <N>\n/session new [name] · /sessions · /settings\n/tti help · /ttv help (independent image/video defaults)\n/fork [message-count] · /rewind <message-count> · /export [json|markdown] [path]\n/checkpoints · /rollback <checkpoint-id> (native disk recovery, explicit confirmation)\n/mode [reverie | atlas | writer] · /wstyle help\n/permission strict|normal|auto|full_access · /permission fallback wait|deny · /context index · /context usage · /compact [focus] · /resume\n/skills help · /markets help · /plugins help · /mcp help · /stop · /quit\nEnter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Paste never submits.\nArrow keys edit; Up/Down recalls prompts on one line. Native terminal scrollback and copy remain available.")?,
             Some("/mode") => self.mode_command(&args[1..]).await?,
             Some("/fork" | "/rewind" | "/export") => self.transcript_command(&args).await?,
+            Some("/checkpoints" | "/rollback") => self.recovery_command(&args).await?,
             Some("/resume") => {
                 if args.len() != 1 { return Err("Use /resume without replacement prompt text.".into()); }
                 self.start_resume()?;
@@ -355,6 +456,8 @@ impl Tui {
             Some("/model") if matches!(args.get(1).map(String::as_str), Some("delete" | "remove")) => {
                 self.confirm_model_removal(&args[2..]).await?;
             }
+            Some("/model") if args.get(1).is_some_and(|value| value == "headers") => self.standard_headers(&args[2..]).await?,
+            Some("/codex") if args.len() == 2 && args[1] == "headers" => self.provider_headers("codex").await?,
             Some("/model") if args.get(1).is_some_and(|value| value == "add") => {
                 let (fields, provider) = match args[2..].split_last_chunk::<2>() {
                     Some((fields, [flag, name])) if flag == "--provider" => (fields, reverie_core::provider::transport_name(name)?),
@@ -374,7 +477,9 @@ impl Tui {
                 self.refresh().await?;
             }
             Some("/model" | "/models") => self.show_model_catalog(None).await?,
-            Some("/modelscope") => self.modelscope_command(&args[1..]).await?,
+            Some("/modelscope") => self.provider_command("modelscope", &args[1..]).await?,
+            Some("/nvidia") => self.provider_command("nvidia", &args[1..]).await?,
+            Some("/opencode") => self.provider_command("opencode", &args[1..]).await?,
             Some("/session" | "/new") if args[0] == "/new" || args.get(1).is_some_and(|value| value == "new") => {
                 if self.active.is_some() || self.compaction_owner.is_some() { return Err("Stop the active run before switching conversations.".into()); }
                 let name = if args[0] == "/new" { &args[1..] } else { &args[2..] };
@@ -391,6 +496,20 @@ impl Tui {
             Some("/settings") => {
                 let settings = self.request("listSettings", json!({"sessionId":self.session})).await?;
                 self.screen.print(&serde_json::to_string_pretty(&settings["settings"])? )?;
+            }
+            Some("/compaction") => {
+                let [_,option,value]=args.as_slice() else {return Err("Use /compaction mode on|off or /compaction threshold <N>.".into());};
+                let (key,value)=match option.as_str() {
+                    "mode" => ("compaction_message_mode",match value.as_str() {
+                        "on"|"true"=>json!(true),"off"|"false"=>json!(false),
+                        _=>return Err("计次模式: use on or off.".into()),
+                    }),
+                    "threshold" => ("compaction_message_threshold",json!(value.parse::<u64>().map_err(|_|"Enter a positive assistant message threshold.")?)),
+                    _=>return Err("Use /compaction mode on|off or /compaction threshold <N>.".into()),
+                };
+                self.request("setSetting",json!({"sessionId":self.session,"key":key,"value":value})).await?;
+                self.screen.print(&format!("计次模式 {key}: {value}"))?;
+                self.refresh().await?;
             }
             Some("/browser-profile") => {
                 let [_, value] = args.as_slice() else { return Err("Use /browser-profile persistent|ephemeral.".into()); };
@@ -413,7 +532,8 @@ impl Tui {
             Some("/markets" | "/market")=>self.markets_command(&args[1..]).await?,
             Some("/plugins" | "/plugin")=>self.plugins_command(&args[1..]).await?,
             Some("/mcp")=>self.mcp_command(&args[1..]).await?,
-            Some("/connectors" | "/connector")=>self.connectors_command(&args[1..]).await?,
+            Some("/tti" | "/ttv")=>self.media_command(&args[0], &args[1..]).await?,
+            Some("/connectors" | "/connector") if CONNECTORS_IN_RELEASE=>self.connectors_command(&args[1..]).await?,
             _ => return Err("Unknown command. Use /help.".into()),
         }
         Ok(())
@@ -427,7 +547,9 @@ impl Tui {
             KeyCode::Char('c')
                 if control
                     && self.panel.as_ref().is_some_and(|panel| {
-                        panel.kind.is_connector() || panel.kind.is_provider_input()
+                        panel.kind.is_connector()
+                            || panel.kind.is_provider_input()
+                            || panel.kind.is_memory()
                     }) =>
             {
                 self.submit_panel(true).await?
@@ -436,13 +558,18 @@ impl Tui {
                 if control
                     && self.input.text.is_empty()
                     && self.panel.as_ref().is_some_and(|panel| {
-                        panel.kind.is_connector() || panel.kind.is_provider_input()
+                        panel.kind.is_connector()
+                            || panel.kind.is_provider_input()
+                            || panel.kind.is_memory()
                     }) =>
             {
                 self.submit_panel(true).await?
             }
             KeyCode::Char('c') if control => {
-                if self.active.is_some() || self.background.is_some() {
+                if self.active.is_some()
+                    || self.background.is_some()
+                    || self.plugin_startup.is_some()
+                {
                     self.stop().await?;
                 } else {
                     self.quitting = true;
@@ -467,7 +594,9 @@ impl Tui {
                     return Ok(());
                 }
                 let text = self.input.take();
-                let private = connectors::private_command(&text);
+                let private = connectors::private_command(&text)
+                    || models::private_headers_command(&text)
+                    || media::private_command(&text);
                 if !private {
                     self.history.push(text.clone());
                     self.history_cursor = self.history.len();
@@ -563,6 +692,16 @@ impl Tui {
         Ok(())
     }
     async fn event(&mut self, event: Value) -> Result<()> {
+        if self.plugin_startup.is_some()
+            && self.plugin_startup_id.is_empty()
+            && event["automatic"] == true
+            && event["type"] == "extension.progress"
+            && event["phase"] == "started"
+            && event["project_root"].as_str() == self.host.project_root()?.to_str()
+            && let Some(id) = event["operation_id"].as_str().filter(|id| !id.is_empty())
+        {
+            self.plugin_startup_id = id.into();
+        }
         if matches!(
             event["type"].as_str(),
             Some("context.usage" | "context.compaction.started" | "context.compaction.finished")
@@ -589,17 +728,57 @@ impl Tui {
                 .into()
             }
             Some("extension.progress")
-                if self.connectors.background
-                    && self.background_id.strip_prefix("plugin:")
-                        == event["operation_id"].as_str() =>
+                if (self.background_id.strip_prefix("plugin:")
+                    == event["operation_id"].as_str()
+                    || (!self.plugin_startup_id.is_empty()
+                        && event["operation_id"] == self.plugin_startup_id))
+                    && event["project_root"].as_str() == self.host.project_root()?.to_str() =>
             {
+                let (domain, command) = if self.connectors.background {
+                    ("MCP", "mcp")
+                } else {
+                    ("Plugin", "plugins")
+                };
                 self.status = format!(
-                    "MCP / Connector {} · /connectors stop",
+                    "{domain} {} · /{command} stop",
                     event["phase"].as_str().unwrap_or("working")
                 );
             }
+            Some("plugin.update_check")
+                if (self.background_id.strip_prefix("plugin:")
+                    == event["operation_id"].as_str()
+                    || (!self.plugin_startup_id.is_empty()
+                        && event["operation_id"] == self.plugin_startup_id))
+                    && event["project_root"].as_str() == self.host.project_root()?.to_str() =>
+            {
+                self.status = format!(
+                    "Plugin {} · {} · /plugins stop",
+                    display_text(event["plugin_id"].as_str().unwrap_or_default()),
+                    event["status"]
+                        .as_str()
+                        .or(event["phase"].as_str())
+                        .unwrap_or("working")
+                );
+                self.screen
+                    .print(&display_text(&serde_json::to_string_pretty(&event)?))?;
+            }
+            Some("plugin.startup_check")
+                if self.plugin_startup.is_some()
+                    && event["automatic"] == true
+                    && event["project_root"].as_str() == self.host.project_root()?.to_str() =>
+            {
+                let result = &event["result"];
+                if result["type"] == "plugins" && result["operation_id"] == self.plugin_startup_id {
+                    self.print_plugin_checks(result)?;
+                } else {
+                    self.screen
+                        .print(&display_text(&serde_json::to_string_pretty(result)?))?;
+                    self.status = "Plugin startup check failed".into();
+                }
+            }
             Some("mcp.notification")
-                if self.active.is_none()
+                if CONNECTORS_IN_RELEASE
+                    && self.active.is_none()
                     && event["authorization_id"].is_string()
                     && matches!(
                         event["status"].as_str(),
@@ -612,6 +791,12 @@ impl Tui {
                     "Connector {} · {} · /connectors list",
                     display_text(event["server_id"].as_str().unwrap_or_default()),
                     event["status"].as_str().unwrap()
+                );
+            }
+            Some("recovery.progress") if event["operation_id"] == self.background_id => {
+                self.status = format!(
+                    "Checkpoint recovery {} · /stop requests cancellation; wait for the result",
+                    event["phase"].as_str().unwrap_or("pending")
                 );
             }
             Some("context.progress") if event["operation_id"] == self.background_id => {
@@ -661,6 +846,9 @@ impl Tui {
             }
             Some("user.question") => {
                 self.screen.flush(&mut self.pending)?;
+                if let Some(reason) = event["reason"].as_str().filter(|reason| !reason.is_empty()) {
+                    self.screen.print(reason)?;
+                }
                 let mut options = event["options"]
                     .as_array()
                     .into_iter()
@@ -697,6 +885,9 @@ impl Tui {
     async fn loop_events(&mut self) -> Result<()> {
         let mut waiting_dialogs = VecDeque::new();
         loop {
+            if self.quitting && self.background_id.starts_with("media:") {
+                self.host.shutdown();
+            }
             // A run can request approval while the user is typing a credential.
             // Deliver that dialog after the form closes so its input never becomes a chat draft.
             let editing = self
@@ -722,22 +913,48 @@ impl Tui {
             }
             if !editing
                 && self
+                    .plugin_startup
+                    .as_ref()
+                    .is_some_and(|task| task.is_finished())
+            {
+                while let Ok(event) = self.events.try_recv() {
+                    self.event(event).await?;
+                }
+                let result = self.plugin_startup.take().unwrap().await;
+                self.plugin_startup_id.clear();
+                result?;
+                self.refresh().await?;
+            }
+            if !editing
+                && self
                     .background
                     .as_ref()
                     .is_some_and(|task| task.is_finished())
             {
                 let reply = self.background.take().unwrap().await?;
+                let media = self.background_id.starts_with("media:");
+                let memory = self.background_id.starts_with("terminal-memory-");
                 while let Ok(event) = self.events.try_recv() {
                     self.event(event).await?;
                 }
                 self.background_id.clear();
-                if let Some(owner) = self.compaction_owner.take() {
+                let control = self.background_control.take();
+                if memory {
+                    self.print_memory_reply(&reply, control.as_ref())?;
+                } else if media {
+                    self.print_media_reply(&reply)?;
+                } else if reply.kind == "rollback.result" {
+                    self.print_recovery_reply(&reply).await?;
+                } else if let Some(owner) = self.compaction_owner.take() {
                     self.print_compaction_reply(&reply, &owner)?;
                 } else if self.connectors.background {
                     self.print_connector_reply(&reply)?;
                 } else if reply.kind == "market.entries" {
                     self.print_market_reply(&reply)?;
-                } else if matches!(reply.kind.as_str(), "plugin.prepared" | "plugin.updated") {
+                } else if matches!(
+                    reply.kind.as_str(),
+                    "plugin.prepared" | "plugin.updated" | "plugins"
+                ) {
                     self.print_plugin_reply(&reply)?;
                 } else {
                     self.print_context_reply(&reply)?;
@@ -780,7 +997,11 @@ impl Tui {
             {
                 self.screen.print(&error.to_string())?;
             }
-            if self.quitting && self.active.is_none() && self.background.is_none() {
+            if self.quitting
+                && self.active.is_none()
+                && self.background.is_none()
+                && self.plugin_startup.is_none()
+            {
                 break;
             }
             let usage = self.context_usage_label();
@@ -832,8 +1053,9 @@ pub fn run(project: PathBuf, session: Option<String>, no_index: bool) -> Result<
         let sink: EventSink=Arc::new(move |event| { let _=sender.send(event); });
         let screen=Screen::new()?;
         let input_events=InputEvents::new()?;
-        let mut tui=Tui { input_events, host, screen, events, sink, session:String::new(), state:Value::Null, input:Input::default(), panel:None, active:None,active_owner:None, background:None,background_id:String::new(),compaction_owner:None,context_usage:Value::Null, connectors:connectors::ConnectorUiState::default(), queue:VecDeque::new(), pending:String::new(), status:String::new(), history:Vec::new(), history_cursor:0, history_draft:Input::default(), quitting:false, no_index };
+        let mut tui=Tui { input_events, host, screen, events, sink, session:String::new(), state:Value::Null, input:Input::default(), panel:None, active:None,active_owner:None, background:None,background_id:String::new(),background_control:None,plugin_startup:None,plugin_startup_id:String::new(),compaction_owner:None,context_usage:Value::Null,memory_ui:memory::MemoryUiState::default(), connectors:connectors::ConnectorUiState::default(), queue:VecDeque::new(), pending:String::new(), status:String::new(), history:Vec::new(), history_cursor:0, history_draft:Input::default(), quitting:false, no_index };
         let initialized=tui.request("initialize",json!({})).await?["state"].clone();
+        tui.plugin_startup=tui.host.start_plugin_updates(tui.sink.clone())?;
         let selected=session.filter(|id|!id.is_empty()).or_else(|| initialized["sessions"]["current_session_id"].as_str().filter(|id|!id.is_empty()).map(str::to_owned));
         tui.session=if let Some(session)=selected { tui.request("getSession",json!({"sessionId":session})).await?; session } else { tui.request("createSession",json!({})).await?["session"]["id"].as_str().ok_or("Conversation was not created.")?.into() };
         tui.refresh().await?;
@@ -843,6 +1065,7 @@ pub fn run(project: PathBuf, session: Option<String>, no_index: bool) -> Result<
         tui.host.cancel_all();
         if let Some(task)=tui.active.take() { let _=task.await; }
         if let Some(task)=tui.background.take() { let _=task.await; }
+        if let Some(task)=tui.plugin_startup.take() { let _=task.await; }
         tui.host.close_extensions().await;
         result
     })

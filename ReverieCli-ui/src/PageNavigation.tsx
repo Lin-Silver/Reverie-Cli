@@ -10,7 +10,7 @@ const pages = {
   chat: {label:'对话',icon:MessageSquare}, tools: {label:'工具',icon:Wrench}, subagents: {label:'SubAgents',icon:Bot},
   rats: {label:'RATS',icon:Database}, tasks: {label:'RTP 任务',icon:Clock3}, skills: {label:'技能',icon:Sparkles},
   plugins: {label:'插件',icon:Plug}, context: {label:'上下文引擎',icon:Database}, recovery: {label:'恢复',icon:ArchiveRestore},
-  markets: {label:'扩展市场',icon:Globe}, connectors: {label:'Connectors 与 MCP',icon:Cable}, settings: {label:'设置',icon:Settings},
+  markets: {label:'扩展市场',icon:Globe}, connectors: {label:'MCP',icon:Cable}, settings: {label:'设置',icon:Settings},
 };
 
 export function PageNavigation({view, setView, preferences, updatePreferences}: {

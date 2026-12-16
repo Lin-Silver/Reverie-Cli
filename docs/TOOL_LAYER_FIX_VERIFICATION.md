@@ -1,5 +1,7 @@
 # 内置工具延迟与活动日志修复验证
 
+> Historical Python verification, 2026-11-04–05. Counts, timing and packages below belong to the named old sources; this compatibility path is retained because active handoffs cite it. It is not evidence that current Rust source was built or verified. Some old raw artifacts were subsequently retired; see [task history](../tasks/README.md).
+
 初始记录：2026-11-04；当前源码复核：2026-11-05（America/Denver）。
 
 修复针对任务列表长时间等待、任务数据串项目、工具活动状态不结束，以及 API 连接日志被放入工具调用组的问题。最初基线为 `343ef970690e7c9e3b9895427d214de03497eb7c` 的工具执行器；开始工作时已有未提交的构建和只读任务快照修复，均予以保留。2026-11-04 用户限定仅提交对话页面布局：`273f0b92d2317ddcc2a0af190b7e49b55cd5f840` 当时已推送到 `origin/main`，只包含 `styles.css` 和布局回归测试，其余修复当时保留本地。2026-11-05 用户授权审查并发布其余源码，本次补充修复与当前验证见下文；未创建 GitHub Release。

@@ -17,6 +17,8 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, Notify as Drained};
 use tokio_util::sync::CancellationToken;
 
+pub type Verify = Arc<dyn Fn(&ServerConfig) -> Result<()> + Send + Sync>;
+
 struct LanguageServer {
     project: PathBuf,
     config: ServerConfig,
@@ -32,6 +34,7 @@ struct LanguageServer {
     state: AtomicU32,
     pid: AtomicU32,
     last_error: Mutex<Option<String>>,
+    verify: Mutex<Option<Verify>>,
 }
 struct QueryLease {
     server: Arc<LanguageServer>,
@@ -68,6 +71,7 @@ impl LanguageServer {
             state: AtomicU32::new(0),
             pid: AtomicU32::new(0),
             last_error: Mutex::new(None),
+            verify: Mutex::new(None),
         })
     }
     fn version(&self) -> &str {
@@ -134,6 +138,7 @@ impl LanguageServer {
             _ = self.shutdown.cancelled() => return Err(protocol::failed(FailureKind::Unavailable,Delivery::NotStarted,"Language service has been closed.")),
             slot = self.connection.lock() => slot,
         };
+        self.verify_now(&mut slot).await?;
         if slot
             .as_ref()
             .is_some_and(|connection| !connection.shared.alive.load(Ordering::Acquire))
@@ -194,6 +199,7 @@ impl LanguageServer {
                 }
             }
         }
+        self.verify_now(&mut slot).await?;
         let connection = slot.as_mut().unwrap();
         let query_future = self.perform(connection, &query, &cancel);
         let result = tokio::select! {
@@ -214,6 +220,29 @@ impl LanguageServer {
             }
         }
         result
+    }
+    async fn verify_now(&self, slot: &mut Option<Connection>) -> Result<()> {
+        let verify = lock(&self.verify)?.clone();
+        if let Some(verify) = verify
+            && let Err(error) = verify(&self.config)
+        {
+            self.shutdown.cancel();
+            if let Some(mut connection) = slot.take() {
+                connection
+                    .close(self.config.shutdown_timeout_ms, &self.config)
+                    .await;
+            }
+            self.state.store(4, Ordering::Release);
+            self.pid.store(0, Ordering::Release);
+            let message = self.config.redacted(&error.to_string());
+            *lock(&self.last_error)? = Some(message.clone());
+            return Err(protocol::failed(
+                FailureKind::Unavailable,
+                Delivery::NotStarted,
+                &message,
+            ));
+        }
+        Ok(())
     }
     async fn perform(
         &self,
@@ -388,10 +417,24 @@ pub struct LspRuntime {
     projects: Mutex<BTreeMap<PathBuf, Project>>,
     retired: Mutex<Vec<Weak<LanguageServer>>>,
     closed: AtomicBool,
+    health_cancel: CancellationToken,
 }
 impl LspRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn cancel_all(&self) {
+        self.health_cancel.cancel();
+        if let Ok(projects) = self.projects.lock() {
+            for server in projects.values().flat_map(|project| &project.servers) {
+                server.shutdown.cancel();
+            }
+        }
+        if let Ok(retired) = self.retired.lock() {
+            for server in retired.iter().filter_map(Weak::upgrade) {
+                server.shutdown.cancel();
+            }
+        }
     }
     fn retire(&self, server: Arc<LanguageServer>) -> Result<()> {
         server.retired.store(true, Ordering::Release);
@@ -409,6 +452,27 @@ impl LspRuntime {
         project: &Path,
         configurations: Vec<ServerConfig>,
         notify: Notify,
+    ) -> Result<Value> {
+        self.configure_inner(project, configurations, notify, None)
+            .await
+    }
+    /// Recheck live authorization after lock waits and before startup and queries.
+    pub async fn configure_verified(
+        &self,
+        project: &Path,
+        configurations: Vec<ServerConfig>,
+        notify: Notify,
+        verify: Verify,
+    ) -> Result<Value> {
+        self.configure_inner(project, configurations, notify, Some(verify))
+            .await
+    }
+    async fn configure_inner(
+        &self,
+        project: &Path,
+        configurations: Vec<ServerConfig>,
+        notify: Notify,
+        verify: Option<Verify>,
     ) -> Result<Value> {
         if self.closed.load(Ordering::Acquire) {
             return Err("Language-service runtime is closed.".into());
@@ -457,15 +521,18 @@ impl LspRuntime {
                 {
                     let server = remaining.remove(&config.id()).unwrap();
                     *lock(&server.notify)? = notify.clone();
+                    *lock(&server.verify)? = verify.clone();
                     servers.push(server);
                 } else {
-                    servers.push(Arc::new(LanguageServer::new(
+                    let server = Arc::new(LanguageServer::new(
                         &project,
                         config,
                         executable,
                         generation,
                         notify.clone(),
-                    )?));
+                    )?);
+                    *lock(&server.verify)? = verify.clone();
+                    servers.push(server);
                 }
             }
             projects.insert(
@@ -717,6 +784,7 @@ impl LspRuntime {
                         state.generation,
                         lock(&server.notify)?.clone(),
                     )?);
+                    *lock(&replacement.verify)? = lock(&server.verify)?.clone();
                     retired.push(std::mem::replace(server, replacement));
                 }
             }
@@ -753,6 +821,7 @@ impl LspRuntime {
     }
     pub async fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.health_cancel.cancel();
         let mut servers = self
             .projects
             .lock()
@@ -775,3 +844,6 @@ impl LspRuntime {
         }
     }
 }
+
+#[path = "health.rs"]
+mod health;

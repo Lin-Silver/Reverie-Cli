@@ -2,6 +2,7 @@ import { ArrowUpRight, Code2, FileText, Folder, ShieldCheck, Wrench } from "luci
 import { useI18n } from "./i18n";
 
 const REVERIE_MARK_URL = new URL("reverie-mark.png", document.baseURI).href;
+const WELCOME_ART_URL = new URL("reverie-welcome-art.png", document.baseURI).href;
 const STARTERS = [
   { icon: Code2, title: "理解代码库", description: "从架构到关键细节", prompt: "分析这个项目的架构、入口和关键模块，并指出最值得关注的技术风险。" },
   { icon: Wrench, title: "实现功能", description: "让想法成为可用的功能", prompt: "检查当前工作区，提出并实现一个最有价值且范围明确的改进，完成后运行验证。" },
@@ -19,7 +20,8 @@ export function WelcomeHeader({ workspace }: { workspace: string }) {
         <p>{t("与 Reverie 一起，把想法变成下一步。")}</p>
       </div>
       <div className="welcome-art" aria-hidden="true">
-        <img src={REVERIE_MARK_URL} alt="" />
+        <img className="welcome-mark" src={REVERIE_MARK_URL} alt="" />
+        <img className="welcome-illustration" src={WELCOME_ART_URL} alt="" />
         <span>Reverie</span>
       </div>
     </section>

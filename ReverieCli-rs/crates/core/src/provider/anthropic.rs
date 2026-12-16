@@ -16,40 +16,29 @@ pub(super) fn body(
             continue;
         }
         let mut blocks = if role == "tool" {
-            vec![
-                json!({"type":"tool_result","tool_use_id":message["tool_call_id"],"content":message["content"]}),
-            ]
-        } else if let Some(blocks) = native(message, "anthropic", model) {
-            blocks.clone()
-        } else {
-            let mut blocks = Vec::new();
-            for block in content(&message["content"])? {
-                match block["type"].as_str().unwrap_or("") {
-                    "text" | "input_text" => {
-                        blocks.push(json!({"type":"text","text":block["text"]}))
-                    }
-                    "image_url" | "input_image" => {
-                        let url = if block["type"] == "input_image" {
-                            block["image_url"].as_str().ok_or("Image URL is missing.")?
-                        } else {
-                            image_url(&block)?
-                        };
-                        let source = if let Some(data) = url.strip_prefix("data:") {
-                            let (mime, data) = data
-                                .split_once(";base64,")
-                                .ok_or("Image data must use base64.")?;
-                            json!({"type":"base64","media_type":mime,"data":data})
-                        } else {
-                            json!({"type":"url","url":url})
-                        };
-                        blocks.push(json!({"type":"image","source":source}));
-                    }
-                    "image" | "document" => blocks.push(block),
-                    kind => {
-                        return Err(format!("Unsupported Anthropic content block: {kind}.").into());
+            let tool_content = if let Some(parts) = message.get("mcp_message_content") {
+                let mut blocks = Vec::new();
+                for block in content(parts)? {
+                    if block["type"] == "input_audio" {
+                        blocks.push(json!({"type":"text","text":"MCP audio was returned; this provider does not accept audio input."}));
+                    } else {
+                        blocks.push(content_block(block)?);
                     }
                 }
-            }
+                json!(blocks)
+            } else {
+                message["content"].clone()
+            };
+            vec![
+                json!({"type":"tool_result","tool_use_id":message["tool_call_id"],"content":tool_content}),
+            ]
+        } else if let Some(blocks) = native(message, "anthropic", model) {
+            blocks
+        } else {
+            let mut blocks = content(&message["content"])?
+                .into_iter()
+                .map(content_block)
+                .collect::<Result<Vec<_>>>()?;
             if let Some(calls) = message["tool_calls"].as_array() {
                 for call in calls {
                     let input = serde_json::from_str::<Value>(
@@ -88,6 +77,30 @@ pub(super) fn body(
         body["tools"]=json!(tools.iter().map(|tool|json!({"name":tool["function"]["name"],"description":tool["function"]["description"],"input_schema":tool["function"]["parameters"]})).collect::<Vec<_>>());
     }
     Ok(body)
+}
+
+fn content_block(block: Value) -> Result<Value> {
+    match block["type"].as_str().unwrap_or("") {
+        "text" | "input_text" => Ok(json!({"type":"text","text":block["text"]})),
+        "image_url" | "input_image" => {
+            let url = if block["type"] == "input_image" {
+                block["image_url"].as_str().ok_or("Image URL is missing.")?
+            } else {
+                image_url(&block)?
+            };
+            let source = if let Some(data) = url.strip_prefix("data:") {
+                let (mime, data) = data
+                    .split_once(";base64,")
+                    .ok_or("Image data must use base64.")?;
+                json!({"type":"base64","media_type":mime,"data":data})
+            } else {
+                json!({"type":"url","url":url})
+            };
+            Ok(json!({"type":"image","source":source}))
+        }
+        "image" | "document" => Ok(block),
+        kind => Err(format!("Unsupported Anthropic content block: {kind}.").into()),
+    }
 }
 
 impl ModelTurn {
@@ -230,3 +243,6 @@ impl ModelTurn {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

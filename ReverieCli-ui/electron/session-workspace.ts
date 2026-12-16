@@ -1,13 +1,15 @@
 import * as pty from "node-pty";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, realpath, rename, stat, writeFile, readdir, rm } from "node:fs/promises";
+import { access, appendFile, mkdir, open, readFile, realpath, rename, stat, writeFile, readdir, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
+import { constants } from "node:fs";
+import { samePath } from "./workspace-lifecycle";
 import { within } from "./attachments";
 import { gitOutput } from "./workbench";
 
-export interface TerminalRecord { id:string;projectRoot:string;sessionId:string;cwd:string;shell:string;pid:number;state:"running"|"exited"|"interrupted";exitCode?:number;createdAt:string;endedAt?:string;actionId?:string;command?:string;logPath:string;logTruncated?:boolean }
+export interface TerminalRecord { id:string;projectRoot:string;sessionId:string;assistantId?:"aio";requestId?:string;language?:string;cwd:string;shell:string;pid:number;state:"running"|"exited"|"interrupted";exitCode?:number;createdAt:string;endedAt?:string;actionId?:string;command?:string;logPath:string;logTruncated?:boolean }
 export interface ProjectAction { id:string;name:string;command:string;cwd:string;envRefs:string[];kind:"test"|"build"|"dev"|"initialize"|"custom" }
 export interface Goal { title:string;conditions:string;steps:Array<{id:string;text:string;state:"pending"|"implemented"|"verified"|"blocked";source:string}>;validationCommands:string;revisions:Array<{at:string;source:string;summary:string}> }
 export interface RunRecord { id:string;projectRoot:string;sessionId:string;createdAt:string;endedAt?:string;state:string;pid?:number;branch:string;model:string;input:unknown;result?:unknown;beforeRef?:string;afterRef?:string;events?:Record<string,unknown>[];unknownEffects?:string;processPresent?:boolean;goalContext?:string;logTruncated?:boolean;executionRoot?:string;taskWorkspaceId?:string;incorporation?:{conflicts:string[];files:string[];afterRef:string} }
@@ -58,35 +60,225 @@ export function redact(value:unknown):unknown {
   let text=value.replace(/(Bearer\s+)[\w.\-/+=]+/gi,"$1[redacted]").replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi,"$1[redacted]@").replace(/((?:api[_-]?key|password|access[_-]?token|secret)\s*[=:]\s*)[^\s,;]+/gi,"$1[redacted]");
   for(const [name,secret] of Object.entries(process.env))if(/(api.?key|password|secret|token)/i.test(name) && secret && secret.length>=8)text=text.split(secret).join("[redacted]");return text;
 }
-export class TerminalManager {
-  private entries=new Map<string,{record:TerminalRecord;process:pty.IPty;writes:Promise<unknown>;sequence:number;pendingBytes:number}>();
-  private history=new Map<string,TerminalRecord>();
-  constructor(private emit:(event:Record<string,unknown>)=>void){}
-  list(root?:string,session?:string):TerminalRecord[]{return [...this.history.values(),...[...this.entries.values()].map(item=>({...item.record}))].filter(item=>(!root || item.projectRoot.toLowerCase()===root.toLowerCase()) && (!session || item.sessionId===session)).sort((a,b)=>a.createdAt.localeCompare(b.createdAt));}
-  async load(root:string,session:string):Promise<TerminalRecord[]>{const directory=path.join(store(root),"terminals");let files:string[];try{files=await readdir(directory);}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return this.list(root,session);throw error;}for(const file of files.filter(value=>/^[\w-]+\.log\.json$/.test(value))){const record=await readJson<TerminalRecord|null>(path.join(directory,file),null);if(!record || this.entries.has(record.id))continue;if(record.projectRoot.toLowerCase()!==root.toLowerCase())continue;if(record.state==="running")record.state="interrupted";this.history.set(record.id,record);}return this.list(root,session);}
-  active(root?:string):TerminalRecord[]{return this.list(root).filter(item=>item.state==="running");}
-  async create(projectRoot:string,sessionId:string,cwd=".",action?:ProjectAction):Promise<TerminalRecord>{
-    if(!sessionId)throw new Error("Create or select a conversation before opening a terminal.");
-    if(this.active().length>=16)throw new Error("The desktop allows at most 16 active user terminals.");
-    const root=await realpath(projectRoot);const directory=await realpath(path.resolve(root,action?.cwd || cwd));if(!within(root,directory) || !(await stat(directory)).isDirectory())throw new Error("Terminal directory is outside this workspace.");
-    const shell=process.platform==="win32" ? process.env.COMSPEC?.replace(/cmd\.exe$/i,"WindowsPowerShell\\v1.0\\powershell.exe") || "powershell.exe" : process.env.SHELL || "/bin/sh";
-    const env:{[key:string]:string}={};for(const [name,value] of Object.entries(process.env))if(value!==undefined)env[name]=value;
-    if(action)for(const name of action.envRefs){if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || process.env[name]===undefined)throw new Error(`Environment reference is unavailable: ${name}`);env[name]=process.env[name]!;}
-    const args=process.platform==="win32" ? ["-NoLogo","-NoProfile",...(action?["-Command",action.command]:[])] : action?["-lc",action.command]:[];
-    const id=randomUUID();const logPath=path.join(store(root),"terminals",`${id}.log`);await mkdir(path.dirname(logPath),{recursive:true});await writeFile(logPath,"");
-    const processInstance=pty.spawn(shell,args,{name:"xterm-256color",cols:100,rows:24,cwd:directory,env});
-    const record:TerminalRecord={id,projectRoot:root,sessionId,cwd:directory,shell,pid:processInstance.pid,state:"running",createdAt:new Date().toISOString(),logPath,actionId:action?.id,command:action?.command};
-    const entry={record,process:processInstance,writes:Promise.resolve() as Promise<unknown>,sequence:0,pendingBytes:0};this.entries.set(id,entry);
-    processInstance.onData(data=>{entry.sequence++;const size=Buffer.byteLength(data);entry.pendingBytes+=size;if(entry.pendingBytes>=2*LOG_REPLAY_BYTES)processInstance.pause();entry.writes=entry.writes.then(async()=>{if(await appendLog(logPath,data)){record.logTruncated=true;await atomicJson(`${logPath}.json`,record);}}).catch(error=>{this.emit({type:"terminal.error",terminalId:id,error:String(error)});}).finally(()=>{entry.pendingBytes-=size;if(entry.pendingBytes<LOG_REPLAY_BYTES && record.state==="running")processInstance.resume();});this.emit({type:"terminal.data",terminalId:id,project_root:root,session_id:sessionId,data,sequence:entry.sequence});});
-    processInstance.onExit(event=>{record.state="exited";record.exitCode=event.exitCode;record.endedAt=new Date().toISOString();entry.writes=entry.writes.then(()=>atomicJson(`${logPath}.json`,record));this.emit({type:"terminal.exit",terminalId:id,project_root:root,session_id:sessionId,record:{...record}});});
-    await atomicJson(`${logPath}.json`,record);return {...record};
+interface CommandBlock { projectRoot:string; sessionId:string; assistantId?:"aio"; requestId:string; language:string; code:string }
+interface TerminalEntry {
+  record:TerminalRecord; process:pty.IPty; writes:Promise<unknown>; sequence:number; pendingBytes:number;
+  idle:boolean; failure?:string; exited:Promise<void>; stopping?:Promise<void>; interpreterTarget?:string;
+}
+
+async function blockInterpreter(language:string) {
+  const windows=process.platform==="win32";
+  const names:Record<string,string[]>={bash:["bash"],sh:["sh"],powershell:windows?["pwsh","powershell"]:["pwsh"],
+    cmd:windows?["cmd"]:[],python:windows?["python","python3"]:["python3","python"],javascript:["node"]};
+  if(!Object.hasOwn(names,language))throw new Error("Invalid Markdown command language.");
+  // Resolve an explicit executable before handing the project cwd to node-pty.
+  const search=(process.env.PATH || "").split(path.delimiter).map(dir=>dir.replace(/^"(.*)"$/,"$1")).filter(dir=>path.isAbsolute(dir) && (!windows || path.parse(dir).root.length>1));
+  for(const name of names[language])for(const dir of search){
+    const candidate=path.join(dir,name+(windows?".exe":""));
+    try {
+      const file=await realpath(candidate);
+      if(!(await stat(file)).isFile())continue;
+      await access(file,constants.X_OK);
+      // Virtual environments and sh aliases depend on the path used to start the interpreter.
+      return {shell:candidate,target:file};
+    } catch(error) {
+      if(!["ENOENT","ENOTDIR","EACCES"].includes((error as NodeJS.ErrnoException).code || ""))throw error;
+    }
   }
-  private entry(id:string,root:string,sessionId:string){const item=this.entries.get(id);if(!item || item.record.projectRoot.toLowerCase()!==path.resolve(root).toLowerCase() || item.record.sessionId!==sessionId)throw new Error("Terminal belongs to a different conversation.");return item;}
-  write(id:string,root:string,sessionId:string,data:string){const item=this.entry(id,root,sessionId);if(item.record.state!=="running")throw new Error("Terminal already exited.");item.process.write(data);}
-  resize(id:string,root:string,sessionId:string,cols:number,rows:number){const item=this.entry(id,root,sessionId);if(item.record.state==="running")item.process.resize(Math.max(2,Math.min(500,Math.floor(cols))),Math.max(2,Math.min(300,Math.floor(rows))));}
-  async read(id:string,root:string,sessionId:string){if(!this.entries.has(id)){const record=this.history.get(id);if(!record || record.projectRoot.toLowerCase()!==path.resolve(root).toLowerCase() || record.sessionId!==sessionId)throw new Error("Terminal belongs to a different conversation.");const tail=await readLogTail(path.join(store(root),"terminals",`${id}.log`));return {record:{...record},...tail,truncated:tail.truncated || Boolean(record.logTruncated)};}const item=this.entry(id,root,sessionId);const sequence=item.sequence;let tail:{text:string;truncated:boolean}={text:"",truncated:false};const read=item.writes.then(async()=>{tail=await readLogTail(item.record.logPath);});item.writes=read.catch(()=>{});await read;return {record:{...item.record},sequence,...tail,truncated:tail.truncated || Boolean(item.record.logTruncated)};}
-  async close(id:string,root:string,sessionId:string){const item=this.entry(id,root,sessionId);if(item.record.state!=="running")return;if(process.platform==="win32")await runFile("taskkill",["/pid",String(item.record.pid),"/t","/f"],{windowsHide:true}).catch(()=>item.process.kill());else item.process.kill();await item.writes;}
-  async closeAll(){for(const item of this.list())if(item.state==="running")await this.close(item.id,item.projectRoot,item.sessionId);}
+  throw new Error("No available interpreter for "+language+" on PATH.");
+}
+
+function scriptInput(block:CommandBlock,shell:string,root:string){
+  const extension:Record<string,string>={bash:"bash",sh:"sh",powershell:"ps1",cmd:"cmd",python:"py",javascript:"js"};
+  const script=path.join(store(root),"terminals",randomUUID()+"."+extension[block.language]);
+  const relative=path.relative(root,script);
+  // Only this generated ASCII path enters cmd's command string. The body stays in the file.
+  const args=block.language==="powershell" ? ["-NoLogo","-NoProfile","-File",relative]
+    : block.language==="cmd" ? ["/d","/q","/v:off","/c","chcp 65001>nul && "+relative]
+    : [relative.split(path.sep).join("/")];
+  let body=block.code;
+  if(block.language==="bash" || block.language==="sh")body=body.replace(/\r\n/g,"\n");
+  if(block.language==="powershell" && path.basename(shell).toLowerCase()==="powershell.exe" && !body.startsWith("\uFEFF"))body="\uFEFF"+body;
+  return {script,args,body};
+}
+
+export class TerminalManager {
+  private entries=new Map<string,TerminalEntry>();
+  private history=new Map<string,TerminalRecord>();
+  private submitted=new Set<string>();
+  private opening=new Set<Promise<void>>();
+  private closing=false;
+  constructor(private emit:(event:Record<string,unknown>)=>void){}
+  list(root?:string,session?:string,assistantId?:"aio"):TerminalRecord[]{
+    return [...this.history.values(),...[...this.entries.values()].map(item=>({...item.record}))]
+      .filter(item=>(!root || samePath(item.projectRoot,root)) && (session===undefined || item.sessionId===session && item.assistantId===assistantId))
+      .sort((a,b)=>a.createdAt.localeCompare(b.createdAt));
+  }
+  async load(root:string,session:string,assistantId?:"aio"):Promise<TerminalRecord[]>{
+    if(!session)return [];
+    const directory=path.join(store(root),"terminals");let files:string[];
+    try{files=await readdir(directory);}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return this.list(root,session,assistantId);throw error;}
+    for(const file of files.filter(value=>/^[\w-]+\.log\.json$/.test(value))){
+      // A Windows reader can block the live terminal's atomic exit rename.
+      if(this.entries.has(file.slice(0,-".log.json".length)))continue;
+      const record=await readJson<TerminalRecord|null>(path.join(directory,file),null);
+      if(!record || file!==record.id+".log.json" || this.entries.has(record.id) || !samePath(record.projectRoot,root))continue;
+      if(record.state==="running")record.state="interrupted";
+      this.history.set(record.id,record);
+    }
+    return this.list(root,session,assistantId);
+  }
+  active(root?:string):TerminalRecord[]{return this.list(root).filter(item=>item.state==="running");}
+  async runBlock(block:CommandBlock){
+    const request=block.requestId.toLowerCase();
+    if(this.submitted.has(request))throw new Error("This command request has already been submitted. Check the terminal.");
+    this.submitted.add(request);
+    const {projectRoot,sessionId,assistantId,requestId,language}=block;
+    const {record,reused}=await this.start(projectRoot,sessionId,".",undefined,assistantId,block);
+    return {projectRoot,sessionId,assistantId,requestId,language,status:"submitted" as const,reused,terminal:record};
+  }
+  async create(projectRoot:string,sessionId:string,cwd=".",action?:ProjectAction,assistantId?:"aio"):Promise<TerminalRecord>{
+    return (await this.start(projectRoot,sessionId,cwd,action,assistantId)).record;
+  }
+  private async start(projectRoot:string,sessionId:string,cwd:string,action?:ProjectAction,assistantId?:"aio",block?:CommandBlock){
+    if(!sessionId)throw new Error("Create or select a conversation before opening a terminal.");
+    if(this.closing)throw new Error("The desktop is closing.");
+    if(this.active().length+this.opening.size>=16)throw new Error("The desktop allows at most 16 active user terminals.");
+    let release!:()=>void;
+    const pending=new Promise<void>(resolve=>{release=resolve;});
+    this.opening.add(pending);
+    let reserved:TerminalEntry|undefined;
+    let temporary:string|undefined;
+    let opened=false;
+    try{
+      const root=await realpath(projectRoot);
+      if(block && !samePath(projectRoot,root))throw new Error("The project root has changed. Open its actual directory before running.");
+      const directory=block?root:await realpath(path.resolve(root,action?.cwd || cwd));
+      if(!within(root,directory) || !(await stat(directory)).isDirectory())throw new Error("Terminal directory is outside this workspace.");
+      const interpreter=block ? await blockInterpreter(block.language) : undefined;
+      const shell=interpreter?.shell ?? (process.platform==="win32" ? process.env.COMSPEC?.replace(/cmd\.exe$/i,"WindowsPowerShell\\v1.0\\powershell.exe") || "powershell.exe" : process.env.SHELL || "/bin/sh");
+      const env:{[key:string]:string}={};for(const [name,value] of Object.entries(process.env))if(value!==undefined)env[name]=value;
+      if(action)for(const name of action.envRefs){if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || process.env[name]===undefined)throw new Error(`Environment reference is unavailable: ${name}`);env[name]=process.env[name]!;}
+      const folder=path.join(store(root),"terminals");await mkdir(folder,{recursive:true});
+      if(!samePath(await realpath(folder),folder))throw new Error("Terminal log directory is outside this workspace.");
+      const input=block && scriptInput(block,shell,root);
+      if(input){
+        const handle=await open(input.script,"wx",0o600);
+        temporary=input.script;
+        try{await handle.writeFile(input.body);}finally{await handle.close();}
+      }
+      const args=input?.args ?? (process.platform==="win32" ? ["-NoLogo","-NoProfile",...(action?["-Command",action.command]:[])] : action?["-lc",action.command]:[]);
+      // A command tab is idle only after its PTY exited, output drained and metadata was saved.
+      // Never write commands to a live shell or restore availability from disk.
+      if(block && interpreter){
+        reserved=[...this.entries.values()].find(item=>item.idle && item.record.language===block.language
+          && samePath(item.record.shell,shell) && item.interpreterTarget && samePath(item.interpreterTarget,interpreter.target)
+          && samePath(item.record.projectRoot,root)
+          && item.record.sessionId===sessionId && item.record.assistantId===assistantId);
+        if(reserved)reserved.idle=false;
+      }
+      const id=reserved?.record.id ?? randomUUID();
+      const logPath=path.join(folder,id+".log");
+      if(!reserved)await writeFile(logPath,"",{flag:"wx"});
+      if(this.closing)throw new Error("The desktop is closing.");
+      const processInstance=pty.spawn(shell,args,{name:"xterm-256color",cols:100,rows:24,cwd:directory,env,useConptyDll:process.platform==="win32"});
+      const record:TerminalRecord={id,projectRoot:root,sessionId,assistantId,cwd:directory,shell,pid:processInstance.pid,state:"running",createdAt:new Date().toISOString(),logPath,...(action?{actionId:action.id,command:action.command}:{}),
+        ...(block?{requestId:block.requestId,language:block.language}:{}),...(reserved?.record.logTruncated?{logTruncated:true}:{})};
+      let finish!:()=>void;
+      const exited=new Promise<void>(resolve=>{finish=resolve;});
+      const entry:TerminalEntry={record,process:processInstance,interpreterTarget:interpreter?.target,writes:Promise.resolve(),sequence:0,pendingBytes:0,idle:false,exited};
+      this.entries.set(id,entry);opened=true;this.opening.delete(pending);
+      const identity={terminalId:id,project_root:root,session_id:sessionId,assistant_id:assistantId,requestId:record.requestId};
+      const error=(reason:unknown)=>{entry.failure=String(reason);this.emit({type:"terminal.error",...identity,error:entry.failure});};
+      if(reserved){
+        const previous=reserved.record;
+        entry.writes=reserved.writes.then(async()=>{
+          if(await appendLog(logPath,"\r\n["+previous.language+" · exit "+previous.exitCode+"]\r\n"))record.logTruncated=true;
+        }).catch(error);
+      }
+      processInstance.onData(data=>{
+        if(record.state!=="running" || this.entries.get(id)!==entry)return;
+        entry.sequence++;const size=Buffer.byteLength(data);entry.pendingBytes+=size;
+        if(entry.pendingBytes>=2*LOG_REPLAY_BYTES)processInstance.pause();
+        entry.writes=entry.writes.then(async()=>{
+          if(await appendLog(logPath,data)){record.logTruncated=true;await atomicJson(logPath+".json",record);}
+        }).catch(error).finally(()=>{entry.pendingBytes-=size;if(entry.pendingBytes<LOG_REPLAY_BYTES && record.state==="running")processInstance.resume();});
+        this.emit({type:"terminal.data",...identity,data,sequence:entry.sequence});
+      });
+      processInstance.onExit(event=>{
+        if(record.state!=="running" || this.entries.get(id)!==entry)return;
+        record.state="exited";record.exitCode=event.exitCode;record.endedAt=new Date().toISOString();
+        entry.writes=entry.writes.then(async()=>{
+          try{await atomicJson(logPath+".json",record);}finally{if(temporary)await rm(temporary,{force:true});}
+          entry.idle=Boolean(block) && entry.failure===undefined;
+        }).catch(error);
+        finish();
+        this.emit({type:"terminal.exit",...identity,record:{...record}});
+      });
+      await atomicJson(logPath+".json",record).catch(reason=>{entry.failure=String(reason);throw reason;});
+      return {record:{...record},reused:Boolean(reserved)};
+    }finally{
+      try{
+        if(!opened){
+          if(reserved)reserved.idle=true;
+          if(temporary)await rm(temporary,{force:true});
+        }
+      }finally{this.opening.delete(pending);release();}
+    }
+  }
+  private check(record:TerminalRecord|undefined,root:string,sessionId:string,assistantId?:"aio",requestId?:unknown){
+    if(!record || !samePath(record.projectRoot,root) || record.sessionId!==sessionId || record.assistantId!==assistantId)throw new Error("Terminal belongs to a different conversation.");
+    if(record.requestId!==requestId)throw new Error("Terminal command changed. Refresh this terminal.");
+    return record;
+  }
+  private entry(id:string,root:string,sessionId:string,assistantId?:"aio",requestId?:unknown){
+    const item=this.entries.get(id);
+    this.check(item?.record,root,sessionId,assistantId,requestId);
+    return item!;
+  }
+  write(id:string,root:string,sessionId:string,data:string,assistantId?:"aio",requestId?:unknown){const item=this.entry(id,root,sessionId,assistantId,requestId);if(item.record.state!=="running")throw new Error("Terminal already exited.");item.process.write(data);}
+  resize(id:string,root:string,sessionId:string,cols:number,rows:number,assistantId?:"aio",requestId?:unknown){
+    const item=this.entries.get(id);
+    // The workbench also fits read-only history tabs, which have no live PTY.
+    this.check(item?.record ?? this.history.get(id),root,sessionId,assistantId,requestId);
+    if(item?.record.state!=="running")return;
+    try{item.process.resize(Math.max(2,Math.min(500,Math.floor(cols))),Math.max(2,Math.min(300,Math.floor(rows))));}catch(error){
+      // ConPTY can finish before node-pty delivers its exit event.
+      if(!(error instanceof Error && error.message==="Cannot resize a pty that has already exited"))throw error;
+    }
+  }
+  async read(id:string,root:string,sessionId:string,assistantId?:"aio",requestId?:unknown){
+    if(!this.entries.has(id)){
+      const record=this.check(this.history.get(id),root,sessionId,assistantId,requestId);
+      const tail=await readLogTail(path.join(store(root),"terminals",id+".log"));
+      return {record:{...record},...tail,truncated:tail.truncated || Boolean(record.logTruncated)};
+    }
+    const item=this.entry(id,root,sessionId,assistantId,requestId);const sequence=item.sequence;
+    let tail:{text:string;truncated:boolean}={text:"",truncated:false};
+    const read=item.writes.then(async()=>{tail=await readLogTail(item.record.logPath);});item.writes=read.catch(()=>{});await read;
+    return {record:{...item.record},sequence,...tail,truncated:tail.truncated || Boolean(item.record.logTruncated),
+      ...(item.failure!==undefined?{persistenceError:item.failure}:{})};
+  }
+  async close(id:string,root:string,sessionId:string,assistantId?:"aio",requestId?:unknown){
+    const item=this.entry(id,root,sessionId,assistantId,requestId);
+    if(item.record.state==="running"){
+      item.stopping??=this.stop(item).catch(error=>{item.stopping=undefined;throw error;});
+      await item.stopping;
+    }
+    await item.exited;
+    await item.writes;
+  }
+  private async stop(item:TerminalEntry){
+    if(process.platform==="win32")await runFile("taskkill",["/pid",String(item.record.pid),"/t","/f"],{windowsHide:true}).catch(()=>{if(item.record.state==="running")item.process.kill();});
+    else item.process.kill();
+  }
+  async closeAll(){
+    this.closing=true;
+    await Promise.all(this.opening);
+    const results=await Promise.allSettled([...this.entries.values()].map(({record})=>
+      this.close(record.id,record.projectRoot,record.sessionId,record.assistantId,record.requestId)));
+    for(const result of results)if(result.status==="rejected")throw result.reason;
+  }
 }
 export async function actions(root:string):Promise<ProjectAction[]>{return readJson(path.join(root,".reverie","project-actions.json"),[]);}
 export async function saveActions(root:string,value:ProjectAction[]):Promise<void>{if(!Array.isArray(value))throw new Error("Invalid project actions.");for(const action of value){if(!action.id || !action.name.trim() || !action.command.trim() || path.isAbsolute(action.cwd) || !within(root,path.resolve(root,action.cwd || ".")))throw new Error("Action needs a name, command and relative workspace directory.");if(!Array.isArray(action.envRefs) || action.envRefs.some(name=>!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))throw new Error("Store environment variable names, not secret values.");}await atomicJson(path.join(root,".reverie","project-actions.json"),value);}
@@ -105,8 +297,8 @@ export class RunJournal {
     if(restoredId && !/^[\w-]+$/.test(restoredId))throw new Error('Invalid restored task identity.');
     let branch="";try{branch=(await gitOutput(root,["branch","--show-current"])).trim();}catch{/* non-Git workspace */}
     const prior=restoredId ? await readJson<RunRecord|null>(path.join(store(root),'runs',`${restoredId}.json`),null) : null;
-    if(prior && (prior.projectRoot.toLowerCase()!==root.toLowerCase() || prior.sessionId!==sessionId || prior.state!=='queued'))throw new Error('Only the original durably queued task may resume.');
-    const record:RunRecord={id:restoredId || randomUUID(),projectRoot:root,sessionId,createdAt:prior?.createdAt || new Date().toISOString(),state:"queued",branch,model,input:redact(input)};
+    if(prior && (prior.projectRoot.toLowerCase()!==root.toLowerCase() || prior.sessionId!==sessionId || !['queued','running','paused','waiting_pause'].includes(prior.state)))throw new Error('Only the original native-queued task may resume.');
+    const record:RunRecord={id:restoredId || randomUUID(),projectRoot:root,sessionId,createdAt:prior?.createdAt || new Date().toISOString(),state:"queued",branch,model,input:redact(input),...(prior?.executionRoot?{executionRoot:prior.executionRoot}:{}),...(prior?.taskWorkspaceId?{taskWorkspaceId:prior.taskWorkspaceId}:{}),...(prior?.beforeRef?{beforeRef:prior.beforeRef}:{})};
     await atomicJson(this.file(record),record);this.active.set(record.id,{record,writes:Promise.resolve(),pendingBytes:0,dropped:{events:0,bytes:0}});return record;
   }
   async update(id:string,patch:Partial<RunRecord>){const item=this.active.get(id);if(!item)return;Object.assign(item.record,patch);item.writes=item.writes.then(()=>atomicJson(this.file(item.record),redact(item.record)));await item.writes;}

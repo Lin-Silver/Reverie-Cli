@@ -115,8 +115,17 @@ async function session(mode, security) {
   return item.id;
 }
 async function tool(sessionId, mode, args) {
-  const result = await request('runPrompt', {projectRoot: project, sessionId, mode, noIndex: true,
+  const eventStart = bridge.events.length;
+  const running = request('runPrompt', {projectRoot: project, sessionId, mode, noIndex: true,
     prompt: `${mode === 'writer' ? 'WRITER' : 'ATLAS'}:${JSON.stringify(args)}`}, 'prompt.result');
+  if (args.action === 'register_contract') {
+    const question = await until(() => bridge.events.slice(eventStart)
+      .map(item => item.event).find(event => event?.type === 'user.question'), 'Atlas explicit contract question');
+    assert.deepEqual(question.option_ids, ['confirm_contract', 'revise_contract', 'cancel']);
+    await request('resolveUserInput', {questionId: question.question_id, runId: question.run_id,
+      sessionId, selectedOptionId: 'confirm_contract'}, 'user.resolved');
+  }
+  const result = await running;
   assert.equal(result.result.success, true, JSON.stringify(result));
   const output = JSON.parse(result.result.output_text);
   assert(!JSON.stringify(result).includes('FIXTURE_SECRET'));
@@ -281,8 +290,10 @@ try {
   assert(catalog.tools.some(item => item.name === 'atlas_delivery_orchestrator'));
   assert(!(await request('listTools', {mode: 'reverie'}, 'tools')).tools.some(item => item.name === 'atlas_delivery_orchestrator'));
   let result = await tool(atlas, 'atlas', {action: 'bootstrap_delivery', objective: 'Native Atlas fixture',
-    success_criteria: ['Inspect retained evidence'], contract_confirmed: true});
+    success_criteria: ['Inspect retained evidence']});
   assert.equal(result.success, true);
+  result = await tool(atlas, 'atlas', {action: 'register_contract'});
+  assert.equal(result.data.state.contract_confirmed, true);
   result = await tool(atlas, 'atlas', {action: 'plan_slices', slice_titles: ['Real persisted fixture']});
   const slice = result.data.state.slices[0].slice_id;
   assert.equal((await tool(atlas, 'atlas', {action: 'assess_completion'})).data.ready, false);
@@ -398,8 +409,17 @@ try {
   assert.equal((await aio('getSession', {sessionId: 'aio-mainline'}, 'session')).session.metadata.assistant_id, 'aio');
   assert.equal((await request('getSession', {sessionId: 'aio-mainline'})).type, 'error');
   const observation = await aio('aioObserve', {}, 'aio.observation');
-  assert.equal(observation.available, false);
-  assert.equal(observation.status, 'native_observation_not_migrated');
+  assert.equal(observation.available, process.platform === 'win32');
+  if (process.platform === 'win32') {
+    assert(['observed', 'filtered'].includes(observation.status));
+    if (observation.status === 'observed') {
+      assert.equal(observation.observation.source, 'win32-foreground');
+      assert(observation.observation.event_id.startsWith('aio-observation-'));
+      assert.equal(typeof observation.observation.foreground.pid, 'number');
+    }
+  } else {
+    assert.equal(observation.status, 'unsupported_platform');
+  }
   pendingModel = undefined;
   const stale = judgment('stale-control', 'aio-hold');
   stale.catch(() => {});
@@ -428,7 +448,7 @@ try {
   await aio('aioControl', {changes: {paused: false}}, 'aio.state');
   assert.equal((await judgment('retired-proposal', 'aio-retired')).type, 'error');
   assert.equal((await aio('aioPendingTasks', {}, 'aio.tasks')).tasks.length, 0);
-  passed('AiO actual decisions use application scope, report unavailable observation, reject retired task modes and commit no stale or cancelled effects');
+  passed('AiO actual decisions use application scope, report platform observation capability, reject retired task modes and commit no stale or cancelled effects');
   const accepted = await judgment('decision-one');
   assert.equal(accepted.type, 'aio.decision');
   assert.equal(accepted.decision.tasks.length, 1);
@@ -501,7 +521,7 @@ try {
   passed('Retired mode fails explicitly');
   if (serverFailure) throw serverFailure;
   report = {status: 'passed', executable, sha256: crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex'),
-    root, checks, model_calls: modelCalls, model: 'loopback protocol fixture', limitations: ['Fixture model verifies native tool execution and persistence; real model workflow quality is unverified.', 'Native desktop observation/execution, foreground actions and prolonged AiO endurance are unverified.']};
+    root, checks, model_calls: modelCalls, model: 'loopback protocol fixture', limitations: ['Fixture model verifies native tool execution and persistence; real model workflow quality is unverified.', 'This suite checks observation capability; owned-window execution is checked separately by rust-aio-desktop-smoke.mjs. Prolonged AiO endurance remains unverified.']};
 } catch (error) {
   fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify({status: 'failed', checks, error: String(error)}, null, 2) + '\n');
   throw error;

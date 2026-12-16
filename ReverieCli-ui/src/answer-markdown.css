@@ -8,6 +8,16 @@
 .answer-markdown a > svg { display: inline-block; vertical-align: -.12em; margin-left: 3px; flex-shrink: 0; }
 .answer-markdown a:focus-visible, .answer-table-scroll:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; border-radius: 4px; }
 .answer-markdown img { max-width: 100%; height: auto; border-radius: 16px; }
+.answer-code-block { min-width: 0; margin: 16px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.answer-code-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; padding: 6px 8px; background: var(--surface); }
+.answer-code-language { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--font-small); }
+.answer-code-toolbar button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; padding: 4px 8px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font: inherit; cursor: pointer; }
+.answer-code-toolbar button:disabled { color: var(--muted); cursor: default; }
+.answer-code-toolbar button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.answer-markdown .answer-code-block > pre { margin: 0; border: 0; border-radius: 0; overflow-x: auto; }
+.answer-code-status, .answer-code-error { margin: 0; padding: 6px 10px; font-size: var(--font-small); overflow-wrap: anywhere; }
+.answer-code-status { color: var(--text-2); }
+.answer-code-error { color: var(--red); }
 .answer-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 22px 0 28px; padding: 0; }
 .answer-metric { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; min-height: 116px; padding: 18px 12px; text-align: center; border-radius: 18px; background: color-mix(in srgb, var(--text) 9%, var(--bg)); }
 .answer-metrics-has-long-values { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 700px; }

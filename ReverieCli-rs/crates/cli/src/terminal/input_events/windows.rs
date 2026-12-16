@@ -7,7 +7,7 @@ use std::{
 use termwiz::input::{InputEvent, InputParser, KeyCode as NativeKey, Modifiers};
 use windows_sys::Win32::System::Console::{
     ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
-    INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, SetConsoleMode,
+    ReadConsoleW, STD_INPUT_HANDLE, SetConsoleMode,
 };
 
 pub struct InputEvents {
@@ -19,10 +19,14 @@ pub struct InputEvents {
     surrogate: Option<u16>,
 }
 
+fn escape_deadline(text: &str) -> Option<Instant> {
+    text.ends_with('\x1b').then(Instant::now)
+}
+
 impl InputEvents {
     pub fn new() -> io::Result<Self> {
-        // VT input retains the paste markers as Unicode key records. Reading
-        // those records directly avoids a blocking stdin reader during shutdown.
+        // VT input exposes terminal sequences through ReadConsole, not low-level
+        // INPUT_RECORDs; keep the synchronous read guarded by the input count.
         let console = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         let mut saved_mode = 0;
         if unsafe { GetConsoleMode(console, &mut saved_mode) } == 0
@@ -59,43 +63,38 @@ impl InputEvents {
                 return Err(io::Error::last_os_error());
             }
             if count > 0 {
-                let mut records = [INPUT_RECORD::default(); 128];
+                let mut buffer = [0u16; 128];
                 let mut read = 0;
                 if unsafe {
-                    ReadConsoleInputW(
+                    ReadConsoleW(
                         self.console as _,
-                        records.as_mut_ptr(),
-                        count.min(128),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len() as u32,
                         &mut read,
+                        std::ptr::null(),
                     )
                 } == 0
                 {
                     return Err(io::Error::last_os_error());
                 }
-                for record in &records[..read as usize] {
-                    if record.EventType != KEY_EVENT as u16 {
-                        continue;
-                    }
-                    // KEY_EVENT selects this union member. Unicode is also
-                    // delivered on Alt-code release (including surrogate pairs).
-                    let key = unsafe { record.Event.KeyEvent };
-                    let unit = unsafe { key.uChar.UnicodeChar };
-                    if unit == 0 || (key.bKeyDown == 0 && key.wVirtualKeyCode != 18) {
-                        continue;
-                    }
+                let mut text = String::new();
+                for unit in &buffer[..read as usize] {
+                    let unit = *unit;
                     if (0xd800..=0xdbff).contains(&unit) {
-                        self.surrogate = Some(unit);
+                        if let Some(previous) = self.surrogate.replace(unit) {
+                            text.push_str(&String::from_utf16_lossy(&[previous]));
+                        }
                         continue;
                     }
-                    let text = if let Some(high) = self.surrogate.take() {
-                        String::from_utf16_lossy(&[high, unit])
+                    if let Some(high) = self.surrogate.take() {
+                        text.push_str(&String::from_utf16_lossy(&[high, unit]));
                     } else {
-                        String::from_utf16_lossy(&[unit])
-                    };
-                    for _ in 0..key.wRepeatCount.max(1) {
-                        self.escape = (text == "\x1b").then(Instant::now);
-                        self.parse(text.as_bytes(), true);
+                        text.push_str(&String::from_utf16_lossy(&[unit]));
                     }
+                }
+                if !text.is_empty() {
+                    self.escape = escape_deadline(&text);
+                    self.parse(text.as_bytes(), true);
                 }
             }
             if self
@@ -166,6 +165,36 @@ fn convert(event: InputEvent) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_chunks_with_idle(chunks: &[&str]) -> Vec<Event> {
+        let mut parser = InputParser::new();
+        let mut events = Vec::new();
+        for text in chunks {
+            events.extend(parser.parse_as_vec(text.as_bytes(), true));
+            if escape_deadline(text).is_some() {
+                events.extend(parser.parse_as_vec(&[], false));
+            }
+        }
+        events.into_iter().filter_map(convert).collect()
+    }
+
+    #[test]
+    fn vt_read_idle_delivers_escape_after_a_paste_in_the_same_console_batch() {
+        let events = read_chunks_with_idle(&["\x1b[20", "0~first0~中文😀\x1b[201~\x1b"]);
+        assert_eq!(
+            events,
+            [
+                Event::Paste("first0~中文😀".into()),
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+            ]
+        );
+    }
+
+    #[test]
+    fn vt_read_idle_does_not_finish_an_open_paste_or_strip_literal_escape_text() {
+        let events = read_chunks_with_idle(&["\x1b[200~start0~\x1b", "中文😀\x1b[201~"]);
+        assert_eq!(events, [Event::Paste("start0~\x1b中文😀".into())]);
+    }
 
     #[test]
     fn vt_paste_keeps_fragmented_boundaries_newlines_and_control_text_out_of_key_actions() {

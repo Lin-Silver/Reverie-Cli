@@ -1,9 +1,33 @@
 # Reverie CLI 3.0.0：Rust 内核重写、上下文引擎、扩展市场与完整产品交付计划
+
+**2026-12-12 新增 3.0.0 UI 必需范围：** Markdown 命令/脚本块 Copy + 三角形 Run，一次点击打开侧边用户终端并从回复所属项目根目录执行。用户已确认 Shell 及 Python/JavaScript 等脚本、优先复用同项目空闲终端，否则新建。以[GUI 唯一详细合同](gui-tui-completion-design-20261205.md#markdown-command-run)及[MD-RUN 新增验收](gui-tui-acceptance-20261205.md#markdown-command-run-acceptance)为准；当前仅登记需求、尚未实现或验收。
+
+> 文档导航修订（2026-12-12）：[主计划、专项合同与历史证据入口](README.md)统一说明各文档职责。下文旧‘当前’、接口数、原件路径和保留要求均属于各自日期；2026-12-11 部分原件已按单独授权退役。历史通过、授权和仍在运行的描述不能推定为今天状态；当前验收须绑定实际候选。官方 Cubism 已移除的决定优先于旧要求。
+
+**2026-12-13 基础版范围更新**　[九项首发重点与 Gamer 边界](gamer-basic-release-scope-20261213.md)优先于下文冲突表述。Gamer 完整运行时、四部作品、类型矩阵及配套独立导出留作后续目标，不阻塞 3.0.0。首发保留既有入口、数据兼容和权限回归，核验随包内容与许可。后台控制及其余适用验收要求不变。
+
+**2026-12-12 官方 Live2D/Cubism 范围修订：** 官方 Live2D/Cubism 已按用户决定从完整 3.0.0 移除（`REMOVED_BY_USER`），包括 Rust 内核/SDK/C ABI 接线、Native 渲染与运行库、官方插件、下载/导出、许可和发布验收。不再安排开发、分配负责人或把它列为发布阻塞；移除不等于验收通过。后台控制及其它适用要求保持。详见[当前范围修订](live2d-scope-removal-20261212.md)；下文旧快照及原始结果保留，冲突的历史要求以本修订为准。
+
+**2026-12-05 新增完整后台控制：** [Windows低占用后台电脑控制 BG0–BG8](background-computer-control-plan.md) 为完整Rust3.0新增必需范围，主交付为Reverie既有 `computer_*` 工具及SDK/TUI/Electron/电脑控制模式/AiO主角色。维护者桌面1正常交互，目标非活动桌面2完成原生与Electron的真实拖拽、快捷键、系统IME、模态等完整交互，宿主输入／焦点／指针／剪贴板／IME全过程不受自动化干扰；UIA设值、局部composition、移动窗口到另一桌面都不能替代。追加 `computer_create_desktop`（名称暂定）：AI 可请求创建 Windows 虚拟桌面，创建前可靠计数，桌面总数最多5个；计数≥5／超限／计数或创建不可靠时必须无副作用拒绝，不可切换宿主前台。先调查及难点原型，再选路线、内核策略、产品集成、全树资源实测与真实验收；不默认新增完整VM，重大系统依赖／资源／范围变化须凭具体证据询问。A/B/C及其余原产品、四档DPI、四平台、Context、Gamer 既有能力回归、7200秒和发行门槛全部保持，不用后台能力核销原项。当前完整能力未实现、未验收；用户已创建两个桌面，Shell/WTS身份读回见独立计划，既有设计继续作为调查起点。
+
+**当前执行约束（2026-12-04；UTC 2026-12-05）：** 当前 active Goal 要求先闭合 A，再推进 B／C 和完整验收；未经新的明确授权不推送、不发布。此约束优先于下文历史发布授权。UI 紧凑排版仍为必需范围；U0 首次测量因合成夹具 owner 映射错误失败，未取得有效截图，不能关闭 U0。A 桌面焦点门、主 union 同候选验收及 C2 编译失败分别记录，不用旧收据交叉认证，详见根 Plan.md（仅本地记录） 与 [UI 计划](ui-density-plan.md)。
+
+## 2026-12-04 完整发布实施入口（覆盖下文历史时效性状态）
+
+维护者已批准根 Plan.md（仅本地记录） 的完整八步路线：完成全部 Rust 产品、硬门槛和唯一四平台候选后，直接 main 推送、v3.0.0、Release 草稿复核及正式发布，不先发核心版。OpenCode/四客户端请求头/普通会话计次是额外批次，子智能体计次延期至首版之后，其余必需项不删减。冻结 Python 和独立 Reverie Engine 不在实施范围；旧“无推送/发布授权”或“暂停验收”保留作历史。
+
+**2026-12-04 UI 追加要求：** 完整 3.0.0 发布前完成更紧凑的字体与排版，参考 Zcode／Codex 方向；同步收紧按钮、输入框、导航／列表／菜单、Composer、设置及功能页尺寸与留白。保留正文可读性、字号偏好、主题、焦点和点击精度，不仅缩文字或整体缩放。按 [UI 紧凑排版计划](ui-density-plan.md) 的 U0–U5 实施，取得前后截图／尺寸／同屏条目数、窗口／主题／字号、四档真实 DPI、实际交互和最终 UI 实包证据。当前已规划未实施，纳入最终候选冻结前必需范围。
+
+本轮现状核对（工具 UTC 2026-12-05 04 时段）：AiO精确41路径已本地提交d3bfcd1；上一主native e14d37dd／UI eec05c61完成构建与17组剩余实际场景／独立读回，Stop记录数9且消息各一次；原生桌面focus未投递仍开放。审查后的OpenCode36路径已精确整合，三处union保留AiO owner与记录数修复，另2007项文件／缺失状态和输入保持；当前新主fmt／release Clippy／release workspace416 passed、3 ignored，release build／完整UI及实际SDK／HTTP／PTY／Electron仍待完成。Custom C0/C1为独立存储证据（C1 78 passed、2 ignored／34独立进程），C2真实core集成继续；ConPTY／深路径归档未整合。紧凑UI目前规划与只读测量准备，未实施。完整Context正式成绩、Gamer／许可、终端／DPI／四平台／7200秒和发行均开放，原失败不抹除。详见根入口和 [未验证清单](UNVERIFIED.md)。
+
+2026-12-04 UTC 05:22 当前执行状态覆盖后文旧快照：完整 A–D Goal active，main/04ad592，A 仍未验收或提交。38 路径 AiO 精确投影在三项原审查修复后，又由真实运行发现取消边界文案回归及手动控制事件缺失 assistant_id；取消修复在 attempt05 通过原生 280 项／3 ignored 与 release，但完整 UI suite 有一项原 15 秒超时，745 passed／1 skipped。原四项测试单独重跑通过且门槛不变。包含 owner 最小修复的新 attempt08 正以 attempt06 验证，完整 UI 采用单 worker；新候选 Electron 矩阵、物理副作用独立读回及依赖闭包提交均待完成。完整范围与下文验收门槛保持，不能用旧候选或局部通过替代。
 ### 完整恢复版，纳入纯 Python 2.5.5 重发与工程收整前置
+
+2026-12-03 当前实施入口为仓库根 Plan.md（仅本地记录），实际逐批记录见 [当日续接](continuation-20261203.md)。维护者允许已验证、依赖完整的相关本地提交，无推送／发布授权；完整目标与以下门槛保留。2026-12-04 UTC：原生 7989ff97 / UI 47d78c22d118a16d 的自动验收七组及执行阶段三路径均通过真实 Electron 与独立读回，24 个进程正常退出、输入/输出稳定各一次；存储基础层精确投影通过 239 项 workspace 测试、3 ignored 与构建/实际存储进程后已本地提交 04ad592；AiO 37 路径投影正在独立验证，A 的提交门继续开放。Custom Provider 与 checkpoint 后续按依赖实施，完整 Goal active；旧候选保留为历史。
 
 此前完整的 3.0 计划仍保存在本会话的计划卡片中，没有从仓库删除。上一版将 Rust 主计划压缩成了承接清单，遗漏了实施内容，不能作为完整替换版使用。
 
-本版恢复原计划的架构、功能迁移、Context Engine、市场与授权、GUI/TUI、Gamer、Live2D、性能验收和发布安排，并保留你之后确认的调整。项目收整和纯 Python 2.5.5 重发作为前置阶段，Rust 3.0 仍是本会话的主要目标。
+本版恢复原计划的架构、功能迁移、Context Engine、市场与授权、GUI/TUI、Gamer、性能验收和发布安排，并保留你之后确认的调整。项目收整和纯 Python 2.5.5 重发作为前置阶段，Rust 3.0 仍是本会话的主要目标。
 
 **当前状态：最终纯 Python 2.5.5 已重发并冻结完整归档。根据维护者 2026-11-23 的最新决定，仅保留 `main` 和 `Reverie-Cli-py` 两个分支，直接在 `main` 推进 Rust 3.0 重写。本地执行基本构建、针对性行为测试和运行检查；其余验收列入 [未验证清单](UNVERIFIED.md)，由 [云端 Agent 提示词](CLOUD_VALIDATION_PROMPT.md) 承接，不再作为开始 Rust 实施的阻塞。既有结果、原失败和完整产品范围保留，未验证项不改称通过。**
 
@@ -11,23 +35,93 @@
 
 维护者已确认实施本节，并授权重新开启 Goal。完整目标、功能矩阵、原有质量门槛和独立组件范围继续以下文为准；本节只确定后续顺序，不替换完整主计划。状态分为功能增量可用、核心正式发行、独立组件完成及完整验收完成。暂停新增长时间基准和扩展评分，保留构建、聚焦回归及实际运行检查；延期验收逐条同步到 `UNVERIFIED.md` 和 `CLOUD_VALIDATION_PROMPT.md`，不改称通过。
 
-接手基线：`main`，来源 `bc2c13bc1499a92767e5a11e6e6787686ca1bc95`；已有 Writer 终端源码、测试及文档改动尚未提交。Python 2.5.5 固定 `070fa25`；未跟踪的 Python 收尾资料保持独立，不混入 Rust 提交。2026-11-28 复核时 G 盘仅余约 407 MiB，构建应先检查容量与写权限，优先复用既有构建缓存，不清理无关文件。
+接手基线：仓库 main，续接前 HEAD 8dd27a831dc426d9395e9a6e1ead8ab64ee7b022；本批改动保持未提交，未获得本批提交、推送或发布授权。Python 2.5.5 固定 070fa25b07692c90c56a6b00a9a969ff2abb7804，未跟踪的 Python 收尾资料单独保留。使用已有 D 盘 Cargo target；不清理无关文件。
 
 | 增量 | 状态 | 实施与验收 |
 |---|---|---|
-| 1. Writer 与终端回归收尾 | 进行中 | 修复 connectors TUI 将光标移动直接剥离后丢失空格的等待逻辑；以渲染屏幕及新输出状态判断，保留原始流和敏感信息检查。复验默认取消、确认、信任、vault 和 OAuth 取消；Writer 覆盖引号路径、原文、提取哈希、绑定、并发及停止后无迟到写入。 |
-| 2. ModelScope 旧会话隔离 | 功能增量已实现并通过本机聚焦/真实进程验证；完整验收未完成 | 共享默认入口备份后固化缺快照旧会话，保留已有快照、消息、排序及导航。最终 AA91 内核通过 13 项聚焦测试、12 组/40 次 HTTP 烟测，覆盖跨项目、AiO、独立配置排除、旧 JSON、归档/删除、失败与幂等及重启路由；真实供应商和其他平台继续验收。 |
-| 3. 手动上下文管理与检查点恢复 | 功能增量已实现并通过本机聚焦/真实进程验证；完整验收未完成 | 六种既有动作及 canonical/别名接通，原文与受管理投影分离，完整工具批次和审批后执行；最终 AA91 内核通过 9 组/10 次 HTTP 及 13 组/27 次普通压缩请求。磁盘 rollback、真实模型与其他平台另验。 |
-| 4. 会话生命周期 | 功能增量已实现并通过 SDK/ConPTY；GUI 与完整验收继续核对 | fork/确认 rewind/完整归档/只读 export 接通，桌面传递修订；最终 AA91 内核通过 5 组 SDK/ConPTY，含 73 条原文、边界、取消、归档、Unicode 路径与重启。会话回退与磁盘检查点回滚分别处理，未提供的 GUI 导出不标完成。 |
-| 5. 附件与多模态续接 | 待实施 | 沿用 ComposerAttachment、runPrompt、resumePrompt 合约，贯通选取、持久化、真实 Provider payload、freshSession 与中断续接；不重复用户消息、不丢附件或配置，不支持输入明确报错。 |
-| 6. AiO 原生桌面闭环 | 待实施 | 先观察身份与窗口／树／截图，再接主角色决策和输入；复用占用锁、权限、焦点及 Esc／stop／cancel。验证观察→决策→输入→再观察、过期拒绝、互斥及停止后无延迟输入。 |
-| 7. 原定完整范围与发行 | 待实施 | 逐项核销第一方迁移；完成 Context Engine CPU／可选 GPU 和独立资源、四市场与手动来源及全部组件适配、Gamer 四个完整示范、原生 Cubism Live2D 与分发权材料、四平台实际包与正式发布守卫。沿用现有市场管理实现，独立 Reverie Engine 不在范围内。 |
+| 1. Writer 与终端回归收尾 | SDK/终端与凭据夹具已验证；GUI/正式包完整验收未完成 | 历史 59cc 内核 modes smoke 16 项/55 HTTP 退出 0；原 session 34846 正常退出。connectors scoped 权限复验通过，原受限 vault error 5 失败保留。本批队列恢复修复后已重打 ce7c1e39666c6dec 并验证包内纯附件/GUI 发送及停止；Writer/终端的当前最终包完整验收仍待做。 |
+| 2. ModelScope 旧会话隔离 | 功能已实现；当前树完整测试通过，外部模型/平台验收待做 | 沿用已确认的层级策略与备份/事务/幂等实现；之前最终 ModelScope SDK 实测为 13 项聚焦及 12 组/40 HTTP，真实供应商、其他平台与完整故障注入仍待验。 |
+| 3. 手动上下文管理与检查点恢复 | 功能已实现；本机回归通过，磁盘 rollback 未做 | 原始消息与受管理投影分开；该增量当时 workspace 302 passed/3 ignored，当前批次总回归 310 passed/3 ignored。磁盘 checkpoint rollback 另列并待实施；真实模型与完整平台恢复仍待验。 |
+| 4. 会话生命周期 | 核心实现和 workspace 测试通过；GUI 完整导出已完成本机验收，完整生命周期矩阵仍待做 | fork/确认 rewind/归档/export 已接入；会话回退不替代磁盘 rollback。GUI 导出使用 0c8710b3 内核与新 UI 851907f7dbfe8cba，普通/AiO 各 143 条消息、两种格式、原生目录选择/取消、伴随文件和 SQLite 不变通过，见 [导出验收](session-export-20261129.md)。旧 SDK/ConPTY 生命周期证据继续按实际内核区分。 |
+| 5. 附件与多模态续接 | 本批实现与 Windows 组合/包内恢复验收通过；完整多模态矩阵未完成 | 当前 0c8710b3 内核：附件 11 项/25 HTTP、MCP 媒体 5 项/21 HTTP；Electron picker/Composer/双根/重启组合 8 项通过，总计 5 HTTP，历史消息及两张图片摘要保持不变。候选 ce7c1e39666c6dec 的三进程纯附件恢复仅 1 次 HTTP/1 条用户消息且不复制会话。SQLite 来源记录绑定原始根和完整 marker，不保存媒体字节；原文件缺失或篡改继续拒绝。详见 [2026-11-29 记录](continuation-20261129.md)。 |
+| 6. AiO 原生桌面闭环 | 同一当前内核的 Windows 原生观察/主角色/输入/取消/重启检查通过；完整产品与长期验收未完成 | 0c8710b3 内核 AiO 7 项/37 次回环模型请求通过；Computer Use 23 项通过，含双内核互斥和取消 owner 后恢复。原前台失败与时间戳失败保留，不放宽安全或时间戳断言。Electron 完整主动调度、真实模型和 7200 秒稳定性等仍待验。 |
+| 7. 原定完整范围与发行 | 未完成 | 逐项核销第一方迁移；完成 Context Engine CPU/可选 GPU 和独立资源、四市场与首发组件、Gamer 既有能力回归、四平台原生实包及正式发布守卫。独立 Reverie Engine 不在本仓库范围。 |
+
+#### 本轮续接批次验收合同
+
+2026-11-29 本批实现与本机验收完成。只读文件系统与 SQLite 证据澄清：失败历史图片仍存在于上一 run 的隔离执行根，错误是把历史 marker 绑定到新 run 根。现已用 SQLite 不透明 source_id 记录原始根与完整 marker，并在 begin_run 同一事务保存；重启、fork/resume 与完整 SQLite backup 保留来源。没有新增媒体字节快照；原文件缺失、同长内容篡改或来源伪造仍拒绝，不回退到新根同名文件。此前“等待快照/当前根二选一”已不构成本批阻塞，原失败继续保留为历史。
+
+已完成顺序与检查：
+1. 跨独立执行根与重开来源回归先失败，原始证据为 original-root-red.log；修复后 3 条来源专项回归包含于 310 passed 的 workspace 结果。
+2. 可信 SQLite 来源映射验证 fork/resume、软删除及 backup 保留；未知/篡改来源、原文件缺失/同长篡改拒绝，旧 marker 保持兼容。
+3. Rust/Electron 回归及真实 Windows picker→Composer→Provider→SQLite→第二进程恢复组合通过；核对整体 passed、消息/会话身份、历史 payload 与请求次数。
+4. 同一来源重建候选并核对 asar/内核；包内三进程恢复、GUI、AiO 7 项及 Computer Use 23 项通过。原失败独立保存，完整 3.0 范围继续保留。
+
+本轮只推进上表第 5、6 项，不缩减 3.0 全部功能与质量门槛，也不把 Windows 候选包称作正式发行。依赖顺序为：Rust 附件来源解析与历史媒体物化 → Electron 排队恢复 → 真实 Windows Electron/Provider/SQLite 闭环 → 同一源码重建候选 → AiO 原生窗口闭环。
+
+- [x] **来源根一致。** project/reference/copy 与 execution/inline 分别从实际来源读取；新 marker 经 SQLite source_id 绑定首次来源，跨 run/进程继续使用原执行根。8 项组合检查验证原项目/执行根图片字节均正确，历史消息 payload/digest/ID/sequence 不变；未知或篡改来源、缺失/变更文件仍拒绝，旧 marker 兼容。
+- [x] **纯附件排队恢复。** 空字符串 prompt 加附件、原始 durable-request 身份与 raw_prompt 比较回归通过。重建候选三次真实进程启动验证：原会话恢复一次，仅 1 次 HTTP/1 条用户消息，完成后重启不重放；无 prompt、错误类型、无附件空请求仍拒绝。
+- [x] **桌面真实链路。** Windows 原生 picker→Composer→Rust→回环 Provider→SQLite 的外部 Unicode 图片、纯附件、fresh 配置/pins、双根同路径字节与跨执行根历史恢复通过。组合进程 PID 19776/7816，共 5 次 HTTP；恢复 completed，纯附件用户消息仅 1 条。
+- [x] **重建候选。** 当前 build ce7c1e39666c6dec，asar 内 107 个构建输入及单独的 build receipt 一致；release/暂存/包内内核 SHA-256 均为 0c8710b3d8e19843337d73dfbc3d1df6640a02f531673dba6acf2176028eff47。536 个源码摘要及 1.txt/2.txt 未漂移，689 个已暂存文件与包匹配；唯一打包占位排除是已核对的空 .gitkeep，Defender 缺文件和全资源未验边界保留。包内三进程恢复和 GUI 通过；后续产品源码改变须重建验收。
+- [x] **AiO 观察/行动闭环。** 当前 Rust 原生窗口观察→无工具判断→持久主角色→输入/读回/保存→重启通过；同批取消阻止后续写入，worker/Gamer 越权拒绝；独立双内核实测互斥。仅限本轮 Windows 受控夹具，不代替完整 AiO 产品/真实模型/长期稳定性。
+
+当前证据更新见 [2026-11-29 续接记录](continuation-20261129.md)：Rust workspace 310 passed/3 ignored，Electron 627 passed/1 skipped，fmt/Clippy/release/typecheck/build/Windows unpacked 打包通过；所有本批验收项已完成。此前按该批次关闭 Goal 不代表完整 3.0 完成；维护者要求后，完整产品 Goal 已重新开启并保持 active，只有下文完整范围与原验收门槛满足才关闭。旧 2026-11-28、7721 内核与 dc96f 候选结果继续标为历史，不能认证当前候选或完整 3.0。
+
+历史组合失败保留：`electron-attachments/case-9QcEkv/` 当时首阶段 6 项通过，恢复报历史媒体缺失；父脚本退出 1，整体 `report.json` 为 `passed:false`。旧 case-Rmhw7o 的首阶段 passed:true 不能作为整体通过。来源修复后的新证据为 sr-ea-retry/case-8rwxe2/report.json，整体 8 项通过；本轮更早的 source-root-electron-attachments/case-FohcaQ 在 renderer 初始化超时、未进入附件断言，原因未定，原日志和失败收据保留，未放宽超时或断言。
+
+case-9QcEkv 的历史只读 SQLite 审核确认完整性 ok，原会话与 run 各 1 条，用户消息只由 3 条增加为 4 条、原 prompt/附件字段保留，run 明确 failed；不改写此记录。新组合及包内三进程恢复分别提供当前来源成功路径的独立证据。
+
+聚焦验证使用 `cargo test --locked -p reverie-core` 中的附件物化用例、`ReverieCli-ui` 的 `electron/main-background-recovery.test.ts`、UI typecheck/build，以及 `scripts/verification/rust-electron-attachments-smoke.mjs` 的真实 Windows 运行。实施中若脚本/工作树状态与此合同不符，先检查实际调用链并更新合同，再继续；验证结果同步至 [本批续接记录](continuation-20261129.md) 与 [未验证清单](UNVERIFIED.md)。
+
+#### 后续开发规划与检查
+
+下列是本批之后的有序规划，不在本批完成声明内；每次先按当前源码重核缺口，涉及未确认的产品行为先询问维护者，再进入最小实现。继续保留下文完整矩阵和暂停新增长时间测评的决定。
+
+| 顺序 | 后续工作 | 完成检查 |
+|---|---|---|
+| 1 | 核销第一方迁移缺口：NVIDIA 图片/视频、ModelScope 视觉能力、磁盘 checkpoint rollback、GUI 导出及会话流程 | 先明确各入口真实能力与拒绝语义；对应 Rust/Electron 回归、实际 Provider/文件/SQLite 请求和重启检查，不能把上下文恢复当磁盘回滚。 |
+| 2 | 接通完整 Electron AiO 主动调度及真实模型行动链 | 真实观察→判断→主角色任务→受限行动→可见结果→取消/重启；逐项核对主动开关、worker/Gamer 权限、队列/桌面占用和持久化，回环夹具与真实模型结果分别报告。 |
+| 3 | 完成 Context Engine CPU/可选 GPU、项目记忆与独立资源 | 保留冻结题集、原质量/延迟门槛和资源许可；先做针对性真实加载、索引、取消和恢复，完整性能/质量评分按既定延期安排另验。 |
+| 4 | 四市场、首发扩展组件、普通 MCP 及适用的授权流程 | 检查真实安装/更新/原子激活/回退与权限；保留第三方来源与许可，不把目录发现当完整组件完成。 |
+| 5 | 四平台原生实包、四档真实 DPI、多屏及 7200 秒稳定性 | 按下文原门槛逐项取得环境与收据；未执行的长期/物理检查保留未验证，不能用本机短时夹具替代。 |
+| 6 | 正式安装包、完整资源与发行 | 核对候选来源/资产摘要、正式 workflow 和发布守卫；Defender 缺文件继续明确记录，不擅自恢复。获得发布授权后才精确提交/推送目标分支及发布，当前未执行。 |
 
 ModelScope 固化采用启用前有效默认及现有脱敏快照格式，保留标准模型 profile_id；每个数据库使用事务补齐 runtime_config、revision 和 configuration_versions，保留消息、updated_at、选择、未读及其余元数据。已有 runtime_config 即使无效也不静默覆盖。复用配置锁保护读取旧默认至写入新默认，补齐或备份失败不切默认；最终配置写失败如实报告已有结果，幂等重试不撤销已固化快照。验证 global 跨项目及 AiO、workspace 隔离、旧 JSON、archive／deleted、重复启用及失败路径，并用实际回环请求和重启核对路由。
 
-每个增量按检查→聚焦测试→最小实现→构建与实际运行→更新证据→提交推进。最终构建、PTY、SDK、Electron 暂存及包内验证须核对同一二进制 SHA-256；本机模型夹具不能替代真实厂商兼容性或质量验收。按既定授权仅提交相关改动并直接推送 `main`，不创建 PR；发布前复核远端、分支、来源及资产，不把候选构建当正式发布。只有完整交付及原门槛满足才将 Goal 标记完成。
+每个增量按检查→聚焦测试→最小实现→构建与实际运行→更新证据推进；提交/推送须有对应授权。最终构建、PTY、SDK、Electron 暂存及包内验证须核对同一二进制 SHA-256；本机模型夹具不能替代真实厂商兼容性或质量验收。获得 GitHub 发布授权后仅提交相关改动并直接推送目标分支（通常 main），不创建 PR；发布前复核远端、分支、来源及资产，不把候选构建当正式发布。中间批次只更新执行台账，不关闭完整产品 Goal；完整 3.0 只有下文全部交付及原门槛满足才称完成。
 
-本次实现、最终二进制身份、222 项 workspace 测试及真实进程结果见 [2026-11-28 续接记录](continuation-20261128.md)。原失败、包资源限制和 D 盘启动失败独立保留；以下完整矩阵及原验收门槛不变。
+#### 完整 Goal 续接（2026-11-29，当前执行）
+
+当前执行台账：`.runtime/rust-3.0/full-continuation-20261129/progress.md`。保留上述已验证附件／Electron／AiO 批次及其全部失败证据；GUI 导出、NVIDIA Electron、项目存储碰撞、Settings 指定状态和 Context exclude 监听已分别完成下列本机切片验证，继续后续完整验收，不因一个切片通过结束总 Goal。
+
+1. **GUI 导出（本机功能及原生验收通过）。** 完整持久历史的 Markdown／JSON 导出已接通，使用显式项目、会话和 AiO owner；主文件及核心事件伴随文件放入所选目录下新建的唯一子目录。Electron 658 passed/1 skipped、typecheck、core-types、build 及真实 Rust→Electron→Windows 原生目录选择→磁盘 7 项通过；143 条原文超出 UI 的 60 条分页，四种导出全部字节与核心相同，取消/错误不报成功，SQLite 原始行和草稿不变。稳定菜单截图已检查。新 UI build 851907f7dbfe8cba 尚未打新实包；旧 ce7c1e39666c6dec 不能认证新 UI，详见 [导出验收](session-export-20261129.md)。
+2. **NVIDIA 来源迁移（内核／终端／Electron 本机功能检查通过，完整验收未完成）。** 已接通命名来源、12 个 Python 目录及逐模型请求行为、脱敏快照、配置管理与来源限定刷新；release 内核 `1f2402e2` 的 HTTP 16 组／24 请求、NVIDIA ConPTY 5 组、ModelScope 12 组／40 请求及完整 TUI 19 组已有成功收据。workspace 333 passed／3 ignored、UI 660 passed／1 skipped 为此前保存结果，本轮未重跑这些套件。2026-11-30 实跑 `nv-electron-release/case-AKWCT7/report.json` 通过 6 组／3 HTTP：12 卡片、凭据脱敏、来源限定刷新且不激活、当前会话 MiniMax xhigh、显式工作区默认 high 后新会话继承、旧会话隔离和 SQLite 两条用户消息各一次；三张截图已检查。未改产品配置作用域：当前会话选择不能隐式改变新会话默认。隐藏 datalist、父 Git／磁盘不足及错误验收作用域的失败保留。仍需当前实包、真实服务、模型质量及完整 GUI 产品质量验收。详见 [NVIDIA 计划与证据](nvidia-migration-plan.md)。
+3. **磁盘检查点。** 保留 `checkpoint-recovery-plan.md` 的 R0–R6 合同及其“附件／AiO 批次提交后”前置。当前没有提交授权，先推进独立任务，不擅自提交或把上下文恢复称作磁盘恢复；进入该前置时再请维护者决定。
+4. **空间回收（三个路径已批准；debug 已不在）。** 维护者已批准项目内 `.runtime/rust-3.0/target/debug`（原盘点 1.60 GiB）、`ReverieCli-py/build/venv`（0.32 GiB）和 `ReverieCli-py/build/lib`（0.019 GiB）。历史只读预检见台账目录 `approved-cleanup-preflight.json`；此前助手的删除命令被自动审批以 `blocked by policy` 拒绝，没有成功执行删除。2026-11-30 读回确认 debug 已不存在，两个 Python 构建目录仍在；`.runtime`、当前台账和验收虚拟磁盘仍在。8,714,387,456 bytes 是先前 G 盘空闲快照；2026-11-30 02:28:55 -07:00 读回为 1,336,819,712 bytes，不能将差额归因为助手清理收益。不能扩展为整删 `.runtime`：保留用户输入、全部历史证据及其夹具／SQLite／媒体原文件、旧候选、虚拟磁盘及配置、参考树和 D 盘 target；只保留报告 JSON 不足以复验。`python-2.5.5-closeout/windows-clean-vm` 是指向 D 盘的 Junction，不递归清理其目标。`windows-final-active/vm-offline/acceptance.vmdk` 仍在，占 31,773,425,664 bytes，须连同 VMX/NVRAM 等保留。详细保留清单见 [runtime 保留说明](runtime-retention.md)。
+5. **项目存储目录碰撞（已实现并通过 Windows 本机内核／进程验收，完整 3.0 未完成）。** 归属明确的旧目录原地复用；碰撞的新项目使用原名前 102 字符加既有 16 位 workspace 路径摘要；原 workspace ID／旧名算法不变。父目录原生文件锁串行认领，sidecar、会话 SQLite／旧 JSON 和 Context root 共同核对；未知／混合／损坏归属拒绝，失败切换保留当前 kernel/config/store。13 项定向回归 RED→GREEN，Windows 超长配置原子写 RED→14 项 GREEN；fmt、locked Clippy、workspace 347 passed／3 ignored 和 release build 成功。新 release SHA-256 `78d9e9bc412ae3bdb2b552bd7136005583b52c448fdb74567390eafeb381e2b5` 的存储 7／7 HTTP、ModelScope 12／40、NVIDIA 16／24、附件 11／25、MCP 媒体 5／21、NVIDIA ConPTY 5 组及完整 TUI 19 组均有通过收据；另行执行的 OAuth／LSP／MCP 原生 Cargo ignored 夹具分别 11／8／3 组通过，不能等同 release 或外部服务验收。未改冻结 Python，原始失败保留；ModelScope 夹具碰撞及 TUI SQLite 长路径已定因修正，未放宽断言。新内核搭配 UI dist `50f7524d703858d3` 的真实 Electron 原生复验 `long-path-final/electron-nvidia/case-t63RfR/report.json` 已实跑通过 6 组／3 HTTP，三张截图已检查；旧 Electron 收据仍只认证旧内核。新实包与剩余产品矩阵继续待验；该次运行的 Settings 顶部 AiOPanel 未样式化问题已在后续第 6 项单独修复复验。命令、身份和证据见 [存储碰撞计划](storage-collision-plan.md)。
+
+6. **Settings 顶部布局（本机指定状态修复复验通过）。** 将 AiO 与配置范围移入现有 Settings 滚动区并匹配主题控件；旧 UI 布局 RED 保留。UI 全套 660 passed／1 skipped、typecheck、build exit 0，新 UI build `6503e6050b932035`；同 release `78d9e9bc` 的最终 Electron `settings-layout-20261130/settled/case-inEbC3/report.json` 通过 7 组／3 HTTP。默认及 1100×760 窗口等待动画结束后四边不溢出，36／30 px 点击高度与固定导航受测，两张布局截图已检查；现有 NVIDIA 凭据／推理／scope／旧会话／SQLite 检查保持通过。未重跑 Rust 套件，未重建实包，全部主题与 AiO 长内容状态未验；不是完整 GUI 产品签核。详见 [Settings 布局计划](settings-layout-plan.md)。
+
+7. **Context exclude 原生监听（Windows 本机切片通过）。** 仅修改 `.git/info/exclude` 即可更新结构索引；Windows 改用单工作区根递归监听，避免 Git／源码子目录句柄阻止父目录重命名，其他平台保持原生布局并补齐必要的 Git 元数据目录。先保存 exclude 超时及 `.git`／嵌套仓库目录重命名 Access denied 的 RED，再通过两项原生 watcher 回归、fmt、locked Clippy、workspace 349 passed／3 ignored／0 failed 和 release build。最终 EXE SHA-256 `7bd1fd0912f8bb00a16680aafa1e3009e6ba1eea3b93ad43e5d11f605b2548bb` 的真实 SDK `final-sdk-anchored/case-F4r5A3/report.json` 通过 19 组，覆盖元数据父目录生命周期、嵌套规则、噪声过滤、暂停／真实重启／追赶、普通源码和 `.gitignore`；关闭后 SQLite 完整性与文件集合均受测。首次最终 SDK 的无锚定根规则导致 SQLite 预期错误，已用同 EXE 探针定因后仅将根夹具改为 `/source.md`，原断言和失败保留。后续同内核 Electron 通过 7 组／3 HTTP；独立 Windows 解包 build `6a4b0f98dee27e36` 通过包内 GUI 4 组及附件恢复 3 组／3 进程（1 HTTP／1 user turn／1 原会话），截图已检查。运行后读回 545 个源码摘要、输入、109 payload、689 暂存资源及三处内核均一致，详见证据根 `desktop-package-readback.json`。未重跑既有编译或长期测评；完整资源、正式安装器、真实厂商／模型质量、四平台、网络文件系统、事件溢出／并发、语义质量及完整 Context 继续开放，详见 [exclude 监听计划](context-ignore-watch-plan.md)。
+
+8. **Context linked worktree（自研实现及 Windows 本机定向验收通过）。** 维护者选择自研，现由 Reverie 解析 gitfile／commondir，保留锁定 ignore 0.4.25、非 Git 工作区行为和原有规则匹配；不 vendor／升级依赖。扫描四项 RED、外部 watcher 超时和 Windows 重叠句柄重命名 os error 5 均保留；最终四项 watcher、fmt、locked Clippy、workspace 369 passed／3 ignored／0 failed 及 release build exit 0。新 EXE `abf530d910fe036f06d3a8dbc4e6a8386bf68705206057164600c248f8f6bba5` 的真实 Git orphan／separate 工作树 SDK 15 组及普通／嵌套仓库 SDK 19 组均 driver exit 0：元数据切换、旧根／Git 噪声零自动周期、info 重建、暂停／实际重启／显式恢复及两库精确文件集合受测。首次 SDK 的隐藏 gitfile EPERM 经无 watcher 副本复现，仅修 verifier 打开方式；原失败与诊断保留。1162 项基线及独立读回见证据根 `context-linked-worktree-20261130/final-readback.json`。详见 [续接计划](context-linked-worktree-plan.md) 和 UNVERIFIED 75；总 Goal active，其他平台、网络文件系统、溢出／完整并发、语义质量及新实包仍未验。
+
+9. **失败卸载语义资源的租约保留（Windows 本机切片通过）。** 取消、其他 owner 占用和 active.json 写入失败不再提前丢弃原模型对象／共享租约；选择记录提交成功后才释放当前对象，独占或写入失败恢复原租约。三项原生回归 RED→GREEN，旧 7bd1fd09 实际 SDK 也复现写入拒绝后丢租约。fmt、locked workspace/all-targets Clippy、完整 core 315 passed／3 ignored／0 failed 和 release build exit 0；workspace 仍因第 8 项的两项 gitfile RED exit 101，不能称全绿。新 EXE SHA-256 `489b6a9c5576fc6d97be965f949cc5abcc0402980ea49b5fdfcf4663ff0a86e2` 的真实 SDK 5 组通过，4 个进程正常关闭，记录、目录、锁及解除故障后重试受测；825 项源码／脚本／输入摘要前后不变。微小 manifest 只用于 OS 租约，未加载真实模型；完整生命周期故障、四平台、新内核 Electron／实包和其他原始门槛继续开放。详见 [租约修复计划](semantic-removal-cancel-plan.md)、UNVERIFIED 76 及证据根 `semantic-removal-cancel-20261130/verification-readback.json`；总 Goal active。
+
+10. **语义资源删除失败后的显式恢复（Windows 本机切片通过）。** 已按维护者确认的方案持久保存原 digest 与待清理目录；停用已提交后遇到重命名、部分删除或最终清账写入失败，重启只展示“等待重试删除”，用户确认后按当前 revision 重试。取消／旧 revision／租约占用不改变原记录和文件，路径穿越、链接和双目录歧义拒绝，未知旧残留不自动认领。原生与 UI RED 保留；完整 core 323 passed／3 ignored、fmt／locked Clippy／release 及 UI typecheck／core-types／build exit 0，UI 独立全套 662 passed／1 skipped。首轮 UI 10 failed／652 passed／1 skipped 和未处理拒绝保留，原因尚未定。workspace 仍仅第 8 项两项 gitfile RED（exit 101）。新 EXE SHA-256 `437fd00e812c922e8856e0ad0f55fa0a9f12f9b55619c7c2dda933bb27b561f7` 的真实 SDK 11 检查和 production UI `62ead7d83166fc31` 的两次 Electron 原生取消／确认重试均通过，截图已检查；随后同一 release 的 Windows ConPTY 两次终端启动通过 5 项检查，覆盖状态展示、默认取消后全字节不变与新状态响应、再次启动显式确认、终端显示空记录和 revision 7→8 后正常退出；0 模型请求／消息／task run，SQLite 完整性 ok。终端证据见同根 `tui-final/case-cJ0bwl/report.json` 与独立 `tui-verification-readback.json`，原失败及中间结果保留。每次接受的删除或重试仅递增一次 revision。完整并发／真实模型／四平台／新实包和原 47／50 门槛保持开放；详见 [恢复计划与证据](semantic-removal-recovery-plan.md)、UNVERIFIED 77 和证据根 `semantic-removal-recovery-20261130/verification-readback.json`。完整 Goal active，未清理、暂存、提交、推送或发布。
+
+第 10 项补充（2026-11-30）：同一 `437fd00e` release 另通过真实 E5／BGE CPU 推理与映射 ORT DLL 的 6 项 SDK 恢复检查。三次顺序进程正常退出；首次卸载保留映射运行库并递增至 revision 8，重启只展示，原生 DLL 无删除共享句柄使显式清理失败后保留原 digest／quarantine 于 revision 9；再次重启仍不自动删，旧 revision 拒绝，显式重试清账至 10。基础检索持续可用，三库完整性 ok，0 模型 HTTP／消息／task run，原会话、全部模型字节／硬链接计数及产品／输入摘要不变。证据 `semantic-runtime-removal-20261130/case-pPZ6Rh/report.json`，首轮数据库表名误用的 harness 失败独立保留；详见恢复计划 Task 5。这里只新增该本机真实运行库链路，不核销完整并发／故障、模型质量、四平台或新实包，不重复既有构建或暂停的长期测评，总 Goal active。
+
+11. **扩展损坏后的回退及冷启动恢复（Windows 定向产品进程已验证，完整 driver 退出仍有限制）。** 回退验证选中的健康 previous，保留损坏 current；只读技能状态显示 Plugin 诊断并保留管理入口，真实任务仍在消息／task 写入和模型请求前严格拒绝损坏内容。原生七项、完整 core 326 passed／3 ignored、fmt／locked Clippy／release build 通过；workspace 仍为第 8 项两项 Context RED。新 EXE `0990e6c0c11f97539d4282b0d4df8f42aaa4260ca8bd836cec52108eddf02563` 的真实 SDK 七组／三个正常进程通过；同 EXE 与 production UI `62ead7d83166fc31` 的三个 Electron、三个实际 ConPTY 产品流程及各自退出通过，取消全字节不变、精确 profile 同意与确认分开、revision 6→7／Hooks off、损坏目标拒绝及重启受测，截图已检查。原父 Node driver 因 ConPTY worker 挂起而被定向停止，最终收据 **-1**；最小真实探针确认退出策略修正后 exit 0 且无残留，但未重跑六个已完成流程，修正后完整 driver 正常退出仍待最终集成验收。SDK 首轮 SQLite 长路径及原始产品 RED 保留；产品／输入／UI／EXE 身份及 SQLite 独立读回见 `plugin-rollback-recovery-20261130/startup-verification-readback.json`。详见 [回退恢复计划](plugin-rollback-recovery-plan.md) 和 UNVERIFIED 29／30／78；完整扩展、实包、四平台及总 Goal 保持开放。
+
+第 11 项补充（2026-11-30）：第 12 项最终 `1b367145` 内核已完整重跑回退 SDK 七组及三个 Electron／三个 ConPTY，五个回退截图已检查，父 driver exit 0。补齐的是新候选的完整退出证据；原 `0990e6c0` 的 -1 收据保留，完整扩展和四平台门槛仍开放。
+
+12. **扩展提交前取消（Windows 本机定向验收通过）。** 将 CancellationToken 传入九个实际写入口，写锁等待可取消；同一锁覆盖新版本发布与激活记录提交，提交前失败只撤回本次新目录。另用原生 Windows 无删除共享读句柄复现 atomic_json 替换重试忽略取消的问题，现每次 persist 前检查取消，成功提交立即返回，原同步接口兼容。旧 EXE／原生和 mutation RED 全保留；fmt、locked Clippy、workspace 375 passed／3 ignored／0 failed、release build exit 0。最终 EXE SHA-256 `1b3671456f54f89a3794f6d6df16eb94d5d737bb7ab95d54396ca50a9b21fd89` 的五个完整 runtime driver 均 exit 0：九入口等锁取消、重试、重启及双 SDK revision 竞争共 19 检查，替换重试中取消 4 检查，回退 SDK 7 检查，取消 Electron／ConPTY 各两次和回退各三次。取消在占用解除前结束，记录／历史版本不变；正常重试只提交一次，完成后 stop=false。最终十张截图已检查；GUI 仍直接显示原底层取消／拒绝英文错误，文案质量单独继续。1166 项构建基线与输入、EXE、SQLite、空暂存、无候选残留及空间由 `plugin-cancellation-20261130/final-readback.json` 核对，限定范围作者自审见同根 author-review.md。详见 [取消计划](plugin-cancellation-plan.md) 和 UNVERIFIED 79；完整 29／30 矩阵、四平台、新实包及总 Goal 继续开放。两个已批准 Python 构建目录的删除再次被自动审批以 blocked by policy 拒绝，命令未启动、文件未删除；未绕过拒绝，未暂存／提交／推送／发布。
+
+本次实现、最终二进制身份、302 项 workspace 测试、专用 MCP/OAuth/LSP 夹具及真实进程结果见 [2026-11-28 续接记录](continuation-20261128.md)。原失败、包资源限制和 D 盘启动失败独立保留；以下完整矩阵及原验收门槛不变。
+
+13. **扩展取消状态本地化（Windows 本机 UI 切片已验证）。** `PluginsView` 只将十二种完整已知取消诊断及已观测到的 Electron `core:request` 包装映射为本地化状态；原始诊断仍可展开查看，未知／附加清理失败继续作为错误。`cancelled=true` 或点击停止后，操作在 Promise 结束前仍展示 pending。聚焦测试 38 passed，UI 全套 694 passed／1 skipped，typecheck、core types、build exit 0；build `d102104db62cea83` 有 >500 kB chunk 警告。既有 release `1b367145…` 的真实 Windows runtime report 通过两次 Electron 与两次 ConPTY，四个阶段 exit 0，检查停止／重试／重启；8 个 SQLite 完整性均为 `ok`，截图已查看。1166 项源码基线无缺失，1.txt／2.txt 不变。首个 core-types 默认 G 盘 target 调用 ENOENT 后改用已有 D 盘 target 通过；一次 surfaces smoke 参数准备和一次测试日志路径错误均保留原收据并已纠正。独立读回 `plugin-cancellation-ui-20261130/final-readback.json`。本切片未重打 Electron 实包，不签核完整扩展、全平台或完整 GUI 质量；总 Goal 继续 active。
+14. **扩展失败摘要本地化与可访问诊断（Windows 生产 Electron 已验证）。** 未完成取消、拒绝及其他插件失败保留 `alert`，只播报中文／英文本地化摘要；完整内核诊断置于默认折叠且可展开的技术详情。失败与未知取消不会被误降为状态；取消正常完成仍沿用第 13 项状态呈现。完整 UI 696 passed／1 skipped，1311 翻译、86 模板 typecheck，core-types 一致性和限定 `git diff --check` 通过。当前 UI/Electron 在新目录构建，build ID `5658320504049cda`，未覆盖原 `dist`；release SHA-256 `5b6beab8d2c13adc103580d3c2c854007f63352a2d6752e10781e2ea23cdce4a`。四个真实 Electron 阶段（zh-CN/en-US 的拒绝／原生重试／锁占用取消和冷启动）均正常退出；SQLite 完整性通过、消息及 task_runs 零行、窄窗无横向溢出，八张截图已检查。结果见 `.runtime/rust-3.0/plugin-errors-ui-20261130/runtime-short-sqlite2/case-tRX0EK/report.json`，任务记录见 `plugin-cancellation-ui-plan.md`。这是插件 UI 错误反馈切片，不表示扩展 29／30 完整矩阵、实包或 3.0 GUI 全面质量已完成；总 Goal 保持 active。
 
 ### 此前实施顺序（2026-11-27）
 
@@ -111,9 +205,9 @@ Windows 独立浏览器仍有路径相关的发行限制。D 盘解包目录的�
 - 现有全部第一方功能、命令、模式、工具、会话、记忆及任务行为的迁移。
 - 更强的本地 Context Engine，包含结构索引、基础检索、向量召回、混合融合及神经重排。
 - 滚动式终端，以及完整的桌面与终端管理流程。
-- 四个内置市场、手动来源、通用扩展组件和公开 MCP Connector 授权。
-- 普通完整 2D、2.5D 游戏和 3D 小游戏的 Gamer 制作闭环。
-- 独立官方 Live2D 插件，使用原生 Cubism 渲染。
+- 四个内置市场、手动来源、通用扩展组件和普通 MCP。Connector/F 及相关 UI 沿用已确认的延期，相关设计保留供后续实施。
+- 保留 Gamer 既有入口与权限，验证项目、数据和存档兼容，如实说明功能限制。完整制作闭环见后续目标 §2.6。
+- 官方 Live2D/Cubism 已按用户决定移出范围，见本计划顶部修订。
 - 四平台真实构建、原生包验证、旧数据接续和正式 GitHub 交付。
 
 第一方内核与终端运行不依赖 Python。Blender、Ren’Py、ComfyUI、第三方 Skills/MCP 等外部生态使用其自身运行时，由扩展管理器管理依赖与状态。
@@ -222,7 +316,7 @@ Windows 独立浏览器仍有路径相关的发行限制。D 盘解包目录的�
 | Context Engine | 扫描、解析、符号、引用、依赖、历史、文档/小说/资源索引、基础检索、语义推理、融合、重排和上下文预算 |
 | 平台能力 | 文件、进程、命令、浏览器、Computer Use、多模态资源、系统凭据及平台适配 |
 | 终端 | 滚动对话、输入编辑、流式输出、命令、询问、审批、管理面板及终端状态恢复 |
-| 游戏运行时 | 场景、预制体、游戏逻辑、渲染、输入、音频、动画、UI、存档、验证和独立导出 |
+| 游戏运行时（后续目标） | 场景、预制体、游戏逻辑、渲染、输入、音频、动画、UI、存档、验证和独立导出 |
 
 Electron 连接支持多会话的常驻 Rust 内核，终端直接调用同一内核库。项目索引、Provider 客户端和后台资源在明确归属下共享；会话模型、规则、任务和权限保持独立。
 
@@ -261,7 +355,7 @@ Rust 协议类型成为前端类型生成的权威来源。市场、授权、Hoo
 | Atlas | 现有研究、资料组织、检索、工具和任务链路 |
 | Writer/WStyle | 长文原文、章节状态、连续性、风格卡、规划、审稿、提取、恢复及完成验证 |
 | AiO | 独立会话配置、四路执行、持久任务、长期记忆、更正/删除、暂停、停止和恢复 |
-| Gamer 编排 | 需求、范围、系统、资产、任务、项目生成、运行验证和导出管理 |
+| Gamer 完整编排（后续目标） | 需求、范围、系统、资产、任务、项目生成、运行验证和导出管理 |
 | Provider 与模型 | 现有 Provider、模型目录、账户/API Key、环境变量、模型选择、辅助调用和失败处理 |
 | 文件与命令 | 读写、搜索、编辑、补丁、工作区边界、命令执行、结果及 Git 集成 |
 | 浏览器与 Computer Use | 原生能力、页面和窗口观察、输入、图像坐标、取消、错误及实际效果验证 |
@@ -330,7 +424,9 @@ Rust 协议类型成为前端类型生成的权威来源。市场、授权、Hoo
 
 通用 INT8 和四平台加载仍需真实验证。不能将仅针对 AVX-512 的资源当作 AMD 与 ARM 通用基线，也不能把资源下载成功当作查询能力验收。
 
-### 2.6 Gamer 与 Live2D 的完整组件内容
+### 2.6 Gamer 的完整组件内容（后续目标）
+
+本节保留完整制作能力的验收设计，尚未验收。依据[基础版范围决定](gamer-basic-release-scope-20261213.md)，不要求首发完成本节。首发仍要验证已有行为、数据兼容、权限和实际随包组件。
 
 Gamer 保留普通完整 2D、2.5D 游戏和 3D 小游戏范围，使用成熟 Rust 游戏库。保留现有场景、预制体、项目和数据格式，补齐需求到独立导出的制作闭环。
 
@@ -345,23 +441,13 @@ Gamer 保留普通完整 2D、2.5D 游戏和 3D 小游戏范围，使用成熟 R
 | 3D 竞技小游戏 | 控制、战斗、敌人/回合、胜负、音效、设置及进度 |
 | Galgame | 分支、结局、角色演出、回看、快进、设置及存读档 |
 
-四个作品各约 10–30 分钟，能够从开始运行到结局，并在具备必要依赖的目标系统独立运行。Galgame 本身必须完整，Live2D 是可选演出组件。
+四个作品各约 10–30 分钟，能够从开始运行到结局，并在具备必要依赖的目标系统独立运行。Galgame 本身必须完整，角色演出与通关独立于官方 Live2D/Cubism。
 
 重新核对现有 23 个类型和三种维度，冻结完整适用矩阵。适用组合必须有配置、系统、运行和导出证据，不能在验收失败后改为不适用。
 
 3A 路线保留为后续决策：Unity/UE MCP＋Skills，或 Reverie Engine＋RAT/RATS＋Skills 插件路线。本次不实施该路线。
 
-**Live2D 独立官方插件：**
-
-- 插件可选安装，安装后的渲染必须使用原生 Cubism。
-- Rust 控制入口负责配置、资源检查和工具调用。
-- 通过版本化 C ABI 对接运行时，使用明确数据和句柄。
-- 附带经许可核实的最小 Cubism Native 运行库。
-- 下载入口显示“下载即同意”及条款链接。
-- 真实验证 `.model3.json` / `.moc3`、绘制、遮罩、动作、表情、物理、视线和口型。
-- 导出只包含必要运行库、资产和许可声明。
-- 官方样例只用于许可允许的测试，默认不随插件或作品分发；占位模型不能通过验收。
-- 先开发与测试，正式分发等待适用许可。下载同意不能替代发布授权。
+官方 Live2D/Cubism 原实施段已按用户决定撤销；Rust 控制入口、C ABI、Native 运行库、渲染及许可/导出均不再安排实施或验收。历史设计与移除证据不作为发布前置。
 
 ## 三、扩展市场、授权、能力合并与 GUI/TUI
 
@@ -535,7 +621,7 @@ Rust 浏览器控制接口绑定项目、会话、运行、profile、宿主代�
 
 阶段 0 给出原始样本和 Amdahl 下界。保留成本超过整体 50% 时，仅优化其他部分无法使整体减半。
 
-**启动、完整结构索引、基础检索的中位数与 p95 均须≤主基线的 50%。** 诊断小段不另设减半门槛。整体不可达时保持未通过，提出明确定义的替代口径由你决定。
+**启动、完整结构索引、基础检索的中位数与 p95 均须≤主基线的 50%。** 诊断小段不另设减半门槛。整体不可达时保持未通过，提出明确定义的替代口径由你决定。基础检索以冻结的 16 条 basic 题按固定顺序组成的完整批次为判定单位；冷启动与预热分别采集 30 个完整批次，分别计算批次总耗时的中位数与 p95，再与主基线相应指标比较。逐题耗时保留作诊断，不单独决定该项门槛。
 
 ### 4.3 质量、语义延迟与轻量门槛
 
@@ -549,6 +635,12 @@ Rust 浏览器控制接口绑定项目、会话、运行、profile、宿主代�
 - GPU 关闭、单查询并发、`N=16` 重排候选，预热完整语义链 CPU p95≤2 秒。
 - 固定输入长度、线程和缓存策略；模型预热、缓存命中和实际推理分别报告。
 - Windows 本机承担性能硬门槛，其他三平台做原生、功能、兼容验收并报告性能。
+
+#### 2026-12-01 Rust Context Engine 实际采集（正式验收仍未验证）
+
+与当前未提交 Rust 输入绑定的 release（SHA-256 `8e91eb64cda5d71c131715b89964a589b4df64d6ba527afb5bd5e619041e3242`）完成 48 题 × 30 次真实检索，共 1,440 个唯一调用，另有 16 次预热；冻结质量没有正式通过结论。正式运行前冻结语料由最初核验的 1,588 个文件、42,841,997 字节变为 1,587 个文件、42,773,226 字节，缺失 Markdown 的路径、SHA-256、隔离事件和索引影响见报告的 `corpus-quarantine-impact.json`。共享评分器初次评分时因 `raw_lines` 末尾换行与 Rust `join(LF)` 保留尾空行的适配差异拒绝 270 条记录；维护者随后同意仅用现存 `numbered_lines` 规则作诊断重算：对 300 个差异片段逐一核对冻结源文件 SHA-256 和精确行范围，再把已核实的末尾空源行带入诊断投影并调用未修改的 scorer；1,440 条采集记录全部评分，48 题均完整。诊断 Recall basic/hard 为 50.0000% / 27.3438%、nDCG@10 为 0.4630 / 0.2346；由于采集前冻结语料已缺少 1 个文件，仍不是冻结正式分数；至少 94/130 条 required 证据在全部 30 次中未进入 top-10，损失阶段未确定。
+
+基础完整 16 题批次冷态与预热态分别测 30 批；相对 Python JSON 基线的 median/p95 比率分别为 0.3159/0.3068、0.3605/0.3589，但扫描集合差异、预热批次并行 CPU 负载及未控制 OS 文件系统缓存使严格可比性仍未验证。完整语义链在外部 CPU 负载下预热 N=16 的 p95 为 4,534.7536 ms，高于 2,000 ms；受控空闲机 p95 仍未验证。上述结果只作为阶段证据，完整复核入口见 `C:/Users/Raiden/.codex/worktrees/reverie-rust-3-0/Reverie-Cli/.runtime/rust-3.0/context-quality-assist-20261201-021100/README.md`。
 
 轻量三项不得退于最终纯 Python 2.5.5：
 
@@ -599,7 +691,7 @@ Windows 的窗口命中与遮挡检测也必须使用屏幕物理像素。调用
 
 同一候选包执行单次连续 7,200 秒 AiO 四路稳定性验收，八小时仅额外观察。替身只证明对应协议行为，不能替代真实服务及模型能力结果。
 
-Gamer 仍属于 3.0.0，运行时、四作品、类型矩阵和导出独立计验收。其延迟不阻塞内核、终端、桌面及市场的核心发布，状态明确标待完成。
+基础版 3.0.0 验证 Gamer 已有入口、项目与数据兼容、权限限制及实际交付内容。完整运行时、四作品、类型矩阵及其导出独立跟踪，不阻塞首发。
 
 后续组件记录产品归属、来源提交、构建身份及兼容契约，不移动产品标签，不拆分产品版本。全部必需组件通过后，才能称整个 3.0.0 全部完成。
 
@@ -616,10 +708,10 @@ Gamer 仍属于 3.0.0，运行时、四作品、类型矩阵和导出独立计�
 | 2：Context Engine | 结构、基础、语义、预算、修订、一致性及性能质量门槛通过 |
 | 3：模式与平台 | 全模式、编辑、命令、浏览器、Computer Use、Writer、AiO、恢复取消通过 |
 | 4：生态与界面 | 四市场、手动来源、完整组件、OAuth、更新回退、GUI/TUI、询问换行通过 |
-| 独立组件 | 契约冻结后完成 Gamer、Live2D、作品、类型、模型、导出及许可验收 |
+| Gamer 后续目标 | 按 §2.6 单独验收完整组件、作品、类型、模型、导出及许可，不影响基础版首发 |
 | 5：核心候选 | 四平台真实构建、实际包、数据接续、DPI、硬门槛及两小时稳定性通过 |
 | 6：主线交付 | 已验收内容切入 main，发布 3.0.0，核对源码、标签和实际资产 |
-| 7：完整产品 | 补齐独立组件，发布完整验收清单，确认整个产品完成状态 |
+| 7：完整产品 | 补齐首发必需组件，发布适用的验收清单，确认整个产品完成状态 |
 
 每个任务记录来源、依赖、输出、验证命令及状态；Rust 计划使用专属记录，不覆盖其他会话的计划。
 
@@ -654,7 +746,7 @@ Gamer 仍属于 3.0.0，运行时、四作品、类型矩阵和导出独立计�
 
 复制代码保留版权、许可证、适用 NOTICE 和修改标识；按实际复用文件核对第三方许可。独立实现参考交互时记录设计来源，品牌和素材分别处理。
 
-Live2D 的[模型条款](https://www.live2d.com/learn/sample/model-terms/)及[SDK 发布许可](https://www.live2d.com/en/sdk/license/)分别核实，未落实适用发布许可时保留插件分发未完成状态。
+官方 Live2D/Cubism 的模型及 SDK 分发许可不再是 3.0.0 验收门；范围移除不代表取得其发布许可。其它实际交付组件仍须核实来源与适用许可。
 
 ### 5.3 CI 与候选资产
 
@@ -665,7 +757,7 @@ Live2D 的[模型条款](https://www.live2d.com/learn/sample/model-terms/)及[SD
 - 前端测试、类型、翻译及 renderer/Electron 构建。
 - Context Engine 语料、质量和一致性验证。
 - 平台能力和实际包检查。
-- 官方插件、语义资源和 Gamer 的独立构建验证。
+- 官方插件和语义资源的独立构建验证。若随包交付 Gamer 组件，对实际内容执行构建和许可检查。
 
 第一方验证与构建工具转为 Rust、Node 或 shell。第三方资源生产工具链单独管理，不成为第一方客户端的 Python 运行依赖。
 
@@ -692,7 +784,7 @@ Live2D 的[模型条款](https://www.live2d.com/learn/sample/model-terms/)及[SD
 - Windows x64：CLI、安装包、便携包。
 - Linux x64：CLI、AppImage、deb。
 - macOS arm64/x64：CLI、桌面 DMG。
-- 独立语义资源、官方插件和 Gamer 组件资产。
+- 独立语义资源、官方插件和实际随包的 Gamer 资产（如有）。
 
 发布核对来源提交、版本、标签、架构、大小、SHA-256、内核记录、依赖资源和许可材料。实际包验收后不得悄悄更换未验证资产。
 
@@ -703,7 +795,58 @@ Live2D 的[模型条款](https://www.live2d.com/learn/sample/model-terms/)及[SD
 - 实际构建与运行通过。
 - 性能和质量通过。
 - 3.0 核心正式发布。
-- Gamer/Live2D 独立组件完成。
+- Gamer 完整独立组件的后续验收单独记录，不计入基础版首发条件。
 - 整个 3.0.0 完整产品验收完成。
 
-正式纯 Python 基线、阶段占比、Recall 上限、量化质量、四平台推理、原生库和 Live2D 许可属于待取得证据。发现目标不可达、接口无法保持或许可不允许时，给出具体证据和备选方案由你决定，实施者不得自行缩小范围或降低门槛。
+正式纯 Python 基线、阶段占比、Recall 上限、量化质量、四平台推理及实际交付的原生库许可属于待取得证据。发现目标不可达、接口无法保持或许可不允许时，给出具体证据和备选方案由你决定，实施者不得自行缩小范围或降低门槛。
+
+### 续接执行记录（2026-11-30）
+
+本轮继续执行总 Goal，没有关闭完整 3.0。已按维护者确认的 ModelScope 策略完成最小实现和同一 release 的真实进程复验：只有目录 `vision=true` 的模型接收图片，视频继续拒绝；技能隐式目录固定 8192 字符并公平轮转 Built-in/App/User/Workspace。具体命令、二进制 SHA-256、报告路径和后续顺序见 [2026-11-30 续接记录](continuation-20261130.md)。本轮仍不核销真实 ModelScope 服务、模型质量、完整 Electron AiO、磁盘 rollback、Context/扩展/市场、四平台、正式安装器或发布。
+
+
+#### 完整 Goal 续接增量（2026-11-30 晚间：Context Engine release 实跑与空间回收）
+
+本增量不关闭完整 Goal、不提交或发布。当前 release D:\Reverie-Cli-build\3.0-u1\target\release\reverie.exe SHA-256 5b6beab8d2c13adc103580d3c2c854007f63352a2d6752e10781e2ea23cdce4a，已重新跑现存 Context 验收脚本：
+
+- rust-context-smoke.mjs：22 项通过（CLI/SDK 索引与查询、CJK/符号/依赖、变更/删除/重命名、陈旧证据拒绝、执行根边界与进程重启），报告 .runtime/rust-3.0/context-rerun-20261130/basic/case-ysiE8y/report.json。
+- rust-context-linked-worktree-smoke.mjs：15 项通过（真实 Git separate worktree、gitdir/commondir 切换、外部 exclude 变更、watcher 生命周期与进程重启），报告 .runtime/rust-3.0/context-rerun-20261130/linked/case-jvsrJC/report.json。
+- rust-context-watch-smoke.mjs：使用已保留 int8-gather-v2 语义资源包，6 项通过（本机 Windows E5/BGE/HNSW 监听、暂停/恢复、取消、重启、删除证据与损坏数据库隔离），报告 .runtime/rust-3.0/context-rerun-20261130/watch/case-xX4moe/report.json。首次运行以真实 os error 112 失败，原错误保留；释放经批准的 Python 构建目录后，使用相同二进制与资源重跑通过。
+- rust-context-management-smoke.mjs：9 项通过（六动作及别名、持久原文、完整消息分组、实际回环 Provider 请求、检查点读回、Strict 审批与停止），报告 .runtime/rust-3.0/context-rerun-20261130/management/case-TSXhWI/report.json。模型请求是本机 loopback fixture，不代表真实模型质量。
+
+以上均为本机单一 release 的定向验证，不核销冻结正式题集、召回/延迟门槛、四平台语义资源、网络文件系统、全量并发/故障矩阵、真实模型质量、Electron 包验证或完整 3.0。
+
+空间回收只依据此前逐路径批准：.runtime/rust-3.0/target/debug 在复核时已不存在；仅删除 ReverieCli-py/build/venv 和 ReverieCli-py/build/lib，二者复核字节数分别为 342,733,804 和 19,954,168。清理后两个精确路径均不存在，G 盘可用空间从 382,550,016 bytes 增至 787,730,432 bytes（净增 405,180,416 bytes；Windows 四舍五入/分配单位会使净增小于扫描文件逻辑字节总和）。保留整个 .runtime、所有验收失败/成功收据、语义资源、SQLite、媒体及虚拟磁盘；1.txt/2.txt 未变。清理通过 workspace 文件 API 完成，未触及批准清单以外路径。
+
+后续顺序：先处理无需提交的 Context/GUI/TUI/扩展/模式集成独立切片；磁盘 rollback 仍需尊重 checkpoint-recovery-plan.md 中“批次提交后”的依赖，但当前未授权提交，因此不在本阶段实现该项。保持完整 Goal active。
+
+#### TUI Windows 分块粘贴边界（2026-11-30）
+
+`ReadConsoleW` release 的常规 TUI 19 项通过；分块 bracketed-paste 标记探针在显式 Enter 前提交 `0~PASTED_中文😀`。独立诊断构建记录到完整粘贴的 `ReadConsoleW` 返回值含完整 ESC 标记，而延迟分块场景的返回值以 UTF-16 `0030 007E`（`0~`）开始、没有 ESC。当前源码不含诊断钩子。`node-pty@1.1.0` 探针把原始分块传给 ConPTY 输入 socket；现有证据把丢失范围限定在注入调用与 `ReadConsoleW` 返回之间，尚未确定 host 写入、Console/ConPTY 内部处理或真实终端主机的具体行为。2026-12-01 新构建 SHA-256 `8E91EB64CDA5D71C131715B89964A589B4DF64D6BA527AFB5BD5E619041E3242` 的标准 TUI 19 项通过，split-marker 场景再次复现提前提交。该边界继续列在 `UNVERIFIED.md` 第 42 项；SHA-256、原始跟踪、失败收据和后续验证项见 [2026-11-30 续接记录](continuation-20261130.md)。在证明不会改写合法 `0~` 文本前，不做启发式剥除，也不降低验收标准。总 Goal 保持 active。
+
+#### TUI 分块标记写入间隔与 ReadFile 对照（2026-12-01）
+
+在当前 Windows release（`D:\Reverie-Cli-build\3.0-u1\target\release\reverie.exe`，SHA-256 `8E91EB64CDA5D71C131715B89964A589B4DF64D6BA527AFB5BD5E619041E3242`）上，标准 TUI 验收仍为 19/19 通过，证据 `.runtime/rust-3.0/tui-smoke-current-20261201/case-rfVup4/report.json`。隔离副本脚本改变两次 host write 的间隔，拆分 ESC bracketed-paste 标记的 0／1／5／20／50／100 ms 六组均在显式 Enter 前提交 `0~PASTED_中文😀`，断言 `2 !== 1`；正文／CRLF 分块但不拆 marker 的 0／20／100 ms 三组均通过全部 19 项。证据在 `.runtime/rust-3.0/tui-split-probe-20261201/`，只改隔离验证脚本，没有改原脚本或产品源码。
+
+独立 MinGW `ReadFile` 探针（`.runtime/rust-3.0/tui-readfile-probe-20261201/readfile_probe.exe`，SHA-256 `CFB7E9A1AB1C28FB5EF9EF76037B4C0D01B656C3AACF8009885D40413A674600`；结果 `.runtime/rust-3.0/tui-readfile-probe-20261201/report.json`，SHA-256 `62E354893F99F7BD56DB0EB24B397EE98B9FC52A4084A5B118AE395B77D6ED14`）记录了 6 组 one-shot 与 6 组 marker-split 输入。one-shot 原始字节保留 `ESC[200~`／`ESC[201~`；split 结果六组一致，以 `0~` 开始并以 `~` 结束，marker 已不在读取结果中。该程序输出中 CJK／Emoji 变成 `?`，因此只用于判断 marker 字节边界，不用于证明 Unicode 保真；报告也没有保存运行器 console 诊断日志。
+
+结论仅适用于这组 node-pty／ConPTY 验证路径：间隔变化不能避免复现，且丢失发生在该 `ReadFile`／`ReadConsoleW` 探针读回之前；尚未识别内部具体组件，也没有真实交互终端主机证据。`UNVERIFIED.md` 第 42 项保持未解决；不剥除合法 `0~`，不降低断言。下一步是人工真实交互终端粘贴，或可观察更低层 ConPTY／Console 边界的只读探针。本轮未保留诊断钩子，未改产品 TUI 代码。
+
+#### TUI 独立系统 ConPTY 探针补充（2026-12-01）
+
+独立 C 探针以同步 WriteFile 和原始 ReadConsoleW UTF-16 在系统 ConPTY 中复现开头标记丢失，范围收窄到 host 写入与 console API 返回之间，尚未确定内部组件。对应 release 的常规 TUI 19/19 通过，但 split-marker 仍复现提前提交；合法字面 0~ 与分块标记存在字符流碰撞，因此没有安全无损的启发式修复。第 42 项保持 UNVERIFIED；完整报告、605 项哈希清单和原始收据见 [2026-12-01 续接记录](continuation-20261201.md) 及其链接的独立证据目录。
+
+### 2026-12-02 阶段证据增量（不核销完整门槛）
+
+- Context Engine N04 只读候选窗口诊断已记录在 2026-12-02 续接记录（仅本地记录），并由 `.runtime/rust-3.0/context-quality-n04-production-window-20261202T124611Z/` 封存。该单题／单索引结果显示扩展请求 128–4096 时目标未进 200 个 ANN 候选，34,968 时在生产排序第 39 位出现；只说明本例对候选窗口敏感，不足以调整生产参数，也不代表冻结 Recall 或性能通过。正式冻结语料仍缺 1 项；CPU GPU-off、预热 N=16 p95 仍未运行。
+- NVIDIA Nemotron 3.5 Super VL 的真实本机 Electron→Rust release→项目 SQLite→loopback Provider 图片链路已有 9 项阶段检查和标准模型 8 项回归通过。Release SHA-256 `653a245d008a2bf678a86b784c3d653ce27c7b34072554c0234d5542e64af1c7`，UI build `11339a51cf70f3ee`；独立只读读回、报告和原始证据见 `ReverieCli-rs/.runtime/rust-3.0/supervl-electron-20261202/` 及 [NVIDIA 迁移计划](nvidia-migration-plan.md)。这不核销真实 NVIDIA 服务、账号／额度、模型理解质量、物理输入、跨平台、正式包或完整 GUI 验收。
+- 同一 Super VL release/UI 的真实 Windows 原生文件选择器导入、Electron→Rust→NVIDIA loopback 图片请求及 SQLite 重启恢复场景新增 9 项检查通过；5 次请求均为预期 NVIDIA 路由，恢复请求保留原图片摘要。证据与截图限制见 2026-12-02 续接记录（仅本地记录） 和 [NVIDIA 迁移计划](nvidia-migration-plan.md)。这是本机协议与恢复阶段证据，不证明真实 NVIDIA 服务、理解质量、物理输入、正式包或完整 GUI 验收。
+
+- 本机 Electron GUI 询问／审批 smoke 记录 11/11 检查通过、0 错误，release SHA-256 653a245d008a2bf678a86b784c3d653ce27c7b34072554c0234d5542e64af1c7。报告、构建元数据绑定限制、截图读回及取消／pending 重启缺口见 2026-12-02 续接记录。此为 GUI 阶段证据；UNVERIFIED.md 第 31 项保持开放，不核销完整 GUI/TUI、IME、物理输入或完整 3.0。
+- 2026-12-03 询问生命周期增量已核实普通／AiO 回答与取消，以及普通 pending 正常退出后的 interrupted、旧 ID 拒绝、冷启动不自动执行和“继续任务”新 ID 原题重问。最终 Rust release SHA-256 `64024b4a52d553a37f7ec35513285323062a314c16e04a2cfbfa217e08655da9`，UI build `43080868d040e99d`；workspace 389 passed／3 ignored、UI 705 passed／1 skipped、fmt／Clippy／构建通过，SDK shutdown 6/6、基础 release 6/6、Electron question 7/7、Strict 11/11。独立 SQLite/HTTP/IPC 读回证明 PENDING 用户轮次只一条、已完成命令不重放、仅完成原未结束的问题结果；823 native／9 UI-runner／109 UI 构建文件无漂移。完整证据见 [询问计划](question-lifecycle-plan.md)、续接记录（仅本地记录） 和 `.runtime/rust-3.0/question-lifecycle-20261203T061735Z/README.md`。此前失败保留；后续两处集成修复的独立复核、AiO pending 重启、异常退出、TUI/EOF、物理输入、跨平台和最终实包仍开放，UNVERIFIED 31 不整项核销。WStyle 深 TEMP 敏感性另记第 85 项，短 TEMP 全绿不等于深路径修复。
+
+以上只补充可追溯的阶段证据；全量 3.0 各目标、原门槛和 UNVERIFIED 项保持有效，完整 Goal 仍为 active。
+
+2026-12-04 UTC 03:53 续接：上一轮分类为 progress，04ad592 存储提交及三项 AiO 修复的 RED/GREEN 有实际收据。当前仍为 main/04ad592，index 空且无遗留产品/构建进程。原生三文件已局部 rustfmt；读回确认原生 7 passed、fallback 控制 4 passed。新 aio-projection-attempt03 的37个选定路径已写入既有验证树，未改变主工作区构建。首次 amendment guard 发现验证树已含上一轮定向 GREEN 的未格式化修复，因此在写入前拒绝；逐项确认后归档全部旧选中字节，仅允许旧版、新版或三份文件格式化后与新版完全一致。完整 fmt/Clippy/workspace/release/UI 检查正以 aio-exact-validation-attempt04 串行执行，新真实运行尚未开始。两份只读 Python 测试参考被纳入前后摘要检查；不执行 Python，不访问缺失/隔离资源。A 构建和运行勾选保持开放，B/C/D 全部原范围与门槛不变，总 Goal active，无新提交/推送/发布。
+
+2026-12-04 UTC 04:23 后续：精确 AiO 投影新候选已完成 fmt/Clippy/release workspace 279 passed、3 ignored/release，UI typecheck/core-types/suite 746 passed、1 skipped/build；EXE 7367446fb5569a2a4bb885f08ddeffe023782570f3f26eb8785fa95b5d9bbfae，UI30035f25069bf945。独立三项修复复核报告 aio-checkpoint-review-fixes.md 未发现新代码 MUST-fix，但实际运行尚未闭合。真实 Provider18、modes13、shutdown6已过，旧模式 verifier 的 unavailable 断言已按现有 Windows 实现修正并纳入第38个选定路径，编译源码/UI未变，明确复用原构建收据。验证树缺少 EXE 旁原生桌面组件导致首次桌面失败；仅从项目内现存 computer-use-source 复制了与 embedded manifest 完全一致的 agent-desktop.exe，原件不变，无恢复隔离资源。随后实际收据证明 native timestamp 比 Node 上界即时采样晚1ms，verifier在采样上界前增加真实25ms事件循环等待，严格时间比较保持不变。再次运行通过前台/角色检查后复现产品取消文案回归：同批后续写入已经 cancelled/not_started 且未执行，但 pause boundary 将原因改成 Run cancelled while paused，原 before-tool-execution 断言失败；新聚焦 Rust RED 正在编译。本轮全部失败与逐次投影保留，A保持开放。主工作区旧7989/47d78构建已按字节归档，便于后续主集成候选构建。没有新提交/推送/发布，总Goal active。

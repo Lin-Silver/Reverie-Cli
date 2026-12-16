@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 impl Tui {
     pub(super) fn start_plugin_operation(&mut self, action: &str, payload: Value) -> Result<()> {
-        if self.background.is_some() {
+        if self.background.is_some() || self.plugin_startup.is_some() {
             return Err(
                 "A background operation is active. Stop it before changing another extension."
                     .into(),
@@ -24,6 +24,9 @@ impl Tui {
     }
 
     pub(super) fn print_plugin_reply(&mut self, reply: &Reply) -> Result<()> {
+        if reply.kind == "plugins" {
+            return self.print_plugin_checks(&json!(reply.fields));
+        }
         let id = reply.fields["plugin_id"].as_str().unwrap_or_default();
         if reply.kind == "plugin.prepared" {
             self.screen.print(&display_text(&format!(
@@ -39,6 +42,32 @@ impl Tui {
                 "Plugin state updated: {id}\n{}",
                 serde_json::to_string_pretty(&record)?
             )))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn print_plugin_checks(&mut self, result: &Value) -> Result<()> {
+        let status = result["status"].as_str().unwrap_or("unconfirmed");
+        self.screen.print(&display_text(&format!(
+            "Plugin update checks {status}\n{}",
+            serde_json::to_string_pretty(&result["checks"])?
+        )))?;
+        self.status = format!("Plugin update checks {status}");
+        Ok(())
+    }
+
+    pub(super) async fn stop_plugin_startup(&mut self) -> Result<()> {
+        if self
+            .plugin_startup
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            && !self.plugin_startup_id.is_empty()
+        {
+            self.request(
+                "stopPluginOperation",
+                json!({"operation_id":self.plugin_startup_id}),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -80,6 +109,20 @@ impl Tui {
                 .cloned()
                 .ok_or("The requested version is not an inspected candidate.")?
         };
+        if candidate["verification"] == "invalid_descriptor"
+            || candidate["approval"]["available"] == false
+        {
+            self.screen.print(&display_text(&format!(
+                "Candidate {} is unavailable: {}",
+                candidate["sha256"].as_str().unwrap_or(hash),
+                candidate["approval"]["error"]
+                    .as_str()
+                    .unwrap_or("Invalid candidate descriptor.")
+            )))?;
+            return Err(
+                "This candidate cannot be approved. Inspect a valid managed version.".into(),
+            );
+        }
         if operation == "hooks"
             && !candidate["components"]
                 .as_array()
@@ -154,9 +197,12 @@ impl Tui {
 
     pub(super) async fn plugins_command(&mut self, args: &[String]) -> Result<()> {
         match args.first().map(String::as_str).unwrap_or("list") {
-            "list"|"refresh" => {
-                let action = if args.first().is_some_and(|value| value == "refresh") {"refreshPlugins"} else {"listPlugins"};
-                let response = self.request(action,json!({})).await?;
+            "refresh" => {
+                let root = self.host.project_root()?.to_string_lossy().into_owned();
+                self.start_plugin_operation("refreshPlugins",json!({"projectRoot":root}))?;
+            }
+            "list" => {
+                let response = self.request("listPlugins",json!({})).await?;
                 let records = response["plugins"]["records"].as_array();
                 let mut lines = vec![format!("Plugins: {} · revision {}",records.map_or(0,Vec::len),response["plugins"]["revision"])];
                 for record in records.into_iter().flatten() {
@@ -205,8 +251,11 @@ impl Tui {
                 self.start_plugin_operation(action,payload)?;
             }
             "stop" => {
-                if !self.background_id.starts_with("plugin:") {return Err("No plugin operation is active in this terminal.".into());}
-                self.stop_context_operation().await?;
+                if self.background_id.starts_with("plugin:") {
+                    self.stop_context_operation().await?;
+                } else if self.plugin_startup.is_some() && !self.plugin_startup_id.is_empty() {
+                    self.stop_plugin_startup().await?;
+                } else {return Err("No plugin operation is active in this terminal.".into());}
             }
             "help" => self.screen.print("/plugins list · refresh · inspect <id>\n/plugins prepare <directory|archive|git|market> <location-or-entry>\n  [--sha256 HASH] [--revision REF] [--subdirectory PATH]\n  [--key SIGNING_KEY] [--require-signature] [--endpoint MARKET_REMOTE]\n/plugins update <id> · activate <id> <candidate-sha256>\n/plugins trust <id> · untrust <id> · enable <id> · disable <id>\n/plugins hooks <id> on|off · auto-update <id> on|off\n/plugins rollback <id> · remove <id> · stop\nPreparation never activates or trusts content. Positive trust, Hooks, activation, rollback and removal require the inspected confirmation panel.")?,
             _ => return Err("Unknown plugin command. Use /plugins help.".into()),

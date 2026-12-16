@@ -1,5 +1,5 @@
 use crate::{ContextEngine, Evidence, Result, catalog};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -153,7 +153,45 @@ fn file_path(root: &Path, query: &str) -> Result<String> {
                 Ok(path)
             })?
     };
+    let path = root.join(&relative);
+    let relative = match path.canonicalize() {
+        Ok(path) => {
+            if !path.starts_with(root) {
+                return Err("Context paths cannot resolve outside their workspace.".into());
+            }
+            path.strip_prefix(root)?.to_owned()
+        }
+        Err(error) if !input.is_absolute() && error.kind() == std::io::ErrorKind::NotFound => {
+            relative
+        }
+        Err(error) => return Err(error.into()),
+    };
     crate::scan::relative_path(&relative)
+}
+
+fn activity_files(root: &Path, request: &Value) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut files = BTreeMap::<String, BTreeSet<String>>::new();
+    for (field, source) in [
+        ("active_files", "active_file_hint"),
+        ("changed_files", "changed_file_hint"),
+    ] {
+        let Some(value) = request.get(field) else {
+            continue;
+        };
+        for value in value
+            .as_array()
+            .ok_or_else(|| format!("{field} must be an array of paths."))?
+        {
+            let path = value
+                .as_str()
+                .ok_or_else(|| format!("{field} must contain only paths."))?;
+            files
+                .entry(file_path(root, path)?)
+                .or_default()
+                .insert(source.into());
+        }
+    }
+    Ok(files)
 }
 
 fn source(
@@ -272,7 +310,15 @@ fn verify_references(db: &Connection, root: &Path, references: &[Reference]) -> 
 
 impl ContextEngine {
     pub fn lookup(&self, request: &Value) -> Result<Value> {
-        self.lookup_with_hits(request, None)
+        self.lookup_with_cancel(request, &|| false)
+    }
+
+    pub fn lookup_with_cancel(
+        &self,
+        request: &Value,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Value> {
+        self.lookup_with_hits(request, None, cancelled)
     }
 
     pub fn lookup_hybrid(
@@ -282,7 +328,7 @@ impl ContextEngine {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
         if !["task", "explore"].contains(&request["query_type"].as_str().unwrap_or_default()) {
-            return self.lookup(request);
+            return self.lookup_with_cancel(request, cancelled);
         }
         let query = request["query"]
             .as_str()
@@ -294,10 +340,18 @@ impl ContextEngine {
             .try_into()
             .map_err(|_| "Context budget is too large for this platform.")?;
         let hits = self.query_hybrid(models, query, limit, budget, cancelled)?;
-        self.lookup_with_hits(request, Some(hits))
+        self.lookup_with_hits(request, Some(hits), cancelled)
     }
 
-    fn lookup_with_hits(&self, request: &Value, supplied: Option<Vec<Evidence>>) -> Result<Value> {
+    fn lookup_with_hits(
+        &self,
+        request: &Value,
+        supplied: Option<Vec<Evidence>>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Value> {
+        if cancelled() {
+            return Err("Context lookup cancelled before execution.".into());
+        }
         let kind = request["query_type"]
             .as_str()
             .ok_or("Context query_type is required.")?;
@@ -312,25 +366,86 @@ impl ContextEngine {
             .try_into()
             .map_err(|_| "Context token budget is too large for this platform.")?;
         if kind == "task" || kind == "explore" {
+            let history_requested = match request.get("include_history") {
+                None => true,
+                Some(value) => value.as_bool().ok_or("include_history must be boolean.")?,
+            };
+            let include_history = kind == "task" && history_requested;
             let max_files = request["max_files"].as_u64().unwrap_or(6).clamp(1, 200) as usize;
             let max_symbols = request["max_symbols"].as_u64().unwrap_or(12).clamp(1, 200) as usize;
+            let preferred = activity_files(&self.root, request)?;
             let hybrid = supplied.is_some();
             let mut hits = match supplied {
                 Some(hits) => hits,
                 None => self.query(query, 200, max_tokens)?,
             };
-            let preferred = request["active_files"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(request["changed_files"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str)
-                .map(|path| file_path(&self.root, path))
-                .collect::<Result<BTreeSet<_>>>()?;
+            let db = self.catalog.connection().unchecked_transaction()?;
+            let revision = catalog::state(&db)?.revision;
+            if hits.iter().any(|hit| hit.revision != revision) {
+                return Err(
+                    "Context index changed while selecting task evidence; retry the query.".into(),
+                );
+            }
+            let mut diagnostics = Vec::new();
+            for (path, sources) in &preferred {
+                if cancelled() {
+                    return Err("Context task activity selection cancelled.".into());
+                }
+                let indexed: Option<(bool, Option<String>, String)> = db
+                    .query_row(
+                        "SELECT indexed,body,content_hash FROM files WHERE path=?1",
+                        [path],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((true, Some(body), hash)) = indexed else {
+                    diagnostics.push(json!({"file_path":path,"status":"not_indexed"}));
+                    continue;
+                };
+                verify_file(&self.root, path, &hash)?;
+                if body.is_empty() {
+                    diagnostics.push(json!({"file_path":path,"status":"empty"}));
+                    continue;
+                }
+                let mut found = false;
+                for hit in hits.iter_mut().filter(|hit| hit.file_path == *path) {
+                    if hit.content_hash != hash {
+                        return Err(
+                            "Context file identity changed during task selection; retry the query."
+                                .into(),
+                        );
+                    }
+                    found = true;
+                    for source in sources {
+                        if !hit.sources.contains(source) {
+                            hit.sources.push(source.clone());
+                        }
+                    }
+                }
+                if !found {
+                    let mut hit = source(&db, &self.root, path, 1, u32::MAX, None)?;
+                    hit.sources = sources.iter().cloned().collect();
+                    hit.score = if sources.contains("active_file_hint") {
+                        2.2
+                    } else {
+                        1.9
+                    };
+                    hits.push(hit);
+                }
+            }
+            drop(db);
+            let priority = |path: &str| {
+                preferred.get(path).map_or(0, |sources| {
+                    if sources.contains("active_file_hint") {
+                        2
+                    } else {
+                        1
+                    }
+                })
+            };
             hits.sort_by(|left, right| {
-                preferred
-                    .contains(&right.file_path)
-                    .cmp(&preferred.contains(&left.file_path))
+                priority(&right.file_path)
+                    .cmp(&priority(&left.file_path))
                     .then_with(|| right.score.total_cmp(&left.score))
                     .then_with(|| left.file_path.cmp(&right.file_path))
                     .then_with(|| left.start_line.cmp(&right.start_line))
@@ -342,20 +457,46 @@ impl ContextEngine {
             });
             hits.truncate(max_symbols);
             files = hits.iter().map(|hit| hit.file_path.clone()).collect();
-            let used = hits
-                .iter()
-                .map(|hit| hit.content.chars().count() / 4)
-                .sum::<usize>();
-            let revision = hits
-                .first()
-                .map(|hit| hit.revision)
-                .unwrap_or(catalog::state(self.catalog.connection())?.revision);
-            if !include_source {
+            if !include_source || max_tokens == 0 {
                 hits.clear();
             }
-            return Ok(
-                json!({"query_type":kind,"query":query,"revision":revision,"files":files,"evidence":hits,"estimated_tokens":used,"max_tokens":max_tokens,"budget_algorithm":"unicode_scalar_count_div_4_floor","components":{"lexical":true,"structure":true,"semantic":hybrid,"neural_rerank":hybrid,"history":false,"memory":false},"unavailable_components":if hybrid{vec!["history","memory"]}else{vec!["semantic","history","memory"]}}),
-            );
+            let mut used = 0;
+            hits.retain(|hit| {
+                let cost = hit.content.chars().count() / 4;
+                if cost > max_tokens.saturating_sub(used) {
+                    false
+                } else {
+                    used += cost;
+                    true
+                }
+            });
+            let activity = json!({"status":if preferred.is_empty(){"not_requested"}else if diagnostics.is_empty(){"ready"}else{"partial"},"requested_files":preferred.len(),"diagnostics":diagnostics});
+            let mut output = json!({"query_type":kind,"query":query,"revision":revision,"files":files,"evidence":hits,"estimated_tokens":used,"max_tokens":max_tokens,"budget_algorithm":"unicode_scalar_count_div_4_floor","activity":activity,"components":{"lexical":true,"structure":true,"semantic":hybrid,"neural_rerank":hybrid,"history":false,"memory":false},"unavailable_components":if hybrid{vec!["history","memory"]}else{vec!["semantic","history","memory"]}});
+            let mut history = if include_history {
+                crate::git_history::task(
+                    &self.root,
+                    query,
+                    &files.into_iter().collect::<Vec<_>>(),
+                    cancelled,
+                )?
+            } else {
+                json!({"status":"not_requested","history":[]})
+            };
+            output["history"] = history
+                .as_object_mut()
+                .ok_or("Git history result must be an object.")?
+                .remove("history")
+                .unwrap_or_else(|| json!([]));
+            let available = matches!(history["status"].as_str(), Some("ready" | "unborn"));
+            output["components"]["history"] = json!(available);
+            if !include_history || available {
+                output["unavailable_components"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|item| item != "history");
+            }
+            output["git_history"] = history;
+            return Ok(output);
         }
         let db = self.catalog.connection().unchecked_transaction()?;
         let revision = catalog::state(&db)?.revision;
@@ -418,13 +559,34 @@ impl ContextEngine {
                 json!({"symbol":symbol,"parent":parent,"children":children,"references":dependencies})
             }
             "file" | "outline" => {
-                let path = file_path(&self.root, query)?;
+                let literal = file_path(&self.root, query)?;
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE path=?1)",
+                    [&literal],
+                    |row| row.get(0),
+                )?;
+                let (path, anchor) = if !exists && let Some((path, anchor)) = query.rsplit_once('#')
+                {
+                    (file_path(&self.root, path)?, Some(anchor))
+                } else {
+                    (literal, None)
+                };
                 let sql = format!(
                     "SELECT {SYMBOL_FIELDS} FROM chunks c JOIN files f ON f.rowid=c.file_rowid WHERE f.path=?1 AND (c.kind!='MODULE' OR c.signature!='') ORDER BY c.start_line,c.rowid LIMIT ?2"
                 );
-                let symbols = db
+                let mut symbols = db
                     .prepare(&sql)?
-                    .query_map(params![path, limit as i64], Symbol::row)?
+                    .query_map(
+                        params![
+                            path,
+                            if anchor.is_some() {
+                                i64::MAX
+                            } else {
+                                limit as i64
+                            }
+                        ],
+                        Symbol::row,
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let hash: String = db.query_row(
                     "SELECT content_hash FROM files WHERE path=?1",
@@ -432,10 +594,123 @@ impl ContextEngine {
                     |row| row.get(0),
                 )?;
                 verify_file(&self.root, &path, &hash)?;
+                let section = if let Some(anchor) = anchor {
+                    let mut anchors = BTreeMap::<String, usize>::new();
+                    let section = symbols
+                        .iter()
+                        .find(|symbol| {
+                            if !["markdown", "rst", "text"].contains(&symbol.language.as_str()) {
+                                return false;
+                            }
+                            let base = crate::documents::anchor(&symbol.name);
+                            let count = anchors.entry(base.clone()).or_default();
+                            let candidate = if *count == 0 {
+                                base
+                            } else {
+                                format!("{base}-{count}")
+                            };
+                            *count += 1;
+                            candidate == anchor
+                        })
+                        .cloned()
+                        .ok_or("Document anchor was not found in the indexed file.")?;
+                    symbols = vec![section.clone()];
+                    Some(section)
+                } else {
+                    None
+                };
                 if kind == "file" && include_source {
-                    evidence.push(source(&db, &self.root, &path, 1, 72, None)?);
+                    let (start, end, symbol) = section
+                        .as_ref()
+                        .map(|section| {
+                            (
+                                section.start_line,
+                                section.end_line,
+                                Some(section.qualified_name.clone()),
+                            )
+                        })
+                        .unwrap_or((1, 72, None));
+                    evidence.push(source(&db, &self.root, &path, start, end, symbol)?);
                 }
-                json!({"file":path,"content_hash":hash,"symbols":symbols})
+                let mut output = json!({"file":path,"content_hash":hash,"symbols":symbols});
+                if [
+                    "json", "gltf", "xml", "tmx", "tsx", "ini", "cfg", "conf", "toml", "yaml",
+                    "yml",
+                ]
+                .contains(
+                    &Path::new(&path)
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                ) {
+                    let body: String =
+                        db.query_row("SELECT body FROM files WHERE path=?1", [&path], |row| {
+                            row.get(0)
+                        })?;
+                    if crate::configurations::is_xml(
+                        Path::new(&path)
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or_default(),
+                        &body,
+                    ) {
+                        output["structural_parse"] = crate::configurations::xml_status(&body);
+                    } else if ["json", "gltf"].contains(
+                        &Path::new(&path)
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or_default(),
+                    ) {
+                        output["structural_parse"] = crate::configurations::json_status(&body);
+                    } else if Path::new(&path)
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case("yaml")
+                                || extension.eq_ignore_ascii_case("yml")
+                        })
+                    {
+                        let raw = std::fs::read(self.root.join(&path))?;
+                        if crate::scan::hash_bytes(&raw) != hash {
+                            return Err("YAML source changed during structural status verification; refresh the index.".into());
+                        }
+                        output["structural_parse"] = crate::configurations::yaml_status(&body);
+                        output["structural_parse"]["source_decoding"] =
+                            json!(if std::str::from_utf8(&raw).is_ok() {
+                                "utf8"
+                            } else {
+                                "legacy_latin1"
+                            });
+                    } else if Path::new(&path)
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        == Some("toml")
+                    {
+                        let raw = std::fs::read(self.root.join(&path))?;
+                        if crate::scan::hash_bytes(&raw) != hash {
+                            return Err("TOML source changed during structural status verification; refresh the index.".into());
+                        }
+                        output["structural_parse"] = match std::str::from_utf8(&raw) {
+                            Ok(raw) => crate::configurations::toml_status(raw),
+                            Err(_) => {
+                                json!({"status":"invalid_encoding","backend":"reverie_toml","error":"TOML requires valid UTF-8 source bytes.","text_search_available":true})
+                            }
+                        };
+                    } else if ["ini", "cfg", "conf"].contains(
+                        &Path::new(&path)
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or_default(),
+                    ) {
+                        output["structural_parse"] = crate::ini::status(&body);
+                    }
+                }
+                if let Some(anchor) = anchor {
+                    output["anchor"] = json!(anchor);
+                }
+                output
             }
             "dependencies" => {
                 let symbol = select_symbol(&db, query)?;

@@ -1,4 +1,4 @@
-use super::{KernelHost, Run, RunControl, lock};
+use super::{KernelHost, Run, RunControl, child_runtime, lock};
 use crate::{
     Result, approval_review as review, modes, permissions,
     provider::{ProviderClient, ToolCall},
@@ -19,14 +19,26 @@ pub(super) struct ToolPolicy {
 }
 
 impl KernelHost {
-    fn tool_policy(&self, run: &Run, call: &ToolCall, args: &Value) -> Result<ToolPolicy> {
+    pub(super) fn tool_policy(
+        &self,
+        run: &Run,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<ToolPolicy> {
         if !args.is_object() {
             return Err("Tool arguments must be an object.".into());
         }
+        if super::computer::read_only(&call.name).is_some() && !run.desktop_allowed {
+            return Err("Only the main AiO role may access the desktop.".into());
+        }
+        child_runtime::authorize(run, call, args)?;
+        self.verify_plugin_call(run, call, args, &|| false)?;
+        let thinking = super::thinking_tool::is_tool(&call.name);
+        if thinking {
+            super::thinking_tool::admit(run, args)?;
+        }
         let snapshot = lock(&run.mcp)?.clone();
-        let lease = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.prepare_tool(&call.name).ok());
+        let lease = run.mcp_tool(&call.name)?;
         let mcp_read_only = lease.as_ref().map(|lease| {
             lease.tool.metadata["annotations"]["readOnlyHint"] == true
                 && lease.tool.metadata["annotations"]["destructiveHint"] != true
@@ -41,23 +53,33 @@ impl KernelHost {
             && mode_tool.is_none()
             && mcp_read_only != Some(true)
             && !mcp_read
+            && !thinking
             && !super::context::is_tool(&call.name)
+            && crate::memory::canonical_tool(&call.name).is_none()
             && !["userInput", "skill_lookup", "skill_search", "skills_help"]
                 .contains(&call.name.as_str())
         {
             return Err("Writer uses serial_novel for source persistence; general file editors and shell tools belong to Reverie mode.".into());
         }
         if mode_tool.is_some()
-            && !modes::definitions(mode).iter().any(|tool| {
-                tool["function"]["name"] == call.name
-                    || (tool["function"]["name"] == "serial_novel"
-                        && ["novel_project", "story_project", "longform_writer"]
-                            .contains(&call.name.as_str()))
-            })
+            && !modes::definitions(mode)
+                .iter()
+                .any(|tool| tool["function"]["name"] == modes::canonical_tool(&call.name))
         {
             return Err("This tool is not available in the active conversation mode.".into());
         }
-        let read_only = mode_tool
+        let read_only = (call.name == "subagent")
+            .then(|| {
+                matches!(
+                    args["action"].as_str(),
+                    Some("list" | "status" | "wait" | "context" | "cancel" | "start" | "delegate")
+                )
+            })
+            .or(mode_tool)
+            .or_else(|| {
+                crate::memory::canonical_tool(&call.name).map(crate::memory::tool_is_read_only)
+            })
+            .or_else(|| thinking.then_some(true))
             .or_else(|| super::context::is_tool(&call.name).then_some(true))
             .or_else(|| super::computer::read_only(&call.name))
             .or(mcp_read_only)
@@ -365,7 +387,13 @@ impl Approval {
     pub(super) fn present(&mut self, control: &RunControl, emit: &impl Fn(Value)) -> Result<()> {
         if self.receiver.is_none() {
             let (sender, receiver) = oneshot::channel();
-            lock(&control.approvals)?.insert(self.id.clone(), super::Waiter { sender });
+            lock(&control.approvals)?.insert(
+                self.id.clone(),
+                super::Waiter {
+                    sender,
+                    options: None,
+                },
+            );
             self.receiver = Some(receiver);
             emit(self.event.clone());
         }

@@ -1,0 +1,8 @@
+.skill-reader-backdrop { padding: 16px; place-items: center; }
+.form-modal.skill-reader { display: flex; flex-direction: column; width: min(780px,calc(100vw - 32px)); max-height: calc(100dvh - 32px); }
+.skill-reader > .form-modal-header, .skill-reader > .form-modal-footer { flex-shrink: 0; }
+.skill-reader .form-modal-header > div { min-width: 0; overflow-wrap: anywhere; }
+.skill-reader-content { min-height: 0; overflow: auto; padding: 16px; }
+.skill-reader-path { display: block; overflow-wrap: anywhere; color: var(--muted); font-size: var(--font-caption); margin-bottom: 8px; }
+.skill-reader pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--font-small); line-height: 1.6; }
+.skill-reader .error { white-space: pre-wrap; overflow-wrap: anywhere; }

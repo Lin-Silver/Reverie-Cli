@@ -36,7 +36,47 @@ impl RunOwner {
     }
 }
 
+pub(super) fn operation_id(kind: &str) -> Result<String> {
+    static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    Ok(format!(
+        "terminal-{kind}-{}-{timestamp}-{}",
+        std::process::id(),
+        NEXT_OPERATION.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 impl Tui {
+    pub(super) fn start_control_request(
+        &mut self,
+        action: &str,
+        mut payload: Value,
+        kind: &str,
+    ) -> Result<()> {
+        if self.background.is_some() || self.plugin_startup.is_some() {
+            return Err("A background operation is active; wait for it to settle.".into());
+        }
+        let id = operation_id(kind)?;
+        self.background_control =
+            Some(json!({"projectRoot":payload["projectRoot"],"operationId":id}));
+        payload["operationId"] = json!(id);
+        self.background_id = id;
+        let request = reverie_protocol::Request {
+            id: json!("terminal-management"),
+            action: action.into(),
+            payload,
+        };
+        let host = self.host.clone();
+        let sink = self.sink.clone();
+        self.background = Some(tokio::spawn(
+            async move { host.dispatch(request, sink).await },
+        ));
+        self.status =
+            format!("{kind} pending · /stop requests cancellation; wait for the original result");
+        Ok(())
+    }
     pub(super) fn new_run_owner(&self, kind: &str) -> Result<RunOwner> {
         static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
         if self.session.is_empty() {
@@ -103,12 +143,21 @@ impl Tui {
         } else {
             "Saved context"
         };
-        format!(
+        let mut label = format!(
             "{scope} ~{}/{} tokens ({:.0}% local estimate)",
             self.context_usage["total_tokens"].as_u64().unwrap_or(0),
             self.context_usage["max_tokens"].as_u64().unwrap_or(0),
             self.context_usage["percentage"].as_f64().unwrap_or(0.0)
-        )
+        );
+        let policy = &self.context_usage["compaction_policy"];
+        if policy["mode"] == "assistant_messages" {
+            label.push_str(&format!(
+                " · 计次模式 {}/{} original assistant messages",
+                policy["original_assistant_messages"].as_u64().unwrap_or(0),
+                policy["threshold"].as_u64().unwrap_or(95)
+            ));
+        }
+        label
     }
     pub(super) fn print_compaction_reply(&mut self, reply: &Reply, owner: &RunOwner) -> Result<()> {
         if reply.kind == "error" {
@@ -160,13 +209,22 @@ impl Tui {
             } else if let Some(id) = self.background_id.strip_prefix("market:") {
                 self.request("stopMarketRefresh", json!({"market_id":id}))
                     .await
+            } else if self.background_id.starts_with("media:") {
+                return self.stop_media_refresh(None).await;
             } else {
                 self.request(
                     "stopContextOperation",
-                    json!({"operationId":self.background_id}),
+                    self.background_control
+                        .clone()
+                        .unwrap_or_else(|| json!({"operationId":self.background_id})),
                 )
                 .await
             };
+            if self.background_control.is_some() {
+                result?;
+                self.status = "Stopping operation; waiting for the original request.".into();
+                return Ok(());
+            }
             if result.is_err()
                 && self
                     .background
@@ -259,13 +317,15 @@ impl Tui {
                 self.screen.print("This is a local context estimate, not the provider's API usage. Unsent input is excluded.")?;
             }
             Some("compact")=>self.start_compaction(&args[1..].join(" "))?,
+            Some("lsp")=>self.lsp_command(&args[1..]).await?,
+            Some("memory")=>self.memory_command(&args[1..])?,
             Some("stop"|"cancel")=>self.stop_context_operation().await?,
             Some("watch")=>{
                 let enabled=match args.get(1).map(String::as_str) {Some("on")=>true,Some("off")=>false,_=>return Err("Use /context watch on or /context watch off.".into())};
                 self.request("setSetting",json!({"key":"auto_index","value":enabled})).await?;
                 self.screen.print(if enabled {"Automatic context updates enabled."} else {"Automatic context updates paused."})?;
             }
-            Some("help")=>self.screen.print("/context status · usage · index · semantic · warm · unload · rollback · disable · stop\n/compact [focus] · /resume (continues the complete saved request without a new user message)\n/context watch on|off\n/context install <bundle-directory> <manifest-sha256> [cpu|cuda|direct_ml|core_ml]\n/context select <manifest-sha256> [device]\n/context remove <manifest-sha256> (asks before removal)\n/context search <query> (auto hybrid when resources and index are ready)")?,
+            Some("help")=>self.screen.print("/context status · usage · index · semantic · warm · unload · rollback · disable · stop\n/compact [focus] · /resume (continues the complete saved request without a new user message)\n/context watch on|off\n/context lsp help (review, trust, enable, revoke)\n/context memory help (raw read, reviewed correction/deletion/import)\n/context install <bundle-directory> <manifest-sha256> [cpu|cuda|direct_ml|core_ml]\n/context select <manifest-sha256> [device]\n/context remove <manifest-sha256> (asks before removal)\n/context search <query> (auto hybrid when resources and index are ready)")?,
             Some("index")=>self.start_context_operation("indexWorkspace",json!({}))?,
             Some("semantic")=>self.start_context_operation("indexSemanticWorkspace",json!({}))?,
             Some("warm")=>self.start_context_operation("warmSemanticResources",json!({}))?,
@@ -294,6 +354,15 @@ impl Tui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn management_operation_ids_do_not_require_a_session_and_are_unique() {
+        let first = operation_id("memory").unwrap();
+        let second = operation_id("memory").unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with("terminal-memory-"));
+        assert!(first.len() <= 200);
+    }
 
     #[test]
     fn context_events_require_the_same_project_conversation_and_run() {

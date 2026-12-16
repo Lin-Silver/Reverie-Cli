@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { CoreActionName } from "./core-actions";
 import type { GitWorkspaceStatus } from "./git-workspace";
 import type { ComposerAttachment } from "./attachments";
+import type { SessionExportRequest, SessionExportResult } from "./session-export";
 import type { FilePatch, GitSnapshot, Preview, PushPlan } from "./workbench";
 import type { BrowserPanelCommand, PanelTab } from "./desktop-browser";
 
@@ -40,6 +41,7 @@ contextBridge.exposeInMainWorld("reverie", {
       preferences: UiPreferencesPayload;
     } | null>,
   selectAttachment: (projectRoot?: string) => ipcRenderer.invoke("desktop:select-attachment", projectRoot) as Promise<ComposerAttachment | null>,
+  exportSession: (request: SessionExportRequest) => ipcRenderer.invoke("desktop:export-session", request) as Promise<SessionExportResult | null>,
   importDroppedFiles: (files: File[], projectRoot?: string) => ipcRenderer.invoke("desktop:import-dropped-files", files.map((file) => webUtils.getPathForFile(file)), projectRoot) as Promise<ComposerAttachment[]>,
   pasteImage: (projectRoot: string) => ipcRenderer.invoke("desktop:paste-image", projectRoot) as Promise<ComposerAttachment>,
   retryAttachment: (projectRoot: string, item: ComposerAttachment, copy = false) => ipcRenderer.invoke("desktop:retry-attachment", projectRoot, item, copy) as Promise<ComposerAttachment>,
@@ -59,6 +61,7 @@ contextBridge.exposeInMainWorld("reverie", {
       runtimeRoot: string;
       desktopExecutable?: string;
       desktopBuild?: {version:string;id:string;builtAt:string;platform:string;arch:string} | null;
+      pluginStartupEvents?: JsonRecord[];
     }>,
   appearance: () =>
     ipcRenderer.invoke("desktop:appearance") as Promise<{

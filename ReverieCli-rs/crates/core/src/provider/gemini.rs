@@ -19,7 +19,7 @@ pub(super) fn body(model: &Value, messages: &[Value], tools: &[Value]) -> Result
                 json!({"functionResponse":{"id":message["tool_call_id"],"name":message["name"],"response":{"result":message["content"]}}}),
             ]
         } else if let Some(parts) = native(message, "gemini", model) {
-            parts.clone()
+            parts
         } else {
             let mut parts = Vec::new();
             for block in content(&message["content"])? {

@@ -230,9 +230,11 @@ pub(super) fn runtime(cfg: &Value) -> Option<Value> {
         .filter(|n| *n > 0)
         .unwrap_or(16384);
     let max = positive(cfg, "max_tokens", 16384).min(cap);
+    let supports_vision = row["vision"] == true;
     let mut model = json!({"model":id,"model_display_name":row["display_name"].as_str().unwrap_or(id),"provider":"openai-chat","base_url":base_url(cfg),
+        "model_source":"modelscope",
         "api_key":key(cfg)?,"max_tokens":max,"request_timeout":positive(cfg,"timeout",300),
-        "max_context_tokens":row["context_length"].as_u64().unwrap_or_else(||positive(cfg,"max_context_tokens",262144)),"supports_vision":row["vision"]==true,"tool_calling":row["tool_calling"]!=false,
+        "max_context_tokens":row["context_length"].as_u64().unwrap_or_else(||positive(cfg,"max_context_tokens",262144)),"supports_vision":supports_vision,"vision_modalities":if supports_vision { json!(["image"]) } else { json!([]) },"tool_calling":row["tool_calling"]!=false,
         "temperature":1.0,"top_p":1.0});
     if matches!(choice["control"].as_str(), Some("none" | "fixed")) {
         return Some(model);
@@ -368,5 +370,19 @@ mod tests {
             json!({"enable_thinking":true,"reasoning_effort":"max"})
         );
         assert_eq!(model["max_tokens"], 600);
+    }
+
+    #[test]
+    fn runtime_exposes_catalogued_modelscope_image_capabilities() {
+        let vision = runtime(&json!({"api_key":"fixture","selected_model_id":"Qwen/Qwen3.8-27B"}))
+            .expect("catalogued vision model");
+        assert_eq!(vision["model_source"], "modelscope");
+        assert_eq!(vision["supports_vision"], true);
+        assert_eq!(vision["vision_modalities"], json!(["image"]));
+
+        let text = runtime(&json!({"api_key":"fixture","selected_model_id":"ZhipuAI/GLM-5.3"}))
+            .expect("catalogued text model");
+        assert_eq!(text["supports_vision"], false);
+        assert_eq!(text["vision_modalities"], json!([]));
     }
 }

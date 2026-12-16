@@ -11,10 +11,16 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod assistant_frequency;
 pub mod context;
 pub(crate) mod defaults;
+pub mod disk_recovery;
+mod local_media;
 mod pending;
+mod queued_recovery;
 mod runs;
+mod search;
+mod tool_runs;
 mod transcript;
 
 pub struct SessionStore {
@@ -66,6 +72,24 @@ fn validate_id(id: &str) -> Result<()> {
 }
 
 impl SessionStore {
+    /// A worker connection to this exact initialized store, without migration or import.
+    pub(crate) fn reopen_existing(&self) -> Result<Self> {
+        let db =
+            Connection::open_with_flags(&self.database_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != 7 {
+            return Err("Recovery worker requires the existing schema7 session store.".into());
+        }
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        Ok(Self {
+            db,
+            database_path: self.database_path.clone(),
+            base: self.base.clone(),
+            scope: self.scope.clone(),
+        })
+    }
+
     pub fn open(base: &Path, project: &Path) -> Result<Self> {
         Self::open_with_scope(base, config::workspace_metadata(project))
     }
@@ -134,6 +158,7 @@ impl SessionStore {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES ('rebuild'); INSERT INTO stream_chunks(session_id,run_id,kind,content,updated_at) SELECT session_id,run_id,kind,content,updated_at FROM stream_fragments; DELETE FROM stream_fragments;")?;
             tx.commit()?;
         }
+        local_media::initialize(&db)?;
         let mut store = Self {
             db,
             database_path,
@@ -265,6 +290,22 @@ impl SessionStore {
         name: Option<&str>,
         metadata: Map<String, Value>,
     ) -> Result<SessionPage> {
+        self.create_with_selection(name, metadata, true)
+    }
+
+    pub(crate) fn create_unselected(
+        &mut self,
+        metadata: Map<String, Value>,
+    ) -> Result<SessionPage> {
+        self.create_with_selection(None, metadata, false)
+    }
+
+    fn create_with_selection(
+        &mut self,
+        name: Option<&str>,
+        metadata: Map<String, Value>,
+        select: bool,
+    ) -> Result<SessionPage> {
         let id = Uuid::new_v4().simple().to_string();
         let time = now();
         let mut metadata = metadata;
@@ -289,10 +330,12 @@ impl SessionStore {
                 params![id, serde_json::to_string(configuration)?, time],
             )?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO navigation VALUES ('selected',?)",
-            [&id],
-        )?;
+        if select {
+            tx.execute(
+                "INSERT OR REPLACE INTO navigation VALUES ('selected',?)",
+                [&id],
+            )?;
+        }
         tx.commit()?;
         self.page(&id, None, 60)
     }
@@ -306,7 +349,18 @@ impl SessionStore {
         let end = before.unwrap_or(page.6).clamp(0, page.6);
         let start = end.saturating_sub(limit.clamp(1, 200));
         let payloads: Vec<String> = tx.prepare("SELECT payload FROM messages WHERE session_id=? AND sequence>=? AND sequence<? ORDER BY sequence")?.query_map(params![id,start,end], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-        let metadata: Map<String, Value> = serde_json::from_str(&page.4)?;
+        let mut metadata: Map<String, Value> = serde_json::from_str(&page.4)?;
+        disk_recovery::project_metadata(&mut metadata);
+        let latest_run: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id,state FROM task_runs WHERE session_id=? ORDER BY created_at DESC,id LIMIT 1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((run_id, state)) = latest_run {
+            metadata.insert("prompt_run".into(), json!({"run_id":run_id,"state":state}));
+        }
         let messages = payloads
             .into_iter()
             .map(|payload| serde_json::from_str(&payload).map(wire))
@@ -580,19 +634,34 @@ impl SessionStore {
         request["_native_started"] = json!(true);
         if let Some((owner, encoded, state, original)) = existing {
             let original: Value = serde_json::from_str(&original)?;
+            let row = tx.query_row("SELECT * FROM task_runs WHERE id=?", [run_id], runs::task)?;
+            let deferred =
+                queued_recovery::validate_start(&tx, &self.database_path, &row, &request)?;
             if owner != id
                 || serde_json::from_str::<Value>(&encoded)? != *configuration
                 || !["queued", "running"].contains(&state.as_str())
                 || original["_native_started"] == true
-                || original["prompt"] != user["content"]
+                || original["prompt"] != *user.get("raw_prompt").unwrap_or(&user["content"])
             {
                 return Err("Task is already started or its queued content differs.".into());
+            }
+            if deferred {
+                request
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(queued_recovery::FIELD);
             }
             tx.execute(
                 "UPDATE task_runs SET state='running',request=?,updated_at=? WHERE id=?",
                 params![serde_json::to_string(&request)?, time, run_id],
             )?;
+            if deferred {
+                queued_recovery::save_proof(&tx, id, run_id)?;
+            }
         } else {
+            if request.get(queued_recovery::FIELD).is_some() {
+                return Err("Caller metadata cannot establish a native deferred queue.".into());
+            }
             let execution_root = request["executionRoot"]
                 .as_str()
                 .or_else(|| self.scope["workspace_path"].as_str())
@@ -600,6 +669,7 @@ impl SessionStore {
             tx.execute("INSERT INTO task_runs(id,session_id,configuration_revision,configuration,execution_root,state,revision,result,created_at,updated_at,request) VALUES (?,?,?,?,?,'running',1,'{}',?,?,?)",params![run_id,id,configuration_revision,serde_json::to_string(configuration)?,execution_root,time,time,serde_json::to_string(&request)?])?;
         }
         if !already_saved {
+            local_media::record(&tx, &request, user, &self.scope)?;
             insert_messages(&tx, id, count, std::slice::from_ref(user))?;
         }
         tx.execute("UPDATE conversations SET message_count=message_count+?,revision=revision+1,updated_at=? WHERE id=?",params![i64::from(!already_saved),time,id])?;
@@ -631,7 +701,7 @@ impl SessionStore {
         };
         if tx.execute("UPDATE task_runs SET state=?,result=?,revision=revision+1,updated_at=? WHERE id=? AND session_id=? AND state NOT IN ('completed','cancelled','failed')",params![task_state,serde_json::to_string(result)?,now(),run_id,id])? == 0 {return Err("Task is missing or already finalized.".into());}
         tx.execute("INSERT INTO conversation_read_states VALUES (?,1) ON CONFLICT(session_id) DO UPDATE SET unread=1",[id])?;
-        if matches!(state, "cancelled" | "failed") {
+        if matches!(state, "cancelled" | "failed" | "interrupted") {
             pending::interrupt(&tx, run_id)?;
         }
         if state == "completed" {
@@ -718,6 +788,109 @@ mod tests {
                 .is_file()
         );
         Ok(())
+    }
+
+    #[test]
+    fn queued_attachment_runs_match_raw_prompt_and_start_once_after_restart() {
+        for prompt in ["查看图片\r\n😀", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let configuration = json!({"settings":{},"rules":"preserve"});
+            let mut store = SessionStore::open(dir.path(), dir.path()).unwrap();
+            let page = store
+                .create(
+                    None,
+                    Map::from_iter([("runtime_config".into(), configuration.clone())]),
+                )
+                .unwrap();
+            let request =
+                json!({"prompt":prompt,"attachments":[{"path":"image.png","kind":"image"}]});
+            store
+                .register_run(
+                    &page.id,
+                    "queued-image",
+                    &configuration,
+                    page.revision,
+                    "project",
+                    &request,
+                )
+                .unwrap();
+            drop(store);
+            let mut store = SessionStore::open(dir.path(), dir.path()).unwrap();
+            let user = json!({"role":"user","content":format!("{prompt}\n[image attachment]"),"raw_prompt":prompt,"attachments":request["attachments"]});
+            store
+                .begin_run(
+                    &page.id,
+                    "queued-image",
+                    &configuration,
+                    page.revision,
+                    &request,
+                    &user,
+                )
+                .unwrap();
+            assert!(
+                store
+                    .begin_run(
+                        &page.id,
+                        "queued-image",
+                        &configuration,
+                        page.revision,
+                        &request,
+                        &user,
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.history(&page.id).unwrap(), vec![user]);
+            let runs = store.list_runs(&page.id, 10).unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0]["state"], "running");
+            assert_eq!(runs[0]["request"]["prompt"], prompt);
+            assert_eq!(runs[0]["request"]["_native_started"], true);
+        }
+    }
+
+    #[test]
+    fn queued_attachment_runs_reject_changed_raw_prompt_without_saving_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::open(dir.path(), dir.path()).unwrap();
+        let configuration = json!({"settings":{}});
+        let page = store
+            .create(
+                None,
+                Map::from_iter([("runtime_config".into(), configuration.clone())]),
+            )
+            .unwrap();
+        let request = json!({"prompt":"original"});
+        store
+            .register_run(
+                &page.id,
+                "queued-image",
+                &configuration,
+                page.revision,
+                "project",
+                &request,
+            )
+            .unwrap();
+        for user in [
+            json!({"role":"user","content":"expanded attachment","raw_prompt":"changed"}),
+            json!({"role":"user","content":"changed"}),
+        ] {
+            assert!(
+                store
+                    .begin_run(
+                        &page.id,
+                        "queued-image",
+                        &configuration,
+                        page.revision,
+                        &request,
+                        &user,
+                    )
+                    .is_err()
+            );
+        }
+        assert!(store.history(&page.id).unwrap().is_empty());
+        let runs = store.list_runs(&page.id, 10).unwrap();
+        assert_eq!(runs[0]["state"], "queued");
+        assert!(runs[0]["request"].get("_native_started").is_none());
     }
 
     #[test]

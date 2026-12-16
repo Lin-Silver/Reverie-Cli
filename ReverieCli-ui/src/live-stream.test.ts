@@ -42,6 +42,23 @@ describe("live stream batching", () => {
     expect(late.events).toEqual(current.events);
     expect(late.segments).toEqual(current.segments);
   });
+  it("keeps one Thinking Tool lifecycle across intervening native reasoning and repeated completion", () => {
+    const start = { event: "tool_start", tool_call_id: "public-think", tool_name: "deep_think", arguments: { thought: "Public evidence 原文😀" } };
+    let current = mergeLiveTurnBatch({ ...turn, assistantText: "", reasoningText: "", segments: [] }, {
+      ...emptyLiveTurnBatch(), events: [start], ordered: [{ kind: "activity", event: start }],
+    });
+    current = mergeLiveTurnBatch(current, { ...emptyLiveTurnBatch(), reasoningText: "Native trace", ordered: [{ kind: "reasoning", text: "Native trace" }] });
+    const result = { event: "tool_result", tool_call_id: "public-think", success: true, output: "Thought recorded. Now act on it -- call a real tool or answer the user." };
+    current = mergeLiveTurnBatch(current, { ...emptyLiveTurnBatch(), events: [result, result, start] });
+    expect(current.reasoningText).toBe("Native trace");
+    expect(current.assistantText).toBe("");
+    expect(current.events).toHaveLength(1);
+    expect(current.segments).toMatchObject([
+      { kind: "activity", events: [{ tool_call_id: "public-think", tool_name: "deep_think", arguments: { thought: "Public evidence 原文😀" }, status: "success" }] },
+      { kind: "reasoning", text: "Native trace" },
+    ]);
+  });
+
   it("keeps tool arguments and closes working state when a result omits status", () => {
     const start = { event: "tool_start", tool_call_id: "list-1", tool_name: "task_manager", arguments: { action: "list" }, status: "working" };
     const existing = mergeLiveTurnBatch({ ...turn, events: [], segments: [] }, { ...emptyLiveTurnBatch(), events: [start] });

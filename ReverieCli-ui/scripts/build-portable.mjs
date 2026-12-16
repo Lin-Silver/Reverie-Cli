@@ -73,7 +73,7 @@ const extraction = walkFiles(unpackedRoot).sort().map((file) => {
   File "/oname=${path.basename(file).replaceAll("$", () => "$$")}" "${nsisPath(path.toNamespacedPath(file))}"
   IfErrors extract_failed`;
 }).join("\n");
-const numericVersion = `${packageJson.version}.0`.split(".").slice(0, 4).join(".");
+const numericVersion = `${packageJson.version.replace(/[-+].*$/, "")}.0`.split(".").slice(0, 4).join(".");
 const cacheChecks = [`.reverie-build-${buildId}`, ...runtimeFiles].map((file) =>
   `  IfFileExists "$INSTDIR\\${file.replaceAll("/", "\\")}" 0 \${miss}`,
 ).join("\n");

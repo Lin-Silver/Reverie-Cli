@@ -4,6 +4,14 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod anthropic;
+#[cfg(test)]
+#[path = "provider/client_identity_tests.rs"]
+mod client_identity_tests;
+pub(crate) mod compatibility;
+#[cfg(test)]
+#[path = "provider/compatibility_tests.rs"]
+mod compatibility_tests;
+pub(crate) mod custom_reasoning;
 mod gemini;
 mod request;
 mod responses;
@@ -11,6 +19,49 @@ use request::Transport;
 
 pub fn transport_name(name: &str) -> Result<&'static str> {
     Ok(Transport::parse(name)?.name())
+}
+
+pub(crate) fn request_body(
+    model: &Value,
+    messages: &[Value],
+    tools: &[Value],
+    stream: bool,
+) -> Result<Value> {
+    let transport = Transport::parse(model["provider"].as_str().unwrap_or("openai-chat"))?;
+    let body = transport.body(model, messages, tools, stream)?;
+    match reasoning_scope(model, transport) {
+        Some(scope) => Ok(custom_reasoning::process_memory().prepare(&scope, &body)?),
+        None => Ok(body),
+    }
+}
+
+fn reasoning_scope(model: &Value, transport: Transport) -> Option<custom_reasoning::Scope> {
+    if transport != Transport::Chat {
+        return None;
+    }
+    let mut canonical = model.clone();
+    canonical["provider"] = json!(transport.name());
+    custom_reasoning::Scope::for_model(&canonical)
+}
+
+fn stream_usage_rejected(status: u16, text: &str) -> bool {
+    let text = text.to_lowercase();
+    [400, 422].contains(&status)
+        && ["stream_options", "include_usage"]
+            .iter()
+            .any(|field| text.contains(field))
+        && [
+            "unsupported",
+            "not supported",
+            "unknown",
+            "unrecognized",
+            "unexpected",
+            "not permitted",
+            "not allowed",
+            "extra inputs",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +102,19 @@ impl ModelTurn {
             Transport::Responses => self.responses_delta(value, emit),
             Transport::Anthropic => self.anthropic_delta(value, emit),
             Transport::Gemini => self.gemini_delta(value, emit),
+        }
+    }
+
+    fn full(&mut self, transport: Transport, value: &Value, emit: &impl Fn(Value)) -> Result<()> {
+        if transport == Transport::Chat && value["choices"][0]["message"].is_object() {
+            let mut complete = value.clone();
+            complete["choices"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("delta");
+            self.chat_delta(&complete, emit)
+        } else {
+            self.delta(transport, value, emit)
         }
     }
 
@@ -193,18 +257,26 @@ impl Events {
 
 pub struct ProviderClient {
     client: reqwest::Client,
+    compatibility_client: reqwest::Client,
 }
 
 impl ProviderClient {
     pub fn new(proxy: Option<&str>) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(90));
-        if let Some(proxy) = proxy.filter(|value| !value.trim().is_empty()) {
-            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-        }
+        let builder = || -> Result<reqwest::ClientBuilder> {
+            let mut builder = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(90));
+            if let Some(proxy) = proxy.filter(|value| !value.trim().is_empty()) {
+                builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+            }
+            Ok(builder)
+        };
         Ok(Self {
-            client: builder.build()?,
+            client: builder()?.build()?,
+            compatibility_client: builder()?
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
         })
     }
 
@@ -217,10 +289,15 @@ impl ProviderClient {
         cancel: &CancellationToken,
         emit: impl Fn(Value),
     ) -> Result<ModelTurn> {
+        if config["api_compatibility"] == true {
+            return self
+                .compatibility_chat(model, config, messages, tools, cancel, &emit)
+                .await;
+        }
         let transport = Transport::parse(model["provider"].as_str().unwrap_or("openai-chat"))?;
         let stream = config["stream_responses"].as_bool().unwrap_or(true);
         let address = transport.address(model, stream)?;
-        let body = transport.body(model, messages, tools, stream)?;
+        let body = request_body(model, messages, tools, stream)?;
         let mut request = self
             .client
             .post(address)
@@ -232,16 +309,10 @@ impl ProviderClient {
                     .max(1),
             ))
             .json(&body);
-        request = transport.authenticate(request, model)?;
-        if let Some(headers) = model["custom_headers"].as_object() {
-            for (name, value) in headers {
-                request = request.header(
-                    name,
-                    value.as_str().ok_or("Custom header values must be text.")?,
-                );
-            }
-        }
-        let mut response = self.send(request, config, cancel, &emit).await?;
+        request = Self::request_headers(request, transport, model, stream)?;
+        let mut response = self
+            .send(request, &body, model, config, cancel, &emit)
+            .await?;
         if !response.status().is_success() {
             return Err(format!("Provider returned HTTP {}.", response.status()).into());
         }
@@ -254,7 +325,7 @@ impl ProviderClient {
                 .is_some_and(|value| value.contains("text/event-stream"))
         {
             let value = tokio::select! {_ = cancel.cancelled()=>return Err("Run cancelled.".into()),result=response.json::<Value>()=>result.map_err(|error|format!("Provider response failed: {}",error.without_url()))?};
-            turn.delta(transport, &value, &emit)?;
+            turn.full(transport, &value, &emit)?;
             if transport != Transport::Chat && !turn.finished {
                 return Err("Provider response has no completed generation record.".into());
             }
@@ -304,9 +375,55 @@ impl ProviderClient {
         Ok(turn)
     }
 
+    fn request_headers(
+        mut request: reqwest::RequestBuilder,
+        transport: Transport,
+        model: &Value,
+        stream: bool,
+    ) -> Result<reqwest::RequestBuilder> {
+        if model["model_source"] != "codex" {
+            request = transport.authenticate(request, model)?;
+        }
+        if model["model_source"] == "codex" {
+            for (name, value) in model["native_headers"]
+                .as_object()
+                .ok_or("Codex native headers are unavailable.")?
+            {
+                request = request.header(
+                    name,
+                    value.as_str().ok_or("Codex native header must be text.")?,
+                );
+            }
+            request = request.header(
+                "accept",
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            );
+        } else if model["model_source"] != "opencode"
+            && let Some(headers) = model["custom_headers"].as_object()
+        {
+            let mut overrides = reqwest::header::HeaderMap::new();
+            for (name, value) in headers {
+                overrides.insert(
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
+                    reqwest::header::HeaderValue::from_str(
+                        value.as_str().ok_or("Custom header values must be text.")?,
+                    )?,
+                );
+            }
+            request = request.headers(overrides);
+        }
+        Ok(request)
+    }
+
     async fn send(
         &self,
-        request: reqwest::RequestBuilder,
+        mut request: reqwest::RequestBuilder,
+        body: &Value,
+        model: &Value,
         config: &Value,
         cancel: &CancellationToken,
         emit: &impl Fn(Value),
@@ -316,11 +433,90 @@ impl ProviderClient {
         if !initial.is_finite() || initial < 0.0 {
             return Err("API retry backoff must be finite and nonnegative.".into());
         }
-        for attempt in 0..=retries {
-            let next = request
+        let scope = reasoning_scope(
+            model,
+            Transport::parse(model["provider"].as_str().unwrap_or("openai-chat"))?,
+        );
+        let mut compatibility_body = body.clone();
+        let mut attempt = 0;
+        loop {
+            let mut next = request
                 .try_clone()
                 .ok_or("Provider request cannot be retried.")?;
+            if model["model_source"] == "opencode" {
+                next = next.headers(crate::request_identity::headers(
+                    model,
+                    &config["request_context"],
+                )?);
+            }
             let response = tokio::select! { _ = cancel.cancelled()=>return Err("Run cancelled.".into()), response=next.send()=>response };
+            let response = match response {
+                Ok(mut rejected)
+                    if rejected.status().is_client_error()
+                        && rejected.status().as_u16() != 429
+                        && (scope.is_some()
+                            || [400, 422].contains(&rejected.status().as_u16())
+                                && compatibility_body["stream_options"].is_object())
+                        && (rejected.status().as_u16() != 402
+                            || !rejected.headers().contains_key("retry-after")
+                            || attempt == retries) =>
+                {
+                    let status = rejected.status();
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = tokio::select! {
+                        _=cancel.cancelled()=>return Err("Run cancelled.".into()),
+                        value=rejected.chunk()=>value.map_err(|_|format!("Provider returned HTTP {status}."))?
+                    } {
+                        if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+                            return Err(format!("Provider returned HTTP {status}.").into());
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    let boundary = if cancel.is_cancelled() {
+                        custom_reasoning::RetryBoundary::Blocked
+                    } else {
+                        custom_reasoning::RetryBoundary::BeforeOutput
+                    };
+                    let error_text = String::from_utf8_lossy(&bytes);
+                    if !cancel.is_cancelled()
+                        && compatibility_body["stream_options"].is_object()
+                        && stream_usage_rejected(status.as_u16(), &error_text)
+                    {
+                        compatibility_body
+                            .as_object_mut()
+                            .ok_or("Provider request body must be an object.")?
+                            .remove("stream_options");
+                        request=request.try_clone().ok_or("Provider request cannot be rebuilt after a usage-option rejection.")?.json(&compatibility_body);
+                        emit(
+                            json!({"type":"model.compatibility_retry","reason":"unsupported_stream_usage"}),
+                        );
+                        continue;
+                    }
+                    if let Some(scope) = scope.as_ref()
+                        && let Some(narrowed) = custom_reasoning::process_memory()
+                            .narrow_after_rejection(
+                                scope,
+                                &compatibility_body,
+                                status.as_u16(),
+                                &error_text,
+                                boundary,
+                            )?
+                    {
+                        compatibility_body = narrowed.body;
+                        request = request.try_clone().ok_or("Provider request cannot be rebuilt after a compatibility rejection.")?.json(&compatibility_body);
+                        emit(
+                            json!({"type":"model.compatibility_retry","dropped_through":narrowed.dropped_through,"reason":"unsupported_reasoning_parameters"}),
+                        );
+                        continue;
+                    }
+                    return Err(if cancel.is_cancelled() {
+                        "Run cancelled.".into()
+                    } else {
+                        format!("Provider returned HTTP {status}.").into()
+                    });
+                }
+                response => response,
+            };
             let mut cooldown = 0.0;
             let retry = match &response {
                 Ok(response) => {
@@ -368,8 +564,8 @@ impl ProviderClient {
                 json!({"type":"model.retry","attempt":attempt+1,"delay_seconds":delay.as_secs_f64()}),
             );
             tokio::select! { _ = cancel.cancelled()=>return Err("Run cancelled.".into()), _ = tokio::time::sleep(delay)=>{} }
+            attempt += 1;
         }
-        unreachable!("a finite retry loop always returns")
     }
 }
 

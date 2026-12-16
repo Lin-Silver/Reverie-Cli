@@ -14,7 +14,7 @@
   "scripts": {
     "clean": "node scripts/clean.mjs",
     "build:kernel": "node scripts/build-kernel.mjs",
-    "build:main": "tsc -p tsconfig.electron.json",
+    "build:main": "node scripts/patch-node-pty.mjs && tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
     "check:i18n": "node scripts/check-i18n-keys.mjs",
     "typecheck": "npm run check:i18n && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
@@ -75,7 +75,6 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "build/generated/reverie-trusted-kernels.json",
       "package.json"
     ],
     "extraFiles": [

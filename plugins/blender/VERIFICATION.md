@@ -1,7 +1,9 @@
 # Blender Skill and browser/OBS avatar verification
 
-Validated on Windows x64 on 2026-11-06. The accepted output is a browser/OBS 2D
-portrait avatar with an editable Blender scene. Further 3D reconstruction testing
+Functional checks were recorded on Windows x64 on 2026-11-06 for a browser/OBS
+2D portrait avatar with an editable Blender scene. Those checks do not establish
+visual quality or user acceptance; the user reported objectionable shoulder
+stretching in the produced movement. Further 3D reconstruction testing
 was stopped at the user's request.
 
 The Blender plugin automatically registers the pinned RuiC Skill when enabled
@@ -67,10 +69,14 @@ hidden anatomy. Keep the controlling browser visible for live use: background
 throttling and system sleep can reduce update frequency. After three seconds
 without pose updates, the output restores independent movement.
 
-## Official plugin packages
+## Historical four-plugin packages
 
-The release workflow builds Blender **0.6.0**, Game Models **0.2.1**, Ren'Py
+The 2026-11-06 workflow built Blender **0.6.0**, Game Models **0.2.1**, Ren'Py
 **0.2.1**, and Live2D **0.2.1**. It preserves upstream application runtime
 versions, verifies the Blender archive SHA-256, handshakes each executable and
 publishes four EXEs plus their version/hash/size manifest. Executables are
 uploaded before the manifest; unrelated existing assets are retained.
+
+## Current distribution boundary — 2026-12-12
+
+The current workflow and public `plugins-latest` inventory contain Blender, Game Models and Ren'Py: three EXEs plus one manifest. Official Live2D/Cubism was removed; the four-plugin figures above remain historical. No plugin binary or new portrait animation was executed during this documentation correction.

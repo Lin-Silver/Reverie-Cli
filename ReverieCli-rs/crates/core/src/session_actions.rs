@@ -1,5 +1,10 @@
 use crate::{Kernel, Result, string};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+#[path = "session_actions/view_tests.rs"]
+mod view_tests;
 
 impl Kernel {
     pub(super) fn handle_transcript(
@@ -7,6 +12,18 @@ impl Kernel {
         action: &str,
         payload: &Value,
     ) -> Result<(&'static str, Value)> {
+        self.handle_transcript_with_cancel(action, payload, &CancellationToken::new())
+    }
+
+    pub(crate) fn handle_transcript_with_cancel(
+        &mut self,
+        action: &str,
+        payload: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(&'static str, Value)> {
+        if cancel.is_cancelled() {
+            return Err("Session operation cancelled before changing the transcript.".into());
+        }
         let id = string(payload, "sessionId")?;
         if action == "exportSession" {
             let transcript = self.session_store()?.export_transcript(id)?;
@@ -39,11 +56,90 @@ impl Kernel {
                 payload["confirmed"] == true,
             )?
         };
+        if !self.assistant_mode {
+            let sync = (|| -> Result<()> {
+                let transcript = self.session_store()?.export_transcript(&page.id)?;
+                let messages = transcript["messages"]
+                    .as_array()
+                    .ok_or("Stored transcript messages are invalid.")?;
+                let visible = crate::views::visible_view_references(messages);
+                let store = self.view_store()?.with_cancellation(cancel.clone());
+                if action == "forkSession" {
+                    store.fork_session(id, &page.id, &visible)
+                } else {
+                    store.restrict_visible(&page.id, &visible)
+                }
+            })();
+            if let Err(error) = sync {
+                return Err(format!("Transcript already committed for session {} at revision {}; view synchronization did not complete: {error}. Earlier commits were retained; do not automatically repeat this operation.", page.id, page.revision).into());
+            }
+        }
         self.view_session = Some(page.id.clone());
         let skills = self.skills_state(Some(&page.id), false)?;
         Ok((
             "session.updated",
             json!({"session":page,"sessions":self.session_store()?.list()?,"skills":skills}),
+        ))
+    }
+
+    pub(crate) fn handle_delete_sessions(
+        &mut self,
+        action: &str,
+        payload: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(&'static str, Value)> {
+        if payload["confirmed"] != true {
+            return Err("Deleting sessions requires confirmed=true.".into());
+        }
+        let ids = if action == "deleteSession" {
+            vec![string(payload, "sessionId")?.to_owned()]
+        } else {
+            payload["sessionIds"]
+                .as_array()
+                .ok_or("sessionIds must be an array.")?
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or("Session identifier must be text.")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if ids.is_empty() {
+            return Err("At least one session id is required.".into());
+        }
+        for id in &ids {
+            self.session_store()?.page(id, None, 1)?;
+            if id == "aio-mainline" {
+                return Err("The persistent AiO mainline cannot be deleted.".into());
+            }
+        }
+        let mut committed = Vec::new();
+        for id in &ids {
+            if cancel.is_cancelled() {
+                return Err(format!("Session deletion cancelled; committed session deletions {committed:?} were retained.").into());
+            }
+            self.session_store()?.delete(id)?;
+            committed.push(id.clone());
+            if self.view_session.as_ref() == Some(id) {
+                self.view_session = None;
+            }
+            if !self.assistant_mode {
+                let cleanup = self
+                    .view_store()
+                    .and_then(|store| store.with_cancellation(cancel.clone()).delete_session(id));
+                if let Err(error) = cleanup {
+                    return Err(format!("Session deletion already committed for {committed:?}; view cleanup did not complete: {error}. Retained cleanup requires explicit retry; no transcript was restored.").into());
+                }
+            }
+        }
+        Ok((
+            if action == "deleteSession" {
+                "session.updated"
+            } else {
+                "sessions.deleted"
+            },
+            json!({"deleted_session_ids":ids,"session":null,"sessions":self.session_store()?.list()?}),
         ))
     }
 }

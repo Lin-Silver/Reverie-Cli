@@ -1,5 +1,19 @@
 # Permission Levels and Dangerous Operations
 
+## Rust 3.0 policy
+
+The current native permission modes are `strict`, `normal`, `auto` and `full_access`. Legacy `default` maps to `normal`, and `auto_check` maps to `auto`. Terminal selection uses `/permission <mode>` and `/permission fallback wait|deny`. Desktop retains its separate `/permission mode <mode>` parser; see the [Desktop command boundary](DESKTOP_GUIDE.md#-指令的真实边界).
+
+[permissions.rs](../ReverieCli-rs/crates/core/src/permissions.rs) owns normalization and persisted grants, and [host/approval.rs](../ReverieCli-rs/crates/core/src/host/approval.rs) owns enforcement. Normal mode asks for terminal commands, strict asks for calls, auto uses review with an explicit wait/deny failure fallback, and full_access bypasses that approval layer. Capability levels, mode tool visibility, confined paths, command policy and subsystem trust checks are separate gates; full_access does not establish an OS sandbox or a general exemption from those gates.
+
+Approvals can be scoped once/session/project/global where the native request offers those choices. Command grants bind canonical operands/options and execution identity. Computer Use still checks `permission_level=full_control`. Use actual request choices and runtime errors; the old Python default and blanket deletion/interpreter claims below are not universal Rust guarantees.
+
+Conversation rewind, saved model-context recovery and disk checkpoint rollback are separate operations. See [CLI](CLI_COMMANDS.md), [storage](CONFIGURATION.md) and [the checkpoint plan](../tasks/rust-3.0/checkpoint-recovery-plan.md). This documentation audit did not perform any mutation/recovery exercise or security penetration test.
+
+## Python 2.5.5 historical policy
+
+The following implementation details apply to the Python runtime and its then-supported tools. They are preserved for compatibility review, not applied as the current Rust policy.
+
 Reverie applies tool permissions in software, both when tools are advertised to the model and immediately before execution. Configure the level in `config.json`:
 
 ```json

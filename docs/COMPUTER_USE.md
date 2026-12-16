@@ -1,4 +1,26 @@
-# Computer Use 内置工具
+# Computer Use：Rust 与历史兼容
+
+核对日期：2026-12-12。Rust 工具的权威 schema 在 [host/computer.rs](../ReverieCli-rs/crates/core/src/host/computer.rs)，原生组件版本和摘要在 [manifest.json](../ReverieCli-rs/resources/computer-use/manifest.json)。旧 Python 的 29 项工具并不等于 Rust 已全部提供。
+
+## Rust 当前入口
+
+Rust 定义的工具包括状态、应用/显示器/窗口列表、窗口操作、snapshot、screenshot、find、wait、get/is、click、focus、按键、文本/值/状态/选择、滚动和 scroll_to；Windows 另有物理拖拽。实际可用工具取决于组件安装、模式与权限，先查看当前 `listTools` 和 `computer_status`，再使用返回 schema。
+
+常见观察流程是 `computer_list_windows` → 选定 `window_id` → `computer_snapshot` 或 `computer_find` → 使用此次观察的完整 ref → 操作后重新观察/读回。`computer_screenshot` 明确返回模型可见图片及其坐标身份；只有模型实际收到图像后才可使用该身份。普通 ref 点击和 `physical=true` 的图片坐标点击是两种互斥参数形式；不要套用旧 Controller 的数字索引或自动选窗口规则。
+
+除基础状态诊断外，当前电脑工具要求 `security.permission_level=full_control`，并受[审批策略](SECURITY_PERMISSIONS.md)、会话身份和桌面占用约束。停止/超时后的交付状态必须保留；结果不确定时先观察实际效果，不盲目重放输入。操作系统可访问树的完整不等于所有视觉内容都有语义元素。
+
+当前准备脚本 [prepare-computer-use.mjs](../scripts/prepare-computer-use.mjs) 校验并复制固定 agent-desktop 1.2.0 / JSON 2.6 组件、LICENSE 和 manifest。Windows x64、Linux x64、macOS arm64/x64 存在固定资源清单；清单和打包路径不证明相应平台操作权限、完整输入、DPI 或实机应用验收已通过。
+
+完整的 Windows 非活动桌面后台控制、系统 IME、真实拖拽和无干扰输入仍按 [BG 计划](../tasks/rust-3.0/background-computer-control-plan.md) 验收。旧前台工具成功不能代替这一要求。
+
+<a id="python-computer-use"></a>
+
+## Python 2.5.5 的 29 项工具与分发记录
+
+以下保留 Python schema、坐标和原生组件适配细节。路径以 `ReverieCli-py/` 为源根；其中“本轮验收”指原记录日期，当前不重新背书原运行资料的存在或新版本通过。
+
+## Computer Use 内置工具
 
 Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内置工具。Windows x64 包内置 agent-desktop 1.2.0；运行时不安装依赖、不查询 PATH、不通过 PowerShell 或 MCP 转发桌面操作。
 
@@ -6,7 +28,7 @@ Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内
 
 核心路线是不依赖截图和像素匹配的无障碍语义控制。截图和物理鼠键是显式补充能力；普通观察、语义点击和语义输入不会为了执行操作而接管指针或前台焦点。
 
-## 开始使用
+### 开始使用
 
 1. 在模型选择器选择模型，并按原有设置启用 `full_control`。`computer_status` 可以在基础只读权限下诊断引擎；其他桌面观察和操作都要求 `full_control`。
 2. 通过 `computer_list_windows` 得到目标 `window_id`，再调用 `computer_snapshot`。多个候选必须明确选择。
@@ -15,7 +37,7 @@ Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内
 
 文本模型使用无障碍树。视觉模型可以额外接收截图。截图也会保存为 PNG，供界面的文件预览打开；文本模型和启用纯文本 API Compatibility 的会话不会接收图片，也不能使用图片坐标。
 
-## 工具接口
+### 工具接口
 
 完整机器可读 schema 由 `reverie/tools/computer.py` 定义。所有工具拒绝未知参数、错误枚举、越界数字和不符合嵌套结构的值。常用 `timeout_ms` 范围为 1–60000，默认 5000；原生子进程另有 2 秒退出余量。
 
@@ -53,7 +75,7 @@ Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内
 
 `role` 应使用观察结果中的标准名称，例如 `textfield`、`button`、`combobox`、`option`、`treeitem`。下拉框支持哪些操作取决于应用的 UI Automation provider：若容器不支持 Select，应先观察它的展开能力，再定位具体 option；不要将“没有提供此模式”误当作元素不存在。
 
-## 引用、坐标与结果
+### 引用、坐标与结果
 
 - 引用属于创建它的原生 session。每个活跃 Reverie 会话拥有独立随机命名空间；切换会话、清空历史或恢复同一个会话都会废弃旧运行时。磁盘历史不能恢复引用的操作权限。
 - `complete`、`truncated`、`identity_unproven` 必须参与判断。过大的结果保存至项目工具结果目录；发送给模型的结果仍是有效 JSON，并明确标记不完整，保留交付、错误和目标信息。条件等待只返回条件及完整性信息，不额外发送整个树。
@@ -63,7 +85,7 @@ Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内
 - `ToolResult.data.computer_use` 保留 JSON 2.6 envelope，输出和错误中都保留结构化信息。`ok=true` 表示引擎调用返回成功，不等于用户任务完成。`delivered_unverified`、`delivery_uncertain` 或 `unknown` 不能自动重放；`retry=unsafe` 必须先重新观察。没有窗口或焦点变化不证明动作未发生。
 - 当前模型请求在所有关联工具结果之后携带图片，适配 Chat Completions、Responses 与 Anthropic。历史只存路径/会话图片标记，不存 base64。会话压缩保留近期桌面交付状态；旧截图不会因恢复历史而重新获得坐标权限。剪贴板图片可供视觉模型查看，但没有桌面坐标空间。
 
-## 权限、取消与兼容
+### 权限、取消与兼容
 
 工具分别声明 `read_only` 和 `required_permission`，并沿用 `default / auto_check / strict` 审批策略。主代理的桌面工具不可并行；原生引擎还提供跨进程交互锁。子代理看不到桌面 schema，直接调用新名称和旧别名也会被拒绝。
 
@@ -77,7 +99,7 @@ Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内
 
 `complete=true` 仅表示已完整遍历应用提供的无障碍树，不证明所有可见控件都被该 provider 暴露。若渲染内容未暴露，应报告缺少无障碍证据；视觉模型可显式请求截图，文本模型不可猜测坐标。
 
-## 构建与分发
+### 构建与分发
 
 固定版本和来源见 `ReverieCli-py/reverie/computer_use/native_manifest.json`：
 
@@ -92,3 +114,125 @@ Reverie 在 `reverie` 和 `aio` 模式中提供相同的 29 个 `computer_*` 内
 上游参考：[发布版本](https://github.com/vercel-labs/agent-desktop/releases/tag/v1.2.0)、[引用机制](https://github.com/vercel-labs/agent-desktop/blob/v1.2.0/apps/docs/content/docs/snapshots-and-refs.mdx)、[JSON 结果协议](https://github.com/vercel-labs/agent-desktop/blob/v1.2.0/apps/docs/content/docs/json-output.mdx)。Reverie 的 Python 工具、权限和模型适配是本项目实现，原生二进制保持上游发行版本。
 
 本轮验收事实与限制见 [初次验证记录](verification/computer-use-2026-11-05.md) 和 [实机与 Harness² 补充记录](verification/computer-use-live-harness2-2026-11-05.md)。Windows ARM64、macOS、Linux、通知中心管理和操作动画不在本轮验收范围内。
+
+
+<a id="legacy-controller"></a>
+
+## 更早的 Controller 实现记录
+
+以下嵌入式 Python/UIAutomation 设计已被后续 native runtime 替代；保留迁移理由和当时行为，不用于当前调用。
+
+## Computer Controller
+
+> Historical implementation notes: AiO replaces this mode entry. Current assistant usage and migration are documented in [AiO and conversations](AIO_CONVERSATIONS.md); the current desktop tool runtime is documented in [Computer Use](COMPUTER_USE.md). The embedded runtime described below belongs to the earlier implementation.
+
+Computer Controller uses an embedded Python implementation of the
+Open Computer Use MCP contract. It does not start an MCP child process, and the
+legacy single-surface `computer_control` tool it replaced has been removed.
+
+### Desktop tools
+
+The mode exposes the nine upstream-compatible tools:
+
+- `list_apps`
+- `get_app_state`
+- `click`
+- `perform_secondary_action`
+- `scroll`
+- `drag`
+- `type_text`
+- `press_key`
+- `set_value`
+
+plus one Reverie addition:
+
+- `launch_app` — start a program, document, or URL that is not running yet.
+
+Call `get_app_state` once per assistant turn before acting on an app. The
+result contains a screenshot and an indexed Windows UI Automation tree.
+Prefer `element_index` and semantic actions. Screenshot-relative coordinates
+are the fallback for canvas surfaces that do not expose useful accessibility
+elements.
+
+`launch_app` exists because the upstream contract can only act on windows that
+already exist, which left "open Edge" solvable only by hunting for a desktop
+icon. It resolves bare executable names (`msedge`, `notepad`) through the same
+App Paths lookup the Run dialog uses, accepts full paths, documents, and URLs,
+and takes an `arguments` string — so `launch_app(target="msedge",
+arguments="https://www.youtube.com")` opens the browser directly on the page.
+
+#### Action verification
+
+Every action tool observes the desktop before and after it acts and reports
+what changed: new or closed windows, retitled windows, minimize/restore, the
+foreground window, and the focused element. `set_value` reads the value back,
+and `scroll` reports the scroll percentage it moved through.
+
+This matters because unconditional success reports are indistinguishable from
+no-ops. A single left click on a desktop icon only *selects* it, so a report of
+"No window, title, or focus change was observed" is the signal to use
+`perform_secondary_action(action="Invoke")`, `click_count=2`, or `launch_app`
+instead of continuing as though the app had opened.
+
+#### Keyboard input
+
+`type_text` sends literal text. Braces are escaped before they reach
+`uiautomation`, which otherwise reads `{a}` as the key `a` and raises on
+`{braces}`; parentheses, `+`, `^`, `%` and `~` are already literal because they
+only group keys while a modifier is being held.
+
+Keystrokes are delivered one Unicode event at a time and Windows can mistype
+them under load, so `type_text` reads the focused field back and compares it
+with what was sent. It reports `Typed N character(s)` only when the text is
+actually there; otherwise it says the send is unverified and quotes what the
+field really holds, because a silently mistyped URL is worse than a failure —
+the model treats it as fact. `set_value` writes an exact string in one step and
+is the better tool when the target exposes a value.
+
+`press_key` diffs the focused value as well as the window list, so a key that
+only edits text — Notepad's F5 timestamp, for instance — is reported as a real
+change instead of "nothing happened".
+
+#### Coordinate space
+
+Window captures larger than 1400px on the long edge are downscaled before they
+are sent to the model. The accessibility-tree frames and the `x`/`y` arguments
+of `click` and `drag` are expressed in that same downscaled screenshot space,
+and `get_app_state` states the scale factor whenever it is not 1.0, so there is
+only ever one coordinate system per observation.
+
+#### Window selection
+
+`get_app_state` and the action tools rank candidate windows for an app: a
+visible window beats a minimized one, the foreground window beats a background
+one, then the largest window, then the window handle for stability. A target
+that resolves only to a minimized window is restored first, because a minimized
+window reports no accessible bounds at all.
+
+Ranking happens once, in `get_app_state`. Every action then reuses the window
+handle from that observation instead of resolving the app by name again, so an
+app with two windows cannot move the target between the screenshot the model
+read and the click or keystroke based on it.
+
+The Windows adapter runs in the Reverie Python process through
+`uiautomation`; no Go executable or generated PowerShell runtime is required.
+Attribution and the pinned upstream commit are recorded in
+`reverie/computer_use/ATTRIBUTION.md`.
+
+### Main Agent and SubAgents
+
+The main Computer Controller owns desktop state. It does not receive Reverie's
+file mutation or shell execution tools. Repository inspection, script writing,
+code changes, and verification are delegated to a scoped `reverie` SubAgent.
+
+SubAgents never receive desktop-control tools. Their session state is isolated
+from the main Controller session, and their final response is returned to the
+main Agent for the next decision. Use selective context keys rather than
+copying the main conversation into a child.
+
+### Observation storage
+
+Screenshots are stored below the dedicated Computer Controller data root in
+`computer_use/observations/`. Inline image data is relayed only to the current
+model request. Persisted conversation history keeps the textual result and
+image path, not the Base64 payload.

@@ -55,3 +55,14 @@ it("ignores a file response after its owning view is unmounted", async () => {
   await waitFor(() => expect(finish).toBeTypeOf("function")); view.unmount();
   await act(async () => finish({ kind: "text", relativePath: document.relativePath })); expect(screen.queryByText("original")).toBeNull();
 });
+it("binds a screenshot preview to its session and assistant and keeps the snapshot in the app", async () => {
+  const file='C:/outside/computer-use/owned.png';
+  const {root,workbench}=install(operation=>operation==='preview' ? {path:file,relativePath:file,kind:'image',url:'data:image/png;base64,AA==',version:'digest',size:1,modifiedAt:'',totalLines:0,offset:0,next:null,snapshot:true} : undefined);
+  render(<FileBrowser root={root} sessionId="owned-session" assistantId="aio" running={false} requested={{path:file,line:1,sequence:1}} onDraft={vi.fn()}/>);
+  const image=await screen.findByRole('img',{name:file});
+  expect(image.getAttribute('src')).toBe('data:image/png;base64,AA==');
+  expect(workbench).toHaveBeenCalledWith('preview',expect.objectContaining({projectRoot:root,sessionId:'owned-session',assistantId:'aio',file}));
+  const external=screen.getByRole('button',{name:'系统打开'}) as HTMLButtonElement;
+  expect(external.disabled).toBe(true);fireEvent.click(external);
+  expect(workbench).not.toHaveBeenCalledWith('open-editor',expect.anything());
+});

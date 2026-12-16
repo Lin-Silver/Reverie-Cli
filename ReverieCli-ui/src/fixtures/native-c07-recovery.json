@@ -1,0 +1,282 @@
+{
+  "source_report_sha256": "f15874b03b7bdc43e03053820a2475c23495482c9ac28825b35bcc599c429c8d",
+  "executable_sha256": "e0d98ca419f67388ba79e6d8bb7ed66f6f21e41076f7cdc4d7b298d81d839efc",
+  "scope": "Original public c07 SDK wire; owner IDs may be rebound only in controlled component tests, not production or product acceptance.",
+  "inspection": {
+    "id": 5,
+    "type": "recovery",
+    "recovery": {
+      "available": true,
+      "checkpoints": [
+        {
+          "created_at": "2026-12-06T10:52:52.348834300+00:00",
+          "description": "Before request",
+          "file_checkpoints": [
+            "1eba8621-9f09-4e33-9500-c8cda7d0ffc6",
+            "ccf61f30-32f2-4fa1-a6c5-37e9228163ef"
+          ],
+          "id": "314af203-4c30-4dbf-b2c0-7bb611087b94",
+          "message_count": 0,
+          "session_id": "3e519ac59c5f41858597dafd6bb8e79d"
+        }
+      ],
+      "journals": [],
+      "operations": [
+        {
+          "call_id": "write-new",
+          "description": "Created tracked file",
+          "file_operation": {
+            "file_path": "new.txt",
+            "operation": "create"
+          },
+          "id": "ccf61f30-32f2-4fa1-a6c5-37e9228163ef",
+          "operation_type": "file_creation",
+          "run_id": "sdk-recovery-write",
+          "state": "applied",
+          "timestamp": "2026-12-06T10:52:52.611178100+00:00"
+        },
+        {
+          "call_id": "write-existing",
+          "description": "Modified tracked file",
+          "file_operation": {
+            "file_path": "existing.bin",
+            "operation": "modify"
+          },
+          "id": "1eba8621-9f09-4e33-9500-c8cda7d0ffc6",
+          "operation_type": "file_modification",
+          "run_id": "sdk-recovery-write",
+          "state": "applied",
+          "timestamp": "2026-12-06T10:52:52.555116500+00:00"
+        }
+      ],
+      "revision": 6,
+      "session_id": "3e519ac59c5f41858597dafd6bb8e79d",
+      "summary": {
+        "available": true,
+        "can_redo": false,
+        "can_undo": false,
+        "checkpoint_count": 1,
+        "modified_files": [
+          "existing.bin",
+          "new.txt"
+        ],
+        "operation_counts": {
+          "file_creation": 1,
+          "file_modification": 1
+        },
+        "pending_journals": 0,
+        "total_operations": 2,
+        "tracked_tools": [
+          "create_file",
+          "str_replace_editor"
+        ],
+        "unresolved_operations": 0
+      }
+    },
+    "events": []
+  },
+  "conflict": {
+    "id": 7,
+    "type": "rollback.result",
+    "operation_id": "d52535ce-4413-42ff-aab4-606477996ca3",
+    "recovery": {
+      "available": true,
+      "checkpoints": [
+        {
+          "created_at": "2026-12-06T10:52:52.348834300+00:00",
+          "description": "Before request",
+          "file_checkpoints": [
+            "1eba8621-9f09-4e33-9500-c8cda7d0ffc6",
+            "ccf61f30-32f2-4fa1-a6c5-37e9228163ef"
+          ],
+          "id": "314af203-4c30-4dbf-b2c0-7bb611087b94",
+          "message_count": 0,
+          "session_id": "3e519ac59c5f41858597dafd6bb8e79d"
+        }
+      ],
+      "journals": [],
+      "operations": [
+        {
+          "call_id": "write-new",
+          "description": "Created tracked file",
+          "file_operation": {
+            "file_path": "new.txt",
+            "operation": "create"
+          },
+          "id": "ccf61f30-32f2-4fa1-a6c5-37e9228163ef",
+          "operation_type": "file_creation",
+          "run_id": "sdk-recovery-write",
+          "state": "applied",
+          "timestamp": "2026-12-06T10:52:52.611178100+00:00"
+        },
+        {
+          "call_id": "write-existing",
+          "description": "Modified tracked file",
+          "file_operation": {
+            "file_path": "existing.bin",
+            "operation": "modify"
+          },
+          "id": "1eba8621-9f09-4e33-9500-c8cda7d0ffc6",
+          "operation_type": "file_modification",
+          "run_id": "sdk-recovery-write",
+          "state": "applied",
+          "timestamp": "2026-12-06T10:52:52.555116500+00:00"
+        }
+      ],
+      "revision": 6,
+      "session_id": "3e519ac59c5f41858597dafd6bb8e79d",
+      "summary": {
+        "available": true,
+        "can_redo": false,
+        "can_undo": false,
+        "checkpoint_count": 1,
+        "modified_files": [
+          "existing.bin",
+          "new.txt"
+        ],
+        "operation_counts": {
+          "file_creation": 1,
+          "file_modification": 1
+        },
+        "pending_journals": 0,
+        "total_operations": 2,
+        "tracked_tools": [
+          "create_file",
+          "str_replace_editor"
+        ],
+        "unresolved_operations": 0
+      }
+    },
+    "result": {
+      "diagnostic": "preflight",
+      "errors": [
+        "Checkpoint recovery preflight failed; no tracked files were changed."
+      ],
+      "journal_id": null,
+      "message": "Checkpoint recovery preflight failed; no tracked files were changed.",
+      "restored_files": [],
+      "restored_messages": [],
+      "status": "conflict",
+      "success": false
+    },
+    "events": [
+      {
+        "id": 7,
+        "type": "prompt.event",
+        "event": {
+          "operation_id": "d52535ce-4413-42ff-aab4-606477996ca3",
+          "phase": "preflight",
+          "session_id": "3e519ac59c5f41858597dafd6bb8e79d",
+          "type": "recovery.progress"
+        }
+      }
+    ]
+  },
+  "completed": {
+    "id": 11,
+    "type": "rollback.result",
+    "operation_id": "sdk-restore",
+    "recovery": {
+      "available": true,
+      "checkpoints": [
+        {
+          "created_at": "2026-12-06T10:52:52.348834300+00:00",
+          "description": "Before request",
+          "file_checkpoints": [],
+          "id": "314af203-4c30-4dbf-b2c0-7bb611087b94",
+          "message_count": 0,
+          "session_id": "3e519ac59c5f41858597dafd6bb8e79d"
+        }
+      ],
+      "journals": [
+        {
+          "checkpoint_id": "314af203-4c30-4dbf-b2c0-7bb611087b94",
+          "error_count": 0,
+          "id": "47202deb-ee7b-48a2-a174-2cf54a1ec8b7",
+          "paths": [
+            "existing.bin",
+            "new.txt"
+          ],
+          "status": "committed"
+        }
+      ],
+      "operations": [
+        {
+          "call_id": "write-new",
+          "description": "Created tracked file",
+          "file_operation": {
+            "file_path": "new.txt",
+            "operation": "create"
+          },
+          "id": "ccf61f30-32f2-4fa1-a6c5-37e9228163ef",
+          "operation_type": "file_creation",
+          "run_id": "sdk-recovery-write",
+          "state": "reverted",
+          "timestamp": "2026-12-06T10:52:52.611178100+00:00"
+        },
+        {
+          "call_id": "write-existing",
+          "description": "Modified tracked file",
+          "file_operation": {
+            "file_path": "existing.bin",
+            "operation": "modify"
+          },
+          "id": "1eba8621-9f09-4e33-9500-c8cda7d0ffc6",
+          "operation_type": "file_modification",
+          "run_id": "sdk-recovery-write",
+          "state": "reverted",
+          "timestamp": "2026-12-06T10:52:52.555116500+00:00"
+        }
+      ],
+      "revision": 7,
+      "session_id": "3e519ac59c5f41858597dafd6bb8e79d",
+      "summary": {
+        "available": true,
+        "can_redo": false,
+        "can_undo": false,
+        "checkpoint_count": 1,
+        "modified_files": [
+          "existing.bin",
+          "new.txt"
+        ],
+        "operation_counts": {
+          "file_creation": 1,
+          "file_modification": 1
+        },
+        "pending_journals": 0,
+        "total_operations": 2,
+        "tracked_tools": [
+          "create_file",
+          "str_replace_editor"
+        ],
+        "unresolved_operations": 0
+      }
+    },
+    "result": {
+      "errors": [],
+      "journal_id": "47202deb-ee7b-48a2-a174-2cf54a1ec8b7",
+      "message": "Session context and tracked files were restored.",
+      "restored_files": [
+        "existing.bin",
+        "new.txt"
+      ],
+      "restored_message_count": 0,
+      "restored_messages": [],
+      "revision": 7,
+      "status": "completed",
+      "success": true
+    },
+    "events": [
+      {
+        "id": 11,
+        "type": "prompt.event",
+        "event": {
+          "operation_id": "sdk-restore",
+          "phase": "preflight",
+          "session_id": "3e519ac59c5f41858597dafd6bb8e79d",
+          "type": "recovery.progress"
+        }
+      }
+    ]
+  }
+}

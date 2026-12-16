@@ -1,7 +1,15 @@
 import { powerMonitor } from 'electron';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { hostResumeContract } from './host-resume';
 import { AiOWindow,type AiOMessage } from './aio-window';
 type RecordValue=Record<string,unknown>;
 type Request=(action:string,payload:RecordValue)=>Promise<RecordValue>;
+const samePath=(left:unknown,right:unknown)=>{
+  if(typeof left!=='string' || !left || typeof right!=='string' || !right)return false;
+  const a=path.resolve(left),b=path.resolve(right);
+  return process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
+};
 
 export class AiOHost {
   private timer:ReturnType<typeof setInterval>|null=null;
@@ -12,7 +20,7 @@ export class AiOHost {
   private stopped=false;
   private popup:AiOWindow;
   private lastJudgment=0;
-  private tasks=new Map<string,Promise<void>>();
+  private tasks=new Map<string,Promise<unknown>>();
   private taskOwners=new Map<string,RecordValue>();
   private previousControl:{enabled:boolean;paused:boolean}|null=null;
   constructor(private request:Request,private decide:Request,private execute:Request,private workspaces:()=>string[],private navigate:(message:AiOMessage)=>void,private report:(event:RecordValue)=>void,private cancelDecision:()=>Promise<void>=async()=>{}){
@@ -31,15 +39,45 @@ export class AiOHost {
     void this.request('aioRecoverHost',{assistantId:'aio'}).then(async()=>{await this.controlsChanged();}).catch(error=>this.report({type:'aio.error',error:String(error)}));
   }
   stop(){this.stopped=true;if(this.timer)clearInterval(this.timer);this.timer=null;this.popup.stop();}
-  async controlsChanged(){
+  async resume(payload:RecordValue):Promise<RecordValue>{
+    const sessionId=String(payload.sessionId || '');const projectRoot=String(payload.projectRoot || '');
+    if(this.stopped || payload.assistantId!=='aio' || !sessionId || sessionId==='aio-mainline' || !projectRoot)throw new Error('Select an interrupted AiO task branch to continue.');
+    const state=(await this.request('aioState',{assistantId:'aio'})).aio as RecordValue;
+    const task=(state.tasks as RecordValue[]).find(item=>item.branch===sessionId);
+    if(!state.enabled || !task || task.state!=='interrupted' || !samePath(task.workspace,projectRoot))throw new Error('The AiO task is not interrupted in this workspace.');
+    const owner={assistantId:'aio',projectRoot,sessionId};
+    const session=(await this.request('getSession',{...owner,select:false})).session as RecordValue;
+    const metadata=session.metadata as RecordValue;
+    if(session.id!==sessionId || metadata.assistant_id!=='aio' || metadata.task_id!==task.id || metadata.parent!=='aio-mainline' || !samePath(metadata.workspace_path,projectRoot))throw new Error('The saved conversation does not belong to this AiO task.');
+    const runs=(await this.request('listConversationRuns',{...owner,limit:60})).runs as RecordValue[];
+    const recovery=hostResumeContract(runs,owner);
+    const run=recovery?.run;
+    const saved=run?.request as RecordValue|undefined;
+    if(!run || !saved || (run.state!=='interrupted' && !recovery?.review) || run.session_id!==sessionId || saved.runId!==run.id || saved.hostManaged!==true || saved.assistantId!=='aio' || saved.sessionId!==sessionId || !samePath(saved.projectRoot,projectRoot) || !run.configuration || !isDeepStrictEqual(saved.configuration,run.configuration) || saved.acceptance!==task.acceptance || !['prompt','review'].includes(String(saved.runType)))throw new Error('The interrupted AiO task has no matching saved execution contract.');
+    const id=String(task.id);
+    if(this.stopped || this.tasks.has(id))throw new Error('This AiO task is already active or the host stopped.');
+    const resumed={...task,configuration:run.configuration,runType:saved.runType};
+    this.taskOwners.set(id,resumed);
+    const pending=this.run(resumed,true).finally(()=>{this.tasks.delete(id);this.taskOwners.delete(id);});
+    this.tasks.set(id,pending);
+    return pending;
+  }
+  async controlsChanged():Promise<Array<{projectRoot:string;sessionId:string}>>{
     const response=await this.request('aioState',{assistantId:'aio'});const state=response.aio as RecordValue;
+    const controlled:Array<{projectRoot:string;sessionId:string}>=[];
     if(this.judging && (!state.enabled || state.paused || (!state.proactive && this.judgingProactive))){
       this.judgmentCancelled=true;
       await this.cancelDecision();
     }
     if(this.previousControl && (this.previousControl.enabled!==state.enabled || this.previousControl.paused!==state.paused)){
       const action=!state.enabled?'stopPrompt':state.paused?'pausePrompt':'continuePrompt';
-      for(const task of this.taskOwners.values())await this.execute(action,{assistantId:'aio',projectRoot:task.workspace,sessionId:task.branch}).catch(error=>this.report({type:'aio.control-error',task_id:task.id,error:String(error)}));
+      for(const task of this.taskOwners.values()){
+        const projectRoot=String(task.workspace||'');const sessionId=String(task.branch||'');
+        try{
+          await this.execute(action,{assistantId:'aio',projectRoot,sessionId});
+          if(projectRoot && sessionId)controlled.push({projectRoot,sessionId});
+        }catch(error){this.report({type:'aio.control-error',task_id:task.id,error:String(error)});}
+      }
     }
     this.previousControl={enabled:Boolean(state.enabled),paused:Boolean(state.paused)};
     if(!state.enabled || !state.proactive || state.paused){
@@ -50,6 +88,7 @@ export class AiOHost {
       for(const task of pending.tasks as RecordValue[])this.dispatch(task);
       await this.tick(undefined,true);
     }
+    return controlled;
   }
   private dispatch(task:RecordValue){
     const id=String(task.id);
@@ -99,18 +138,33 @@ export class AiOHost {
       if(wake && drained && !this.stopped)void this.tick(undefined,true).catch(error=>this.report({type:'aio.error',error:String(error)}));
     }
   }
-  private async run(task:RecordValue){
+  private async run(task:RecordValue,resume=false):Promise<RecordValue>{
     const taskId=String(task.id);let revision=Number(task.revision || 1);
     let finalized=false;
+    const owner={assistantId:'aio',projectRoot:task.workspace,sessionId:task.branch};
+    const executionPayload:RecordValue={...owner,...(resume?{}:{prompt:task.prompt,promptAlreadySaved:true}),configuration:task.configuration,acceptance:task.acceptance,runType:task.runType,freshSession:false};
     const update=async(state:string,result?:RecordValue)=>{const response=await this.request('aioTaskState',{assistantId:'aio',taskId,state,revision,result});revision=Number(response.revision);};
     try{
       await update('running');
-      const response=await this.execute('runPrompt',{assistantId:'aio',projectRoot:task.workspace,sessionId:task.branch,prompt:task.prompt,promptAlreadySaved:true,configuration:task.configuration,acceptance:task.acceptance,runType:task.runType,freshSession:false});
+      const response=await this.execute(resume?'resumePrompt':'runPrompt',executionPayload);
       const result=response.result as RecordValue;
       await update(String(result.completion_state || (result.success?'completed':result.verification?'waiting_user':'failed')),result);
       finalized=true;
       await this.tick(undefined,true);
-    }catch(error){if(!finalized)await update('interrupted',{error:String(error)});throw error;}
+      return response;
+    }catch(error){
+      if(!finalized){
+        let state='interrupted';
+        if(typeof executionPayload.runId==='string'){
+          const response=await this.request('listConversationRuns',owner).catch(()=>null);
+          const run=(response?.runs as RecordValue[]|undefined)?.find(item=>item.id===executionPayload.runId);
+          const saved=run?.request as RecordValue|undefined;
+          if(run?.state==='cancelled' && run.session_id===task.branch && saved && saved.runId===run.id && saved.hostManaged===true && saved.assistantId==='aio' && saved.sessionId===task.branch && samePath(saved.projectRoot,task.workspace))state='cancelled';
+        }
+        await update(state,{error:String(error)});
+      }
+      throw error;
+    }
   }
   private async deliver(){
     const state=(await this.request('aioState',{assistantId:'aio'})).aio as RecordValue;

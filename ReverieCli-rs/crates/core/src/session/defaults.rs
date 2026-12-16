@@ -62,86 +62,7 @@ fn has_sources(base: &Path) -> io::Result<bool> {
 }
 
 fn project_owner(base: &Path, known: Option<&Path>) -> Result<PathBuf> {
-    let actual = base
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let mut candidates = Vec::new();
-    if let Some(project) = known {
-        candidates.push(project.to_owned());
-    }
-    let metadata_path = base.join("project_metadata.json");
-    if metadata_path.is_file() {
-        let metadata: Value = serde_json::from_slice(&fs::read(metadata_path)?)?;
-        let project = metadata["project_path"]
-            .as_str()
-            .filter(|path| !path.is_empty())
-            .ok_or("Project storage metadata is missing its owner path.")?;
-        if !metadata["project_data_name"].as_str().is_some_and(|name| {
-            name == actual || (cfg!(windows) && name.eq_ignore_ascii_case(actual))
-        }) {
-            return Err("Project storage metadata directory does not match its owner.".into());
-        }
-        candidates.push(PathBuf::from(project));
-    }
-    let mut add_metadata = |metadata: &Value| -> Result<()> {
-        if let Some(project) = metadata["workspace_path"]
-            .as_str()
-            .filter(|path| !path.is_empty())
-        {
-            let project = PathBuf::from(project);
-            if let Some(id) = metadata["workspace_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                && config::workspace_metadata(&project)["workspace_id"] != id
-            {
-                return Err("Conversation owner path and workspace identity conflict.".into());
-            }
-            candidates.push(project);
-        }
-        Ok(())
-    };
-    let database = base.join("conversations.sqlite3");
-    if database.is_file() && database.metadata()?.len() > 0 {
-        let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations')", [], |row| row.get(0)
-        )?;
-        if exists {
-            let metadata = db
-                .prepare("SELECT metadata FROM conversations")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for encoded in metadata {
-                add_metadata(&serde_json::from_str::<Value>(&encoded)?)?;
-            }
-        }
-    }
-    if base.join("sessions").is_dir() {
-        for path in json_paths(&base.join("sessions"))? {
-            let legacy: Value = serde_json::from_slice(&fs::read(path)?)?;
-            add_metadata(&legacy["metadata"])?;
-        }
-    }
-    let owner = candidates
-        .first()
-        .ok_or("Project storage owner is unknown.")?;
-    if !owner.is_absolute() {
-        return Err("Project storage owner path must be absolute.".into());
-    }
-    let identity = config::workspace_metadata(owner)["workspace_id"].clone();
-    if candidates
-        .iter()
-        .any(|candidate| config::workspace_metadata(candidate)["workspace_id"] != identity)
-    {
-        return Err("Project storage has conflicting owner paths.".into());
-    }
-    let expected = config::project_name(owner);
-    if expected != actual && !(cfg!(windows) && expected.eq_ignore_ascii_case(actual)) {
-        return Err("Project storage directory does not match its owner path.".into());
-    }
-    Ok(owner.clone())
+    crate::project_storage::owner(base, known)
 }
 
 pub(crate) fn freeze_inheriting(
@@ -216,7 +137,7 @@ fn freeze_one(
 
 fn preparation_error(base: &Path, count: usize, error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!(
-        "ModelScope activation stopped at {} after freezing {count} conversations: {error}. Defaults were not switched; completed freezes and any legacy imports remain saved. Retry is safe.",
+        "Model source activation stopped at {} after freezing {count} conversations: {error}. Defaults were not switched; completed freezes and any legacy imports remain saved. Retry is safe.",
         base.display()
     ))
 }
@@ -576,6 +497,55 @@ mod tests {
             assert_eq!(page.revision, 1);
             assert!(!page.metadata.contains_key("runtime_config"));
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn provider_freeze_discovers_owner_and_preserves_history_beyond_max_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = temp.path().join("a".repeat(100)).join("b".repeat(90));
+        let project = temp.path().join("owner");
+        let base = app
+            .join(".reverie/projects")
+            .join(config::project_name(&project));
+        assert!(base.join("conversations.sqlite3").as_os_str().len() > 260);
+        let mut store = SessionStore::open(&base, &project)?;
+        let id = store.create(Some("long-path conversation"), Map::new())?.id;
+        store.append(
+            &id,
+            "message",
+            &[json!({"role":"user","content":"exact history 😀"})],
+        )?;
+        let before = store.page(&id, None, 10)?;
+        drop(store);
+
+        assert_eq!(
+            freeze_inheriting(
+                &app,
+                Path::new("elsewhere"),
+                Path::new("unknown"),
+                false,
+                &effective()
+            )?,
+            1
+        );
+        let mut store = SessionStore::open(&base, &project)?;
+        let after = store.page(&id, None, 10)?;
+        assert_eq!(after.messages, before.messages);
+        assert_eq!(
+            after.metadata["runtime_config"]["model_ref"]["model"],
+            "manual-before"
+        );
+        assert_eq!(
+            after.metadata["workspace_path"],
+            before.metadata["workspace_path"]
+        );
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(
+            freeze_inheriting(&app, &base, &project, false, &effective())?,
+            0
+        );
         Ok(())
     }
 

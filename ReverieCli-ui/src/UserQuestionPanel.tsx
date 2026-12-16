@@ -7,17 +7,18 @@ export type UserInputRequest = UserQuestion & {
   project_root: string;
   session_id: string;
   run_id: string;
+  assistant_id?: "aio";
 };
 export type UserQuestionDraft = { selected: number[]; custom: boolean; text: string };
 
 export function UserQuestionPanel({ question, resolve, drafts }: {
   question: UserInputRequest;
-  resolve: (answer: string | undefined, cancelled: boolean) => Promise<void>;
+  resolve: (answer: string | undefined, cancelled: boolean, selectedOptionId?: string) => Promise<void>;
   drafts?: Map<string, UserQuestionDraft>;
 }) {
   const { t } = useI18n();
   const saved = drafts?.get(question.question_id);
-  const [selected, setSelected] = useState<number[]>(saved?.selected ?? []);
+  const [selected, setSelected] = useState<number[]>(question.option_ids ? [] : saved?.selected ?? []);
   const [custom, setCustom] = useState(saved?.custom ?? question.options.length === 0);
   const [text, setText] = useState(saved?.text ?? "");
   const [submitting, setSubmitting] = useState(false);
@@ -28,12 +29,14 @@ export function UserQuestionPanel({ question, resolve, drafts }: {
     if (submitting || !cancelled && !answer.trim()) return;
     setSubmitting(true);
     setError("");
-    try { await resolve(cancelled ? undefined : answer, cancelled); drafts?.delete(question.question_id); }
+    const optionId=!cancelled&&!custom&&!question.multiple&&selected.length===1 ? question.option_ids?.[selected[0]] : undefined;
+    try { await (optionId ? resolve(answer,false,optionId) : resolve(cancelled ? undefined : answer,cancelled)); drafts?.delete(question.question_id); }
     catch (error) { setError(error instanceof Error ? error.message : String(error)); }
     finally { setSubmitting(false); }
   };
   return <form className="approval-panel user-question-panel" aria-label={t("Reverie 需要回答")} onSubmit={event => { event.preventDefault(); void submit(); }}>
     <h3>{question.question}</h3>
+    {question.reason&&<details className="user-question-details" open={Boolean(question.option_ids)}><summary>{t("确认详情")}</summary><pre>{question.reason}</pre></details>}
     <div className="user-question-options" role={question.multiple ? "group" : "radiogroup"} aria-label={question.question}>
       {question.options.map((option, index) => <label key={index}>
         <input type={question.multiple ? "checkbox" : "radio"} name={`question-${question.question_id}`} checked={!custom && selected.includes(index)} disabled={submitting} onChange={() => {

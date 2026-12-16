@@ -4,6 +4,7 @@ import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/r
 import {afterEach,expect,it,vi} from 'vitest';
 import {PluginsView} from './PluginsView';
 import {usePlugins} from './plugin-state';
+import {I18nProvider} from './i18n';
 import type {PluginCandidate} from './generated/core-types';
 import type {PluginRecord,PluginsState} from './types';
 
@@ -11,14 +12,16 @@ afterEach(cleanup);
 const first:PluginCandidate={sha256:'a'.repeat(64),name:'Native fixture',version:'1.0',source:{kind:'directory',location:'fixture'},bytes:1234,signing_key:null,verification:'candidate_approval_required',approval_profile_sha256:'b'.repeat(64),approval_required:true,components:[{kind:'command',name:'fixture-command',path:'commands/one.md',description:'Registered fixture',policy:{permissions:['files.read']},requires_platform:false},{kind:'hook',name:'PreToolUse:0',path:'hooks/hooks.json',description:'PreToolUse',policy:{event:'PreToolUse',matcher:'Write',entries:[{type:'command',command:'node fixture-hook.mjs',permissions:['files.read'],env_keys:['TOKEN_NAME']}]},requires_platform:false}],license:'MIT',license_files:['LICENSE'],approval:{permissions:['files.read'],components:[{kind:'hook',event:'PreToolUse',command:'node fixture-hook.mjs'}]}};
 const second:PluginCandidate={...first,sha256:'c'.repeat(64),version:'2.0',approval_profile_sha256:'d'.repeat(64),approval:{permissions:['files.read','files.write'],components:first.approval}};
 const base:PluginRecord={id:'plugin-1',name:'Native fixture',family:'extension',version:'1.0',status:'trust_required',status_label:'trust_required',enabled:false,trusted:false,protocol_status:'compatible',protocol_label:'compatible',tool_count:0,command_count:1,skill_count:0,entry_path:'',install_dir:'fixture/package',active_sha256:first.sha256,approval_profile_sha256:first.approval_profile_sha256,hooks_enabled:false,auto_update:false,previous_sha256:'',source:first.source,candidates:[first,second]};
-function setup(options:{trusted?:boolean;held?:boolean;activeOnly?:boolean}={}) {
+function setup(options:{trusted?:boolean;held?:boolean;activeOnly?:boolean;cancelMessage?:string;deferStop?:boolean;failAction?:string;failMessage?:string;invalidCandidate?:boolean}={}) {
   let state:PluginsState={revision:1,summary:{},records:[{...base,candidates:options.activeOnly?[]:base.candidates,trusted:Boolean(options.trusted),status:options.trusted?'disabled':'trust_required'}]};
   let rejectPrepare:((error:Error)=>void)|undefined;
+  if(options.invalidCandidate)state.records[0].candidates=[first,{...second,version:'',verification:'invalid_descriptor',source:{status:'unavailable',reason:'invalid_descriptor'},approval_profile_sha256:'',components:[],approval:{available:false,error:'Invalid retained version descriptor: malformed JSON.'}}];
   const request=vi.fn(async(action:string,payload:Record<string,unknown>)=>{
     if(action==='listPlugins'||action==='refreshPlugins')return {type:'plugins',plugins:structuredClone(state)};
     if(action==='inspectPlugin')return {type:'plugin.inspect',plugin_id:'plugin-1',record:structuredClone(state.records[0]),active:structuredClone(state.records[0].active_sha256===second.sha256?second:first),revision:state.revision};
+    if(action===options.failAction)throw new Error(options.failMessage||'Plugin operation failed.');
     if(action==='preparePlugin'&&options.held)return await new Promise((_resolve,reject)=>{rejectPrepare=reject;});
-    if(action==='stopPluginOperation'){rejectPrepare?.(new Error('Extension preparation cancelled.'));return {type:'plugin.control',operation_id:payload.operation_id,cancelled:true};}
+    if(action==='stopPluginOperation'){if(!options.deferStop)rejectPrepare?.(new Error(options.cancelMessage||'Extension preparation cancelled.'));return {type:'plugin.control',operation_id:payload.operation_id,cancelled:true};}
     if(action==='activatePlugin')state={...state,revision:state.revision!+1,records:state.records.map(record=>({...record,version:'2.0',active_sha256:String(payload.candidate_sha256),approval_profile_sha256:second.approval_profile_sha256,previous_sha256:record.active_sha256,trusted:Boolean(record.trusted),hooks_enabled:false}))};
     else if(action==='removePlugin')state={...state,revision:state.revision!+1,records:[]};
     else if(['setPluginTrust','setPluginEnabled','setPluginHooks','setPluginAutoUpdate'].includes(action)) {
@@ -29,7 +32,7 @@ function setup(options:{trusted?:boolean;held?:boolean;activeOnly?:boolean}={}) 
   });
   window.reverie={request} as unknown as typeof window.reverie;
   function Harness(){const [visible,setVisible]=useState(true);const c=usePlugins(visible,'fixture/workspace',()=>{});return <><button onClick={()=>setVisible(current=>!current)}>切页</button>{visible&&<PluginsView controller={c}/>}</>;}
-  return {request,Harness};
+  return {request,Harness,cancelPreparation:()=>rejectPrepare?.(new Error('Extension preparation cancelled.'))};
 }
 it('shows native identity and requires a separate exact-profile trust confirmation',async()=>{
   const {request,Harness}=setup();render(<Harness/>);await screen.findByRole('heading',{name:'Native fixture'});
@@ -64,6 +67,20 @@ it('requires content and changed-profile approvals for the selected immutable ca
   fireEvent.click(within(dialog).getByRole('checkbox',{name:'批准上述执行范围变化'}));fireEvent.click(confirm);
   await waitFor(()=>expect(request).toHaveBeenCalledWith('activatePlugin',{plugin_id:'plugin-1',candidate_sha256:second.sha256,expected_revision:1,approved_sha256:second.sha256,approved_profile_sha256:second.approval_profile_sha256}));
 });
+
+it('retains invalid candidate identity and reason while prohibiting activation review',async()=>{
+  const {request,Harness}=setup({trusted:true,invalidCandidate:true});render(<Harness/>);
+  await screen.findByRole('heading',{name:'Native fixture'});
+  fireEvent.change(screen.getByRole('combobox',{name:'查看版本候选'}),{target:{value:second.sha256}});
+  expect(screen.getByText('校验失败：候选描述不可用')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('Invalid retained version descriptor: malformed JSON.');
+  expect(screen.getByText(second.sha256)).toBeTruthy();
+  const activate=screen.getByRole('button',{name:'审阅并激活'});
+  expect((activate as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(activate);
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(request.mock.calls.some(([action])=>action==='activatePlugin')).toBe(false);
+});
 it('retains installation drafts and the cancellable operation across navigation',async()=>{
   const {request,Harness}=setup({held:true});render(<Harness/>);await screen.findByRole('heading',{name:'Native fixture'});
   fireEvent.change(screen.getByLabelText('来源地址、目录或市场条目 ID'),{target:{value:'independent/plugin source😀'}});
@@ -76,7 +93,89 @@ it('retains installation drafts and the cancellable operation across navigation'
   fireEvent.click(screen.getByRole('button',{name:'停止'}));
   await waitFor(()=>expect(request).toHaveBeenCalledWith('stopPluginOperation',{operation_id:payload.operation_id}));
   await waitFor(()=>expect(screen.queryByRole('button',{name:'停止'})).toBeNull());
+  expect((await screen.findByText('插件操作已停止')).getAttribute('role')).toBe('status');
+  expect(screen.queryByRole('alert')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'准备候选'}));await screen.findByRole('button',{name:'停止'});
+  expect(screen.queryByText('插件操作已停止')).toBeNull();
+  expect((screen.getByLabelText('来源地址、目录或市场条目 ID') as HTMLInputElement).value).toBe('independent/plugin source😀');
+  fireEvent.click(screen.getByRole('button',{name:'停止'}));await screen.findByText('插件操作已停止');
   expect(request.mock.calls.some(([action])=>['activatePlugin','setPluginTrust','setPluginEnabled'].includes(action))).toBe(false);
+});
+it.each([
+  'Extension source acquisition cancelled.',
+  'Extension download cancelled.',
+  'Extension archive import cancelled.',
+  'Extension preparation cancelled.',
+  'Extension verification cancelled.',
+  'Extension import cancelled.',
+  'Extension extraction cancelled.',
+  'Extension operation cancelled while waiting for activation.',
+  'Extension operation cancelled before activation.',
+  'Extension operation cancelled before activation commit.',
+  'Extension operation cancelled before execution.',
+  'Operation cancelled before configuration commit.',
+].flatMap(diagnostic=>[diagnostic,`Error invoking remote method 'core:request': Error: ${diagnostic}`]))('shows completed cancellation as status and preserves details: %s',async cancelMessage=>{
+  const {Harness}=setup({held:true,cancelMessage});render(<Harness/>);await screen.findByRole('heading',{name:'Native fixture'});
+  fireEvent.change(screen.getByLabelText('来源地址、目录或市场条目 ID'),{target:{value:'fixture'}});
+  fireEvent.click(screen.getByRole('button',{name:'准备候选'}));await screen.findByRole('button',{name:'停止'});
+  fireEvent.click(screen.getByRole('button',{name:'停止'}));
+  expect((await screen.findByText('插件操作已停止')).getAttribute('role')).toBe('status');
+  expect(screen.queryByRole('alert')).toBeNull();
+  const summary=screen.getByText('技术详情'),details=summary.closest('details')!;
+  expect(details.open).toBe(false);fireEvent.click(summary);expect(details.open).toBe(true);
+  expect(within(details).getByText(cancelMessage).tagName).toBe('PRE');
+});
+it.each([
+  'Extension preparation cancelled. New extension files could not be returned to staging: Access is denied.',
+  "Error invoking remote method 'core:request': Error: Extension operation cancelled before activation commit. New extension files could not be returned to staging: Access is denied.",
+  'Extension preparation cancelled.\nCleanup failed.',
+  'Extension preparation cancelled',
+  'Extension update cancelled.',
+  'Failed: Extension preparation cancelled.',
+])('keeps incomplete or failed cancellation diagnostics as errors: %s',async cancelMessage=>{
+  const {Harness}=setup({held:true,cancelMessage});render(<Harness/>);await screen.findByRole('heading',{name:'Native fixture'});
+  fireEvent.change(screen.getByLabelText('来源地址、目录或市场条目 ID'),{target:{value:'fixture'}});
+  fireEvent.click(screen.getByRole('button',{name:'准备候选'}));await screen.findByRole('button',{name:'停止'});
+  fireEvent.click(screen.getByRole('button',{name:'停止'}));
+  const alert=await screen.findByRole('alert');expect(alert.textContent).toContain('插件操作失败，请展开技术详情查看原因。');
+  expect(screen.queryByText('插件操作已停止')).toBeNull();
+  const summary=screen.getByText('技术详情'),details=summary.closest('details')!;
+  expect(details.open).toBe(false);fireEvent.click(summary);
+  expect(details.querySelector('pre')?.textContent).toBe(cancelMessage);
+});
+it('localizes completed cancellation and technical details in English',async()=>{
+  const {Harness}=setup({held:true});render(<I18nProvider language="en-US"><Harness/></I18nProvider>);await screen.findByRole('heading',{name:'Native fixture'});
+  fireEvent.change(screen.getByLabelText('Source URL, directory or market entry ID'),{target:{value:'fixture'}});
+  fireEvent.click(screen.getByRole('button',{name:'Prepare candidate'}));await screen.findByRole('button',{name:'Stop'});
+  fireEvent.click(screen.getByRole('button',{name:'Stop'}));
+  expect((await screen.findByText('Plugin operation stopped')).getAttribute('role')).toBe('status');
+  expect(screen.getByText('Technical details').tagName).toBe('SUMMARY');expect(screen.queryByRole('alert')).toBeNull();
+});
+it.each([
+  {language:'zh-CN' as const,enableLabel:'在当前项目启用',failureLabel:'插件操作失败，请展开技术详情查看原因。',detailsLabel:'技术详情'},
+  {language:'en-US' as const,enableLabel:'Enable in this project',failureLabel:'Plugin operation failed. Expand technical details for the reason.',detailsLabel:'Technical details'},
+])('localizes plugin operation failures and keeps the raw diagnostic folded in $language',async({language,enableLabel,failureLabel,detailsLabel})=>{
+  const diagnostic='Access denied while writing plugin state.';
+  const {Harness}=setup({trusted:true,failAction:'setPluginEnabled',failMessage:diagnostic});
+  render(language==='en-US'?<I18nProvider language={language}><Harness/></I18nProvider>:<Harness/>);
+  await screen.findByRole('heading',{name:'Native fixture'});
+  fireEvent.click(screen.getByRole('checkbox',{name:enableLabel}));
+  const alert=await screen.findByRole('alert');
+  expect(alert.textContent).toBe(failureLabel);
+  expect(alert.textContent).not.toContain(diagnostic);
+  const summary=screen.getByText(detailsLabel),details=summary.closest('details')!;
+  expect(details.open).toBe(false);fireEvent.click(summary);
+  expect(details.querySelector('pre')?.textContent).toBe(diagnostic);
+});
+it('waits for the operation result after the stop acknowledgement',async()=>{
+  const {Harness,cancelPreparation,request}=setup({held:true,deferStop:true});render(<Harness/>);await screen.findByRole('heading',{name:'Native fixture'});
+  fireEvent.change(screen.getByLabelText('来源地址、目录或市场条目 ID'),{target:{value:'fixture'}});
+  fireEvent.click(screen.getByRole('button',{name:'准备候选'}));await screen.findByRole('button',{name:'停止'});
+  fireEvent.click(screen.getByRole('button',{name:'停止'}));
+  await waitFor(()=>expect(request).toHaveBeenCalledWith('stopPluginOperation',expect.any(Object)));
+  expect(screen.getByText('正在准备插件候选 · fixture').closest('[role="status"]')).toBeTruthy();
+  expect(screen.queryByText('插件操作已停止')).toBeNull();
+  cancelPreparation();await waitFor(()=>expect(screen.queryByRole('button',{name:'停止'})).toBeNull());
 });
 it('requires explicit removal confirmation and keeps the request revision bound',async()=>{
   const {request,Harness}=setup();render(<Harness/>);await screen.findByRole('heading',{name:'Native fixture'});

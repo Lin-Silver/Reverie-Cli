@@ -12,6 +12,32 @@ it("serializes notification snapshots in enqueue order",async()=>{
   await Promise.all(writes);expect(JSON.parse(await readFile(file,"utf8"))).toEqual(Array.from({length:100},(_,index)=>index));
 });
 it("recovers unfinished runs conservatively and exports ordered evidence without credentials",async()=>{const root=await fixture();const journal=new RunJournal();const record=await journal.start(root,"session",{prompt:"api_key=hidden-secret",authorization:"Bearer hidden-token"},"actual model");await journal.update(record.id,{state:"running"});journal.event(record.id,{type:"tool.start",command:"https://user:pass@example.invalid",args:{password:"private"}});journal.event(record.id,{type:"tool.end",exit_code:7});await journal.update(record.id,{});await appendFile(path.join(root,".reverie/desktop/runs",`${record.id}.json.jsonl`),'{"partial":');const rebooted=new RunJournal();const recovered=await rebooted.detail(root,record.id);expect(recovered.state).toBe("interrupted");expect(recovered.unknownEffects).toContain("never replays");expect(recovered.events?.map(value=>value.type)).toEqual(["tool.start","tool.end"]);const exported=await readFile(await rebooted.export(root,record.id),"utf8");expect(exported).not.toContain("hidden-secret");expect(exported).not.toContain("hidden-token");expect(exported).not.toContain("user:pass");expect(exported).not.toContain('"private"');expect(exported).toContain("[redacted]");});
+it.each(["queued","running","paused","waiting_pause"])("preserves the original native-queued task identity despite a local %s interruption projection",async state=>{
+  const root=await fixture();const journal=new RunJournal();const input={prompt:"Original\r\n原文 😀",assistantId:"aio"};
+  const record=await journal.start(root,"owner",input,"original model");
+  const retained={executionRoot:path.join(root,"retained-task"),taskWorkspaceId:"original-task",beforeRef:`refs/reverie/runs/${record.id}/before`};
+  await journal.update(record.id,{state,...retained});
+  const rebooted=new RunJournal();expect((await rebooted.list(root))[0].state).toBe("interrupted");
+  const restored=await rebooted.start(root,"owner",input,"original model",record.id);
+  expect(restored).toMatchObject({id:record.id,createdAt:record.createdAt,state:"queued",input,...retained});
+  const saved=JSON.parse(await readFile(path.join(root,".reverie","desktop","runs",`${record.id}.json`),"utf8"));
+  expect(saved).toMatchObject(retained);
+});
+it.each(["completed","cancelled","failed","interrupted","waiting_user"])("refuses to overwrite a terminal or explicitly interrupted %s journal during queued restoration",async state=>{
+  const root=await fixture();const journal=new RunJournal();const record=await journal.start(root,"owner",{prompt:"Original"},"model");
+  await journal.finish(record.id,{retained:true},state);
+  const file=path.join(root,".reverie","desktop","runs",`${record.id}.json`);const before=await readFile(file);
+  await expect(new RunJournal().start(root,"owner",{prompt:"Original"},"model",record.id)).rejects.toThrow("Only the original native-queued task may resume.");
+  expect(await readFile(file)).toEqual(before);
+});
+it.each(["session","project"])("refuses a mismatched %s journal owner without replacing its saved bytes",async kind=>{
+  const root=await fixture();const journal=new RunJournal();const record=await journal.start(root,"owner",{prompt:"Original"},"model");
+  const file=path.join(root,".reverie","desktop","runs",`${record.id}.json`);
+  if(kind==="project")await writeFile(file,JSON.stringify({...record,projectRoot:path.join(root,"different")}));
+  const before=await readFile(file);
+  await expect(new RunJournal().start(root,kind==="session"?"different":"owner",{prompt:"Original"},"model",record.id)).rejects.toThrow("Only the original native-queued task may resume.");
+  expect(await readFile(file)).toEqual(before);
+});
 it("persists explicit action configuration and user verification without executing commands",async()=>{const root=await fixture();const action={id:"initialize",name:"Initialize",command:"exit 7",cwd:".",envRefs:["TEST_TOKEN"],kind:"initialize" as const};await saveActions(root,[action]);expect(await actions(root)).toEqual([action]);await expect(saveActions(root,[{...action,cwd:"../outside"}])).rejects.toThrow("relative");await expect(saveActions(root,[{...action,envRefs:["TOKEN=value"]}])).rejects.toThrow("names");const goal={title:"Goal",conditions:"Real tests pass",steps:[{id:"step",text:"Test",state:"verified" as const,source:"user"}],validationCommands:"exit 0",revisions:[]};await saveGoal(root,"first",goal);expect(await loadGoal(root,"first")).toEqual(goal);expect(await loadGoal(root,"second")).toBeNull();});
 it("loads the saved goal for its owner with explicit manual verification states",async()=>{
   const root=await fixture();const goal={title:"Fix actual bug",conditions:"Runtime must pass",steps:[{id:"one",text:"Run tests",state:"implemented" as const,source:"user"}],validationCommands:"npm test",revisions:[]};

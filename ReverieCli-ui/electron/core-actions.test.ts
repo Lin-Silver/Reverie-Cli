@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import nativeRecovery from "../src/fixtures/native-c07-recovery.json";
 
 import {
   assertCoreAction,
@@ -7,10 +8,42 @@ import {
 } from "./core-actions";
 
 describe("core protocol runtime boundary", () => {
+  it("requires the operation-bound frozen c09 memory envelope at the Electron boundary", () => {
+    for(const action of ["previewLegacyMemoryImport","correctMemory","deleteMemory","importLegacyMemory"] as const){
+      expect(assertCoreAction(action)).toBe(action);
+      const type=action==="previewLegacyMemoryImport"?"memory.import-plan":"memory.mutation";
+      expect(assertCoreResponse(action,{type,operation_id:"reviewed-client-operation",memory:{}}).type).toBe(type);
+      expect(()=>assertCoreResponse(action,{type,memory:{}})).toThrow(/operation_id/);
+      expect(()=>assertCoreResponse(action,{type,operation_id:"reviewed-client-operation"})).toThrow(/memory/);
+    }
+  });
+  it("accepts the frozen native recovery inspection and operation-bound result envelopes", () => {
+    expect(assertCoreAction("getRecovery")).toBe("getRecovery");
+    expect(assertCoreResponse("getRecovery", nativeRecovery.inspection).type).toBe("recovery");
+    expect(() => assertCoreResponse("getRecovery", { type: "recovery" })).toThrow(/recovery/);
+    expect(assertCoreResponse("rollbackCheckpoint", nativeRecovery.completed).type).toBe("rollback.result");
+    const { operation_id: _operation, ...unbound } = nativeRecovery.completed;
+    expect(() => assertCoreResponse("rollbackCheckpoint", unbound)).toThrow(/operation_id/);
+  });
   it("accepts declared actions and object payloads", () => {
     expect(assertCoreAction("initialize")).toBe("initialize");
     expect(assertCoreAction("getState")).toBe("getState");
     expect(normalizeCorePayload({ projectRoot: "C:/workspace" })).toEqual({ projectRoot: "C:/workspace" });
+  });
+
+  it("requires the actual native video catalogue and media edit envelopes", () => {
+    for (const action of ["getVideoModelSources", "refreshVideoModelSources"] as const) {
+      expect(assertCoreAction(action)).toBe(action);
+      expect(assertCoreResponse(action, { type: "video-models", videoModels: {} }).type).toBe("video-models");
+      expect(() => assertCoreResponse(action, { type: "video-models" })).toThrow(/videoModels/);
+    }
+    expect(assertCoreAction("selectVideoModel")).toBe("selectVideoModel");
+    expect(() => assertCoreResponse("selectVideoModel", { type: "video-model.selected", selected: {} })).toThrow(/videoModels/);
+    for (const action of ["setMediaConfig", "migrateMediaConfig"] as const) {
+      expect(assertCoreAction(action)).toBe(action);
+      expect(assertCoreResponse(action, { type: "media.updated", settings: {}, workspace: {} }).type).toBe("media.updated");
+      expect(() => assertCoreResponse(action, { type: "media.updated", settings: {} })).toThrow(/workspace/);
+    }
   });
 
   it("rejects undeclared actions and non-object payloads", () => {
@@ -29,6 +62,13 @@ describe("core protocol runtime boundary", () => {
     expect(assertCoreAction("resolveUserInput")).toBe("resolveUserInput");
     expect(assertCoreResponse("resolveUserInput",{type:"user.resolved",question_id:"question"}).question_id).toBe("question");
     expect(() => assertCoreResponse("resolveApproval",{type:"user.resolved",question_id:"question"})).toThrow(/protocol mismatch/);
+  });
+  it('requires the complete native LSP status envelope for inspection and both controls',()=>{
+    for(const action of ['getLspStatus','setLspTrust','setLspEnabled'] as const){
+      expect(assertCoreAction(action)).toBe(action);
+      expect(assertCoreResponse(action,{type:'lsp.status',project_root:'project',servers:[],runtime:{servers:[]}}).type).toBe('lsp.status');
+      expect(()=>assertCoreResponse(action,{type:'lsp.status',project_root:'project',servers:[]})).toThrow(/missing: runtime/);
+    }
   });
   it("requires complete transcript export content and companion metadata", () => {
     expect(assertCoreAction("forkSession")).toBe("forkSession");

@@ -2,9 +2,14 @@
 
 mod ann;
 mod catalog;
+mod configurations;
+mod documents;
+mod git_history;
 mod graph;
 pub mod inference;
+mod ini;
 mod inspect;
+mod output;
 mod parsing;
 pub mod resources;
 pub mod scan;
@@ -14,6 +19,9 @@ mod semantic_context;
 mod text;
 
 use catalog::Catalog;
+pub use output::{
+    BoundedOutput, ModelContext, ModelFragment, bounded_output, render_model_context,
+};
 pub use scan::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,7 +53,7 @@ pub struct ContextEngine {
     neighbors: Arc<ann::Cache>,
 }
 
-const ANALYSIS_VERSION: i64 = 2;
+const ANALYSIS_VERSION: i64 = 7;
 
 impl ContextEngine {
     pub fn fork(&self) -> Result<Self> {

@@ -1,4 +1,7 @@
 .user-question-panel h3 { margin: 0 0 14px; font-size: var(--font-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.user-question-details { margin:0 0 14px;min-width:0; }
+.user-question-details summary { cursor:pointer;color:var(--text-2); }
+.user-question-details pre { max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text-2);font:var(--font-small)/1.6 var(--font-mono); }
 .user-question-options { display: grid; gap: 10px; margin-bottom: 14px; }
 .user-question-options label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
 .user-question-options input { margin-top: 4px; flex: 0 0 auto; accent-color: var(--blue); }

@@ -1,4 +1,7 @@
 use super::{
+    client_requests::{
+        ClientRequestCall, ClientRequestCapabilities, ClientRequestOwner, ClientRequestSupport,
+    },
     config::{DISCOVERY_TIMEOUT_MS, PROTOCOL_VERSION, ServerConfig, hash},
     privacy::Redactor,
     transport::{Connection, Delivery, Failure, Notify, RequestContext},
@@ -21,6 +24,29 @@ use uuid::Uuid;
 
 type Headers = BTreeMap<String, String>;
 pub type AuthorizationHeaders = BTreeMap<String, Headers>;
+
+#[path = "apps.rs"]
+mod apps;
+
+#[derive(Clone, Copy)]
+pub struct DiscoveryOptions<'a> {
+    pub timeout_ms: u64,
+    pub client_requests: Option<&'a ClientRequestSupport>,
+    /// Set only by a concrete App Host, never by server metadata or configuration.
+    pub mcp_apps: bool,
+}
+impl Default for DiscoveryOptions<'_> {
+    fn default() -> Self {
+        Self {
+            timeout_ms: DISCOVERY_TIMEOUT_MS,
+            client_requests: None,
+            mcp_apps: false,
+        }
+    }
+}
+
+#[path = "health.rs"]
+mod health;
 
 #[derive(Clone)]
 pub struct McpTool {
@@ -62,6 +88,8 @@ pub struct McpClient {
     authorization: Mutex<Option<String>>,
     validators: Mutex<HashMap<String, Arc<jsonschema::Validator>>>,
     shutdown: CancellationToken,
+    client_requests: Option<ClientRequestSupport>,
+    mcp_apps: bool,
 }
 
 impl State {
@@ -71,6 +99,18 @@ impl State {
         method: &str,
         params: Value,
         auth: &Headers,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        self.rpc_with_client_requests(client, method, params, auth, None, cancel)
+            .await
+    }
+    async fn rpc_with_client_requests(
+        &mut self,
+        client: &McpClient,
+        method: &str,
+        params: Value,
+        auth: &Headers,
+        client_requests: Option<ClientRequestCall<'_>>,
         cancel: &CancellationToken,
     ) -> Result<Value> {
         self.next_id = self
@@ -93,6 +133,7 @@ impl State {
             protocol: &self.protocol,
             dirty: &client.dirty,
             notify: &client.notify,
+            client_requests,
         };
         connection.request(context, message, cancel).await
     }
@@ -149,6 +190,7 @@ impl McpClient {
         notify: Notify,
         redactor: Redactor,
         shutdown: CancellationToken,
+        client_requests: Option<ClientRequestSupport>,
     ) -> Self {
         Self {
             config,
@@ -166,6 +208,8 @@ impl McpClient {
             authorization: Mutex::new(None),
             validators: Mutex::new(HashMap::new()),
             shutdown,
+            client_requests,
+            mcp_apps: false,
         }
     }
     pub fn configuration(&self) -> &ServerConfig {
@@ -185,6 +229,15 @@ impl McpClient {
         Ok(validator)
     }
     async fn discover(&self, auth: &Headers, cancel: &CancellationToken) -> Result<Catalogue> {
+        self.discover_with_timeout(auth, cancel, DISCOVERY_TIMEOUT_MS)
+            .await
+    }
+    async fn discover_with_timeout(
+        &self,
+        auth: &Headers,
+        cancel: &CancellationToken,
+        timeout_ms: u64,
+    ) -> Result<Catalogue> {
         self.redactor.headers(auth);
         let operation = async {
             let mut state = tokio::select! {_=cancel.cancelled()=>return Err("MCP discovery cancelled before execution.".into()),state=self.state.lock()=>state};
@@ -221,7 +274,9 @@ impl McpClient {
             let handshake = if let Some(handshake) = state.handshake.clone() {
                 handshake
             } else {
-                let handshake=state.rpc(self,"initialize",json!({"protocolVersion":PROTOCOL_VERSION,"clientInfo":{"name":"Reverie CLI","version":reverie_protocol::VERSION},"capabilities":{"roots":{"listChanged":false}}}),auth,cancel).await?;
+                let client_capabilities =
+                    apps::client_capabilities(self.client_requests.as_ref(), self.mcp_apps);
+                let handshake=state.rpc(self,"initialize",json!({"protocolVersion":PROTOCOL_VERSION,"clientInfo":{"name":"Reverie CLI","version":reverie_protocol::VERSION},"capabilities":client_capabilities}),auth,cancel).await?;
                 state.handshake = Some(handshake.clone());
                 handshake
             };
@@ -295,7 +350,13 @@ impl McpClient {
         };
         let result = tokio::select! {
             _=self.shutdown.cancelled()=>Err("MCP runtime is stopping.".into()),
-            result=tokio::time::timeout(Duration::from_millis(DISCOVERY_TIMEOUT_MS),operation)=>result.unwrap_or_else(|_|Err("MCP discovery exceeded its total 15-second budget.".into())),
+            result=tokio::time::timeout(Duration::from_millis(timeout_ms),operation)=>result.unwrap_or_else(|_| {
+                Err(if timeout_ms == DISCOVERY_TIMEOUT_MS {
+                    "MCP discovery exceeded its total 15-second budget.".into()
+                } else {
+                    format!("MCP discovery exceeded its total {timeout_ms}-millisecond budget.").into()
+                })
+            }),
         };
         if result.is_err() {
             self.dirty.store(true, Ordering::Release);
@@ -316,7 +377,50 @@ impl McpClient {
         auth: &Headers,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        self.invoke_with_client_requests(generation, method, params, auth, None, cancel)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_with_client_requests(
+        &self,
+        generation: &str,
+        method: &str,
+        params: Value,
+        auth: &Headers,
+        owner: Option<&ClientRequestOwner>,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
         self.redactor.headers(auth);
+        let server_id = self.config.id();
+        let mut canonical_owner = owner.cloned();
+        if let Some(owner) = canonical_owner.as_mut() {
+            if method != "tools/call"
+                || self.client_requests.is_none()
+                || [
+                    owner.session_id.as_str(),
+                    owner.run_id.as_str(),
+                    owner.call_id.as_str(),
+                ]
+                .iter()
+                .any(|value| value.is_empty())
+                || crate::config::canonical_project(&owner.project)
+                    .as_ref()
+                    .ok()
+                    != Some(&self.project)
+            {
+                return Err(Box::new(Failure { message: "MCP client requests require configured support and an approved owner in this project.".into(), delivery: Delivery::NotStarted, authorization: None }));
+            }
+            owner.project = self.project.clone();
+        }
+        let client_requests = canonical_owner
+            .as_ref()
+            .zip(self.client_requests.as_ref())
+            .map(|(owner, support)| ClientRequestCall {
+                support,
+                owner,
+                server_id: &server_id,
+                generation,
+            });
         let operation = async {
             let mut state = tokio::select! {_=cancel.cancelled()=>return Err(Box::new(Failure {message:"MCP call cancelled before execution.".into(),delivery:Delivery::NotStarted,authorization:None}) as Box<dyn std::error::Error+Send+Sync>),state=self.state.lock()=>state};
             if self.dirty.load(Ordering::Acquire)
@@ -337,7 +441,9 @@ impl McpClient {
                 })
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            state.rpc(self, method, params, auth, cancel).await
+            state
+                .rpc_with_client_requests(self, method, params, auth, client_requests, cancel)
+                .await
         };
         let result = tokio::select! {
             _=self.shutdown.cancelled()=>Err(Box::new(Failure {message:"MCP runtime stopped during the call; delivery is uncertain.".into(),delivery:Delivery::Unknown,authorization:None}) as Box<dyn std::error::Error+Send+Sync>),
@@ -400,12 +506,16 @@ impl McpRuntime {
         config: &ServerConfig,
         project: &Path,
         notify: &Notify,
+        support: Option<&ClientRequestSupport>,
+        mcp_apps: bool,
     ) -> Result<Arc<McpClient>> {
         let key = format!(
-            "{}\0{}\0{}",
+            "{}\0{}\0{}\0{}\0{}",
             project.display(),
             config.id(),
-            config.fingerprint()?
+            config.fingerprint()?,
+            support.map_or("disabled", ClientRequestSupport::identity),
+            mcp_apps,
         );
         let mut clients = self
             .clients
@@ -436,13 +546,16 @@ impl McpRuntime {
                     event["server_id"] = json!(id);
                     sink(event_redactor.value(&event));
                 });
-                Arc::new(McpClient::new(
+                let mut client = McpClient::new(
                     config.clone(),
                     project.to_owned(),
                     notification,
                     redactor,
                     self.shutdown.child_token(),
-                ))
+                    support.cloned(),
+                );
+                client.mcp_apps = mcp_apps;
+                Arc::new(client)
             })
             .clone())
     }
@@ -487,6 +600,56 @@ impl McpRuntime {
         notify: Notify,
         cancel: &CancellationToken,
     ) -> Result<McpSnapshot> {
+        self.discover_with_options(
+            servers,
+            project,
+            auth,
+            notify,
+            DiscoveryOptions::default(),
+            cancel,
+        )
+        .await
+    }
+    /// Advertise only capabilities backed by this concrete handler; discovery never owns callbacks.
+    pub async fn discover_with_client_requests(
+        &self,
+        servers: &[ServerConfig],
+        project: &Path,
+        auth: &AuthorizationHeaders,
+        notify: Notify,
+        support: &ClientRequestSupport,
+        cancel: &CancellationToken,
+    ) -> Result<McpSnapshot> {
+        self.discover_with_options(
+            servers,
+            project,
+            auth,
+            notify,
+            DiscoveryOptions {
+                client_requests: Some(support),
+                ..DiscoveryOptions::default()
+            },
+            cancel,
+        )
+        .await
+    }
+    pub async fn discover_with_options(
+        &self,
+        servers: &[ServerConfig],
+        project: &Path,
+        auth: &AuthorizationHeaders,
+        notify: Notify,
+        options: DiscoveryOptions<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<McpSnapshot> {
+        if options.timeout_ms == 0
+            || tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(options.timeout_ms))
+                .is_none()
+        {
+            return Err("MCP discovery timeout is outside the supported timer range.".into());
+        }
+        let support = options.client_requests;
         let project = crate::config::canonical_project(project)?;
         let mut snapshot = McpSnapshot {
             tools: Vec::new(),
@@ -497,6 +660,7 @@ impl McpRuntime {
             prompts: Vec::new(),
             clients: BTreeMap::new(),
             authorization_challenges: BTreeMap::new(),
+            client_capabilities: apps::client_capabilities(support, options.mcp_apps),
         };
         let mut used = HashSet::new();
         for server in servers
@@ -521,7 +685,7 @@ impl McpRuntime {
             let mut jobs = tokio::task::JoinSet::new();
             for (index, server) in batch.iter().enumerate() {
                 let server = (*server).clone();
-                let client = self.client(&server, &project, &notify)?;
+                let client = self.client(&server, &project, &notify, support, options.mcp_apps)?;
                 let authorization = auth.get(&server.id()).cloned();
                 let cancel = cancel.clone();
                 jobs.spawn(async move {
@@ -535,7 +699,11 @@ impl McpRuntime {
                             as Box<dyn std::error::Error + Send + Sync>)
                     } else {
                         client
-                            .discover(&authorization.unwrap_or_default(), &cancel)
+                            .discover_with_timeout(
+                                &authorization.unwrap_or_default(),
+                                &cancel,
+                                options.timeout_ms,
+                            )
                             .await
                     };
                     (index, server, client, result)
@@ -591,7 +759,10 @@ impl McpRuntime {
                             server_id: server.id(),
                             tool_name: tool_name.into(),
                             generation: catalogue.generation.clone(),
-                            definition: client.redactor.value(&json!({"type":"function","function":{"name":name,"description":item["description"].as_str().unwrap_or("MCP tool"),"parameters":schema}})),
+                            definition: apps::app_value(
+                                &client.redactor,
+                                &json!({"type":"function","function":{"name":name,"description":item["description"].as_str().unwrap_or("MCP tool"),"parameters":schema}}),
+                            ),
                             metadata: client.redactor.value(item),
                         };
                         let validator = match client.input_validator(&schema) {
@@ -610,6 +781,7 @@ impl McpRuntime {
                                 client: client.clone(),
                                 tool: tool.clone(),
                                 validator,
+                                app_resource_uri: apps::resource_uri(item).map(str::to_owned),
                             },
                         );
                         snapshot.tools.push(tool);
@@ -744,10 +916,11 @@ pub struct McpSnapshot {
     bindings: HashMap<String, McpCallLease>,
     clients: BTreeMap<String, (Arc<McpClient>, String)>,
     authorization_challenges: BTreeMap<String, String>,
+    client_capabilities: Value,
 }
 impl McpSnapshot {
     pub fn public(&self) -> Value {
-        json!({"servers":self.servers,"tools":self.tools.iter().map(|tool|json!({"name":tool.name,"server_id":tool.server_id,"tool_name":tool.tool_name,"generation":tool.generation,"definition":tool.definition,"metadata":tool.metadata})).collect::<Vec<_>>(),"resources":self.resources,"resource_templates":self.templates,"prompts":self.prompts,"client_capabilities":{"roots":{"listChanged":false}}})
+        json!({"servers":self.servers,"tools":self.tools.iter().map(|tool|json!({"name":tool.name,"server_id":tool.server_id,"tool_name":tool.tool_name,"generation":tool.generation,"definition":tool.definition,"metadata":tool.metadata})).collect::<Vec<_>>(),"resources":self.resources,"resource_templates":self.templates,"prompts":self.prompts,"client_capabilities":self.client_capabilities})
     }
     /// Resolving a lease does not execute it. The host must apply its ordinary approval gate.
     pub fn prepare_tool(&self, name: &str) -> Result<McpCallLease> {
@@ -830,6 +1003,7 @@ pub struct McpCallLease {
     client: Arc<McpClient>,
     pub tool: McpTool,
     validator: Arc<jsonschema::Validator>,
+    app_resource_uri: Option<String>,
 }
 impl McpCallLease {
     pub fn configuration(&self) -> &ServerConfig {
@@ -842,11 +1016,61 @@ impl McpCallLease {
         auth: &Headers,
         cancel: &CancellationToken,
     ) -> ToolResult {
+        self.call_approved_with_content(arguments, auth, cancel)
+            .await
+            .0
+    }
+    /// Only after the ordinary executor approval, bind reverse requests to this live owner.
+    pub async fn call_approved_with_client_requests(
+        &self,
+        arguments: Value,
+        auth: &Headers,
+        owner: &ClientRequestOwner,
+        cancel: &CancellationToken,
+    ) -> ToolResult {
+        self.call_approved_with_content_and_client_requests(arguments, auth, Some(owner), cancel)
+            .await
+            .0
+    }
+    /// Return request-only content separately so it cannot enter saved tool results or events.
+    pub(crate) async fn call_approved_with_content(
+        &self,
+        arguments: Value,
+        auth: &Headers,
+        cancel: &CancellationToken,
+    ) -> (ToolResult, Vec<Value>) {
+        self.call_approved_with_content_and_client_requests(arguments, auth, None, cancel)
+            .await
+    }
+    pub(crate) async fn call_approved_with_content_and_client_requests(
+        &self,
+        arguments: Value,
+        auth: &Headers,
+        owner: Option<&ClientRequestOwner>,
+        cancel: &CancellationToken,
+    ) -> (ToolResult, Vec<Value>) {
+        let app = self
+            .call_approved_for_app(arguments, auth, owner, cancel)
+            .await;
+        (app.result, app.model_content)
+    }
+    /// Execute only after the ordinary Host gate; private app_result must never enter model or activity payloads.
+    pub(crate) async fn call_approved_for_app(
+        &self,
+        arguments: Value,
+        auth: &Headers,
+        owner: Option<&ClientRequestOwner>,
+        cancel: &CancellationToken,
+    ) -> apps::ApprovedAppCall {
         if !arguments.is_object() {
             let mut result = ToolResult::fail("MCP tool arguments must be an object.");
             result.status = "not_started".into();
             result.data = json!({"delivery":"not_started"});
-            return result;
+            return apps::ApprovedAppCall {
+                result,
+                model_content: Vec::new(),
+                app_result: None,
+            };
         }
         if let Err(error) = self.validator.validate(&arguments) {
             let mut result = ToolResult::fail(format!(
@@ -857,37 +1081,48 @@ impl McpCallLease {
             ));
             result.status = "not_started".into();
             result.data = json!({"delivery":"not_started","server_id":self.tool.server_id,"generation":self.tool.generation});
-            return result;
+            return apps::ApprovedAppCall {
+                result,
+                model_content: Vec::new(),
+                app_result: None,
+            };
         }
         match self
             .client
-            .invoke(
+            .invoke_with_client_requests(
                 &self.tool.generation,
                 "tools/call",
                 json!({"name":self.tool.tool_name,"arguments":arguments}),
                 auth,
+                owner,
                 cancel,
             )
             .await
         {
             Ok(result) => {
-                let public = self.client.redactor.value(&result);
-                let output = public["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|block| block["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let mut outcome = if public["isError"] == true {
-                    let mut outcome = ToolResult::fail(&output);
-                    outcome.output = output;
+                let public = apps::app_value(&self.client.redactor, &result);
+                let formatted = super::result::format_call_result(&public);
+                let mut outcome = if formatted.is_error {
+                    let mut outcome = ToolResult::fail(&formatted.output);
+                    outcome.output = formatted.output;
                     outcome
                 } else {
-                    ToolResult::ok(output, Value::Null)
+                    ToolResult::ok(formatted.output, Value::Null)
                 };
-                outcome.data = json!({"mcp":public,"server_id":self.tool.server_id,"generation":self.tool.generation,"delivery":"completed"});
-                outcome
+                outcome.data = json!({"mcp":formatted.history_result,"server_id":self.tool.server_id,"generation":self.tool.generation,"delivery":"completed"});
+                let content = if formatted.is_error {
+                    Vec::new()
+                } else {
+                    formatted.message_content
+                };
+                apps::ApprovedAppCall {
+                    result: outcome,
+                    model_content: content,
+                    app_result: self
+                        .client
+                        .mcp_apps
+                        .then(|| apps::app_value(&self.client.redactor, &result)),
+                }
             }
             Err(error) => {
                 let mut outcome = ToolResult::fail(error.to_string());
@@ -905,34 +1140,21 @@ impl McpCallLease {
                 {
                     outcome.data["authorization_required"] = json!(true);
                 }
-                outcome
+                apps::ApprovedAppCall {
+                    result: outcome,
+                    model_content: Vec::new(),
+                    app_result: None,
+                }
             }
         }
     }
 }
 
 fn model_visible(tool: &Value) -> bool {
-    tool["_meta"]["ui"]["visibility"]
-        .as_array()
-        .is_none_or(|visibility| visibility.iter().any(|item| item == "model"))
+    apps::visible_to(tool, "model")
 }
 fn compile_input_schema(schema: &Value) -> Result<jsonschema::Validator> {
-    fn local_references(value: &Value) -> bool {
-        match value {
-            Value::Object(entries) => entries.iter().all(|(name, value)| {
-                if ["$ref", "$dynamicRef", "$recursiveRef"].contains(&name.as_str()) {
-                    value
-                        .as_str()
-                        .is_some_and(|reference| reference.is_empty() || reference.starts_with('#'))
-                } else {
-                    local_references(value)
-                }
-            }),
-            Value::Array(values) => values.iter().all(local_references),
-            _ => true,
-        }
-    }
-    if !local_references(schema) {
+    if !crate::tool_schema::local_references(schema) {
         return Err("inputSchema may only reference this schema document; external file/HTTP references are disabled.".into());
     }
     jsonschema::options()
@@ -1018,5 +1240,76 @@ mod schema_tests {
             );
         }
         assert!(compile_input_schema(&json!({"type":"unknown"})).is_err());
+    }
+
+    #[test]
+    fn literal_reference_keyword_names_are_instance_properties_not_schema_refs() {
+        let schema = json!({
+            "type":"object",
+            "properties":{
+                "$ref":{"type":"string"},
+                "$dynamicRef":{"type":"integer"},
+                "$recursiveRef":{"type":"boolean"}
+            },
+            "required":["$ref"]
+        });
+        let validator = compile_input_schema(&schema).unwrap();
+        assert!(
+            validator.is_valid(&json!({"$ref":"literal","$dynamicRef":3,"$recursiveRef":true}))
+        );
+        assert!(!validator.is_valid(&json!({"$ref":7})));
+        assert_eq!(
+            compile_input_schema(&json!({
+                "type":"object",
+                "properties":{"$ref":{"$ref":"https://example.invalid/schema"}}
+            }))
+            .err()
+            .unwrap()
+            .to_string(),
+            "inputSchema may only reference this schema document; external file/HTTP references are disabled."
+        );
+        for name in ["$ref", "$dynamicRef", "$recursiveRef"] {
+            let invalid = json!({"type":"object","properties":{(name):17}});
+            assert_eq!(
+                compile_input_schema(&invalid).err().unwrap().to_string(),
+                "inputSchema could not be compiled and validated offline.",
+                "An invalid schema value beneath the literal name {name} is a compilation error."
+            );
+        }
+    }
+
+    use crate::schema_context_tests::{assert_instances, schema_context_cases};
+
+    #[test]
+    fn schema_context_contract() {
+        schema_context_cases(
+            |s, yes, no| {
+                let v = compile_input_schema(s).unwrap();
+                assert_instances(&v, yes, no);
+            },
+            |s| {
+                assert_eq!(
+                    compile_input_schema(s).err().unwrap().to_string(),
+                    "inputSchema may only reference this schema document; external file/HTTP references are disabled."
+                )
+            },
+            |s| {
+                assert_eq!(
+                    compile_input_schema(s).err().unwrap().to_string(),
+                    "inputSchema could not be compiled and validated offline."
+                )
+            },
+        );
+
+        // MCP must not acquire plugin normalization or the view-only object gate.
+        let v = compile_input_schema(&json!({"type": "integer"})).unwrap();
+        assert_instances(&v, &[json!(7)], &[json!({})]);
+        assert_eq!(
+            compile_input_schema(&json!({"type": "unknown"}))
+                .err()
+                .unwrap()
+                .to_string(),
+            "inputSchema could not be compiled and validated offline."
+        );
     }
 }

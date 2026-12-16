@@ -292,6 +292,25 @@ pub struct ConfigRead {
     pub revision: Option<u64>,
 }
 impl ConfigRead {
+    pub fn discovery_timeout_ms(&self, global_override: Option<&Value>) -> u64 {
+        let globals = global_override.or_else(|| {
+            self.document
+                .as_ref()
+                .map(|document| document.get("mcp").unwrap_or(document))
+        });
+        globals
+            .and_then(|globals| {
+                let value = &globals["discovery_timeout_ms"];
+                value.as_u64().or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+            })
+            .filter(|timeout| *timeout > 0)
+            .unwrap_or(DISCOVERY_TIMEOUT_MS)
+    }
+
     pub fn public(&self) -> Value {
         let mut servers: Vec<_> = self.servers.iter().map(public_server).collect();
         servers.extend(
@@ -592,6 +611,34 @@ impl McpConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_timeout_keeps_legacy_globals_and_server_identity() {
+        let mut document =
+            json!({"mcp":{"discovery_timeout_ms":100},"mcpServers":{"fixture":{"command":"node"}}});
+        let read = collect_configurations(&document, &BTreeMap::new());
+        let original = read.servers[0].fingerprint().unwrap();
+        assert_eq!(read.discovery_timeout_ms(None), 100);
+        assert_eq!(
+            read.discovery_timeout_ms(Some(&json!({"discovery_timeout_ms":" 80 "}))),
+            80
+        );
+        for invalid in [json!(null), json!(0), json!(-1), json!(true), json!("bad")] {
+            assert_eq!(
+                read.discovery_timeout_ms(Some(&json!({"discovery_timeout_ms":invalid}))),
+                DISCOVERY_TIMEOUT_MS
+            );
+        }
+        document["mcp"]["discovery_timeout_ms"] = json!(2000);
+        let read = collect_configurations(&document, &BTreeMap::new());
+        assert_eq!(read.discovery_timeout_ms(None), 2000);
+        assert_eq!(read.servers[0].fingerprint().unwrap(), original);
+        let flattened = collect_configurations(
+            &json!({"discovery_timeout_ms":"70","mcpServers":{}}),
+            &BTreeMap::new(),
+        );
+        assert_eq!(flattened.discovery_timeout_ms(None), 70);
+    }
+
     #[test]
     fn management_keeps_all_fingerprints_and_invalid_rows_without_secrets() {
         let directory = tempfile::tempdir().unwrap();

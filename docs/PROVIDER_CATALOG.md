@@ -1,5 +1,18 @@
 # Provider model catalogs
 
+
+## Rust 3.0 source and inventory boundary
+
+Current native connection/configuration behavior is owned by [config.rs](../ReverieCli-rs/crates/core/src/config.rs), [provider_catalog.rs](../ReverieCli-rs/crates/core/src/provider_catalog.rs), source-specific modules and [custom_providers](../ReverieCli-rs/crates/core/src/custom_providers). Provider files are stored beside the owning config in `Providers/`; manual models use `Manual Models.json`. A conversation keeps a stable selection/reference; connection credentials and live inventory have their own ownership.
+
+Use a current explicit catalog refresh and actual model response to check availability. A bundled model row, HTTP inventory or successful loopback test does not prove an external account supports tools, streaming, image/video or the same reasoning options. Native Gemini transport is implemented in Rust HTTP code; the Google Gen AI SDK references in the retained Python section do not describe the Rust runtime.
+
+Exact TTL/retry/selection/restart behavior must be bound to the current candidate; separate candidates' successful checks are not one common release pass. Current remaining gates are in [the task index](../tasks/rust-3.0/README.md).
+
+## Python 2.5.5 catalog and transport reference
+
+The following source behavior and dated provider observations belong to the Python baseline. Named external models and fields can change; no live model request was made in this documentation audit.
+
 For AIhubMix, Agnes, SenseNova, ModelScope, NVIDIA, OpenCode and custom providers,
 the last successful `/models` response is the authoritative inventory for that
 connection. A successful refresh replaces the entire previous list, including

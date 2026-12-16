@@ -1,8 +1,10 @@
 # NVIDIA offline catalog
 
-Refreshed on 2026-11-05. This is a curated catalog for general assistance, coding, and tool use. The CLI and desktop obtain the same bundled list from `reverie/nvidia.py`; opening it does not require an inventory request.
+> 历史快照：本页目录和实测记录以 2026-11-05 为界，不承诺 2026-12-12 的外部服务、价格、模型或请求字段仍一致。当前 Rust 依据 [nvidia.rs](../ReverieCli-rs/crates/core/src/nvidia.rs)与实际连接目录；使用前在当前来源刷新并核对。
 
-## Current models
+Refreshed on 2026-11-05. This is a curated catalog for general assistance, coding, and tool use. The CLI and desktop obtain the same bundled list from `ReverieCli-py/reverie/nvidia.py`; opening it does not require an inventory request.
+
+## Historical bundled models
 
 | Hosted model ID | Context tokens | Thinking controls | Default output budget |
 | --- | ---: | --- | ---: |

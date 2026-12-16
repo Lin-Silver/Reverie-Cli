@@ -14,7 +14,7 @@ pub(super) fn body(
             continue;
         }
         if let Some(items) = native(message, "openai-responses", model) {
-            input.extend(items.clone());
+            input.extend(items);
             continue;
         }
         let mut blocks = Vec::new();

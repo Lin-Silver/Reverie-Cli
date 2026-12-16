@@ -2124,8 +2124,6 @@ dependencies = [
 [[package]]
 name = "jsonschema"
 version = "0.63.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f048e101172edb2c5f0351d7e3bc3796ac89b7f150e64b0cbd20dd82215b2160"
 dependencies = [
  "ahash",
  "bytecount",
@@ -3363,8 +3361,6 @@ dependencies = [
 [[package]]
 name = "referencing"
 version = "0.63.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f768339da7ef756decd99f3c6ada0c0ffdc0a7522c37032916bed80db94d0b5c"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -3458,12 +3454,14 @@ dependencies = [
  "reverie-platform",
  "reverie-protocol",
  "serde_json",
+ "sha2 0.11.1",
  "shlex",
  "termwiz",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

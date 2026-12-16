@@ -5,6 +5,8 @@ import path from "node:path";
 const testTemp = path.resolve(__dirname, ".runtime", "test-temp");
 mkdirSync(testTemp, { recursive: true });
 process.env.TEMP = process.env.TMP = testTemp;
+// A timed-out fixture may finish after cleanup; never discover the user's repo.
+process.env.GIT_CEILING_DIRECTORIES = [testTemp, process.env.GIT_CEILING_DIRECTORIES].filter(Boolean).join(path.delimiter);
 
 export default defineConfig({
   test: {

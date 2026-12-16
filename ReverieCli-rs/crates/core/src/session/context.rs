@@ -1,6 +1,9 @@
 //! An active context is a projection of immutable transcript rows, not a replacement transcript.
 
-use super::{SessionStore, digest, insert_messages, now, validate_id, wire};
+use super::{
+    SessionStore, digest, insert_messages, now, runs::saved_configuration_revision, validate_id,
+    wire,
+};
 use crate::{
     Result,
     compaction::{CompactionKind, PreparedContext},
@@ -19,7 +22,10 @@ use std::{
 const PROJECTION_KEY: &str = "native_context_projection";
 const CHECKPOINT_SCHEMA: u32 = 1;
 
-mod recovery;
+pub(super) mod recovery;
+
+mod plugin_commands;
+pub(crate) use plugin_commands::CommandBinding;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ContextSource {
@@ -62,6 +68,13 @@ pub struct ContextSnapshot {
     pub records: Vec<ContextRecord>,
     pub active: Vec<ContextEntry>,
     conversation: ConversationRecord,
+}
+
+pub(crate) struct HistorySource {
+    pub id: String,
+    pub revision: i64,
+    pub updated_at: String,
+    pub records: Vec<ContextRecord>,
 }
 
 impl ContextSnapshot {
@@ -118,6 +131,81 @@ impl From<CompactionKind> for ProjectionKind {
 }
 
 impl SessionStore {
+    pub(crate) fn history_sources(&self) -> Result<Vec<HistorySource>> {
+        if self.scope["assistant_id"] == "aio" {
+            return Err("Project history cannot read assistant conversations.".into());
+        }
+        let project = self.scope["workspace_path"]
+            .as_str()
+            .ok_or("History requires its fixed project owner.")?;
+        let project = crate::config::canonical_project(std::path::Path::new(project))?;
+        let tx = self.db.unchecked_transaction()?;
+        let ids = tx
+            .prepare("SELECT id FROM conversations WHERE deleted=0 ORDER BY id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut sources = Vec::new();
+        for id in ids {
+            let snapshot = load_snapshot(&tx, &id)?;
+            if snapshot
+                .metadata
+                .get("assistant_id")
+                .is_some_and(|value| value == "aio")
+            {
+                continue;
+            }
+            if let Some(owner) = snapshot
+                .metadata
+                .get("workspace_path")
+                .and_then(Value::as_str)
+                && crate::config::canonical_project(std::path::Path::new(owner))? != project
+            {
+                continue;
+            }
+            sources.push(HistorySource {
+                id,
+                revision: snapshot.source.revision,
+                updated_at: snapshot.conversation.updated_at,
+                records: snapshot.records,
+            });
+        }
+        tx.commit()?;
+        Ok(sources)
+    }
+
+    pub(crate) fn recorded_session_execution_root(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> Result<Option<PathBuf>> {
+        validate_id(session)?;
+        validate_id(run)?;
+        Ok(self.db.query_row(
+            "SELECT t.execution_root FROM task_runs t JOIN conversations c ON c.id=t.session_id WHERE t.id=? AND t.session_id=? AND c.deleted=0",
+            [run,session], |row| row.get::<_,String>(0),
+        ).optional()?.map(PathBuf::from))
+    }
+
+    pub(crate) fn memory_source_record(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<ContextRecord>> {
+        validate_id(session)?;
+        validate_id(id)?;
+        let record = self.db.query_row(
+            "SELECT m.sequence,m.id,m.payload,m.digest FROM messages m JOIN conversations c ON c.id=m.session_id WHERE m.session_id=? AND m.id=? AND c.deleted=0",
+            [session,id],
+            |row| Ok(ContextRecord { sequence:row.get(0)?,id:row.get(1)?,payload:row.get(2)?,digest:row.get(3)? }),
+        ).optional()?;
+        if let Some(record) = &record
+            && digest(&record.payload) != record.digest
+        {
+            return Err("Memory source transcript payload digest is invalid.".into());
+        }
+        Ok(record)
+    }
+
     pub fn context_snapshot(&self, id: &str) -> Result<ContextSnapshot> {
         validate_id(id)?;
         let tx = self.db.unchecked_transaction()?;
@@ -126,7 +214,7 @@ impl SessionStore {
         Ok(snapshot)
     }
 
-    /// Start a new ordinary run from one exact saved user row, without appending it again.
+    /// Start a new run from one exact saved user row, without appending it again.
     pub fn begin_resumed_run(
         &mut self,
         source: &ContextSource,
@@ -138,11 +226,6 @@ impl SessionStore {
     ) -> Result<()> {
         validate_id(&source.session_id)?;
         validate_id(run_id)?;
-        if self.scope["assistant_id"] == "aio" {
-            return Err(
-                "Application-level AiO tasks must use their existing saved-prompt contract.".into(),
-            );
-        }
         if !request.is_object() || !configuration.is_object() {
             return Err("A resumed run requires an object request and configuration.".into());
         }
@@ -160,6 +243,51 @@ impl SessionStore {
                 "Conversation revision or source digest conflict; no resumed run was started."
                     .into(),
             );
+        }
+        if self.scope["assistant_id"] == "aio" {
+            if request["assistantId"] != "aio"
+                || current.metadata.get("assistant_id") != Some(&json!("aio"))
+            {
+                return Err("The resumed conversation belongs to a different assistant.".into());
+            }
+            let original: Option<(String, String, String)> = tx.query_row(
+                "SELECT state,request,execution_root FROM task_runs WHERE session_id=? AND json_extract(request,'$._native_started')=1 ORDER BY created_at DESC,id LIMIT 1",
+                [&source.session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?;
+            let (state, original, original_execution) =
+                original.ok_or("The original interrupted AiO run is unavailable.")?;
+            let original: Value = serde_json::from_str(&original)?;
+            if state != "interrupted" || original["assistantId"] != "aio" {
+                return Err("Only an interrupted AiO run may resume its saved context.".into());
+            }
+            if crate::config::canonical_project(std::path::Path::new(&execution_root))?
+                != crate::config::canonical_project(std::path::Path::new(&original_execution))?
+            {
+                return Err(
+                    "The resumed AiO execution root differs from its retained directory.".into(),
+                );
+            }
+            let requested = request["projectRoot"]
+                .as_str()
+                .ok_or("AiO continuation requires its original workspace.")?;
+            let requested = crate::config::canonical_project(std::path::Path::new(requested))?;
+            let original_root = original["projectRoot"]
+                .as_str()
+                .ok_or("The original AiO workspace is unavailable.")?;
+            for owner in [
+                Some(original_root),
+                current
+                    .metadata
+                    .get("workspace_path")
+                    .and_then(Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if crate::config::canonical_project(std::path::Path::new(owner))? != requested {
+                    return Err("The interrupted AiO run belongs to a different workspace.".into());
+                }
+            }
         }
         if let Some(workspace) = self.scope.get("workspace_id")
             && current.metadata.get("workspace_id") != Some(workspace)
@@ -193,22 +321,100 @@ impl SessionStore {
         {
             return Err("The resumed request and execution configuration do not match.".into());
         }
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_runs WHERE id=?)",
-            [run_id],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Err("This resumed run identity already exists; recover its status before another execution.".into());
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT session_id,configuration,state,request FROM task_runs WHERE id=?",
+                [run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let mut deferred = false;
+        if let Some((owner, encoded, state, original)) = &existing {
+            let original: Value = serde_json::from_str(original)?;
+            let row = tx.query_row(
+                "SELECT * FROM task_runs WHERE id=?",
+                [run_id],
+                super::runs::task,
+            )?;
+            deferred =
+                super::queued_recovery::validate_start(&tx, &self.database_path, &row, request)?;
+            let same_request = original.as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| {
+                    matches!(key.as_str(), "executionRoot" | "goalContext")
+                        || request.get(key) == Some(value)
+                }) && request.as_object().unwrap().keys().all(|key| {
+                    fields.contains_key(key)
+                        || matches!(
+                            key.as_str(),
+                            "prompt"
+                                | "freshSession"
+                                | "attachments"
+                                | "executionRoot"
+                                | "goalContext"
+                        )
+                })
+            });
+            if owner != &source.session_id
+                || serde_json::from_str::<Value>(encoded)? != *configuration
+                || !["queued", "running"].contains(&state.as_str())
+                || original["_native_started"] == true
+                || original["hostManaged"] != true
+                || request["hostManaged"] != true
+                || original["sessionId"] != source.session_id
+                || original["runId"] != run_id
+                || original.get("prompt").is_some()
+                || original.get("message").is_some()
+                || !same_request
+            {
+                return Err("This resumed run identity already exists; recover its status before another execution.".into());
+            }
         }
-        ensure_reduction_run_in(&tx, &source.session_id, None)?;
+        let host_parent = if existing.is_none() {
+            if request.get(super::queued_recovery::FIELD).is_some() {
+                return Err("Caller metadata cannot establish a native deferred queue.".into());
+            }
+            acceptance_resume_parent(
+                &tx,
+                &self.database_path,
+                &source.session_id,
+                run_id,
+                configuration,
+                request,
+            )?
+        } else {
+            None
+        };
+        ensure_reduction_run_in(
+            &tx,
+            &source.session_id,
+            existing.as_ref().map(|_| run_id).or(host_parent.as_deref()),
+        )?;
+        let configuration_revision =
+            saved_configuration_revision(&tx, &source.session_id, configuration, source.revision)?;
         let original = &current.records[user_sequence as usize];
         let mut saved_request = models::without_secrets(request);
         saved_request["executionRoot"] = json!(execution_root);
         saved_request["_native_started"] = json!(true);
         saved_request["_native_context_resume"] = json!({"source":source,"user_sequence":user_sequence,"user_id":original.id,"user_digest":original.digest});
+        if deferred {
+            saved_request
+                .as_object_mut()
+                .unwrap()
+                .remove(super::queued_recovery::FIELD);
+        }
         let time = now();
-        tx.execute("INSERT INTO task_runs(id,session_id,configuration_revision,configuration,execution_root,state,revision,result,created_at,updated_at,request) VALUES (?,?,?,?,?,'running',1,'{}',?,?,?)",
-            params![run_id,source.session_id,source.revision,serde_json::to_string(configuration)?,execution_root,time,time,serde_json::to_string(&saved_request)?])?;
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE task_runs SET state='running',execution_root=?,request=?,updated_at=? WHERE id=?",
+                params![execution_root, serde_json::to_string(&saved_request)?, time, run_id],
+            )?;
+            if deferred {
+                super::queued_recovery::save_proof(&tx, &source.session_id, run_id)?;
+            }
+        } else {
+            tx.execute("INSERT INTO task_runs(id,session_id,configuration_revision,configuration,execution_root,state,revision,result,created_at,updated_at,request) VALUES (?,?,?,?,?,'running',1,'{}',?,?,?)",
+                params![run_id,source.session_id,configuration_revision,serde_json::to_string(configuration)?,execution_root,time,time,serde_json::to_string(&saved_request)?])?;
+        }
         tx.execute(
             "UPDATE conversations SET revision=revision+1,updated_at=? WHERE id=? AND deleted=0",
             params![time, source.session_id],
@@ -361,8 +567,10 @@ impl SessionStore {
             kind: prepared.kind.into(),
             event_id: event_id.into(),
         };
+        let cycle = super::assistant_frequency::reset(snapshot.source.message_count, 0);
         let boundary = json!({
             "role":"system", "content":prepared.summary, "segment_boundary":true,
+            "original_assistant_cycle":cycle,
             "native_context": {"event_id":event_id,"kind":prepared.kind,"origin":prepared.origin,"fallback_reason":prepared.fallback_reason,"source":snapshot.source,"checkpoint":checkpoint,"model_identity":prepared.model_identity,"usage_before":prepared.usage_before,"usage_after":prepared.usage_after,"handoff":prepared.handoff},
         });
         insert_messages(
@@ -372,6 +580,7 @@ impl SessionStore {
             &[boundary],
         )?;
         let mut metadata = snapshot.metadata.clone();
+        metadata.insert(super::assistant_frequency::CYCLE_KEY.into(), cycle);
         metadata.insert("active_context_start".into(), json!(boundary_sequence));
         metadata.insert(PROJECTION_KEY.into(), serde_json::to_value(&projection)?);
         tx.execute(
@@ -409,6 +618,124 @@ impl SessionStore {
     }
 }
 
+fn acceptance_resume_parent(
+    db: &Connection,
+    database: &std::path::Path,
+    id: &str,
+    run_id: &str,
+    configuration: &Value,
+    request: &Value,
+) -> Result<Option<String>> {
+    if request["hostManaged"] != false
+        || request["runType"] != "review"
+        || request["promptAlreadySaved"] != false
+        || request["runId"] != run_id
+    {
+        return Ok(None);
+    }
+    let Some(parent_id) = run_id.strip_suffix("-review") else {
+        return Ok(None);
+    };
+    let parent: Option<(String, String, String, String, String)> = db
+        .query_row(
+            "SELECT session_id,configuration,state,request,execution_root FROM task_runs WHERE id=?",
+            [parent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((owner, encoded, state, original, execution_root)) = parent else {
+        return Ok(None);
+    };
+    let original: Value = serde_json::from_str(&original)?;
+    let prepared_verifier = if state == "verifying" {
+        let row = db.query_row(
+            "SELECT * FROM task_runs WHERE id=?",
+            [parent_id],
+            super::runs::task,
+        )?;
+        let mut prepared = original.clone();
+        prepared["executionRoot"] = json!(execution_root);
+        super::queued_recovery::validate_start(db, database, &row, &prepared)?
+    } else {
+        false
+    };
+    let Some(acceptance) = original["acceptance"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected_prompt = format!(
+        "Verify this task against its acceptance conditions: {acceptance}. Inspect the actual artifacts in the execution directory and tool evidence. For exact text, encoding or line-ending conditions, read the complete file with native file_ops read and inspect its byte size with file_ops info; line-numbered search snippets and creation acknowledgements are insufficient. Report unmet conditions. Return only a JSON object {{\"passed\":true|false,\"evidence\":\"specific observed evidence\"}}."
+    );
+    if owner != id
+        || (state != "running" && !prepared_verifier)
+        || serde_json::from_str::<Value>(&encoded)? != *configuration
+        || original["configuration"] != *configuration
+        || request["configuration"] != *configuration
+        || original["hostManaged"] != true
+        || original["_native_started"] == true
+        || original["sessionId"] != id
+        || request["sessionId"] != id
+        || original["runId"] != parent_id
+        || original["assistantId"] != request["assistantId"]
+        || !matches!(original["runType"].as_str(), Some("prompt" | "review"))
+        || original.get("prompt").is_some()
+        || original.get("message").is_some()
+        || request["acceptance"] != acceptance
+        || request["prompt"] != expected_prompt
+    {
+        return Ok(None);
+    }
+    let same_request = original.as_object().is_some_and(|fields| {
+        let changed = |key: &str| {
+            matches!(
+                key,
+                "runId"
+                    | "hostManaged"
+                    | "runType"
+                    | "promptAlreadySaved"
+                    | "projectRoot"
+                    | "executionRoot"
+                    | "goalContext"
+                    // Each recovery checkpoint is established by its own Host preparation.
+                    // A prepared parent marker is backed by its native event, never copied.
+                    | "_native_recovery_checkpoint"
+            ) || (key == super::queued_recovery::FIELD && prepared_verifier)
+        };
+        fields
+            .iter()
+            .all(|(key, value)| changed(key) || request.get(key) == Some(value))
+            && request
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| fields.contains_key(key) || changed(key) || key == "prompt")
+    });
+    let roots = [
+        original["projectRoot"].as_str(),
+        request["projectRoot"].as_str(),
+        request["executionRoot"].as_str(),
+    ];
+    let [
+        Some(original_root),
+        Some(project_root),
+        Some(requested_execution),
+    ] = roots
+    else {
+        return Ok(None);
+    };
+    if !same_request
+        || crate::config::canonical_project(std::path::Path::new(original_root))?
+            != crate::config::canonical_project(std::path::Path::new(project_root))?
+        || crate::config::canonical_project(std::path::Path::new(&execution_root))?
+            != crate::config::canonical_project(std::path::Path::new(requested_execution))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(parent_id.to_owned()))
+}
+
 fn ensure_reduction_run_in(db: &Connection, id: &str, allowed_run: Option<&str>) -> Result<()> {
     validate_id(id)?;
     if let Some(run) = allowed_run {
@@ -425,6 +752,9 @@ fn ensure_reduction_run_in(db: &Connection, id: &str, allowed_run: Option<&str>)
 }
 
 fn validate_resumed_request(request: &Value, user: &Value) -> Result<()> {
+    if request["freshSession"] == true {
+        return Err("A fresh conversation cannot resume a saved request.".into());
+    }
     if request["promptAlreadySaved"] == true {
         return Err("Ordinary resume must use source binding, not AiO promptAlreadySaved.".into());
     }
@@ -433,7 +763,11 @@ fn validate_resumed_request(request: &Value, user: &Value) -> Result<()> {
         .filter(|value| !value.is_null())
         .or_else(|| request.get("message").filter(|value| !value.is_null()))
         .ok_or("A resumed run must bind the complete saved prompt.")?;
-    if user.get("content") != Some(prompt) {
+    let original = user
+        .get("raw_prompt")
+        .filter(|value| value.is_string())
+        .or_else(|| user.get("content"));
+    if original != Some(prompt) {
         return Err("The resumed prompt differs from the complete saved user content.".into());
     }
     if let Some(message) = request.get("message").filter(|value| !value.is_null())
@@ -491,7 +825,7 @@ fn verify_checkpoint(
     Ok(())
 }
 
-fn load_snapshot(db: &Connection, id: &str) -> Result<ContextSnapshot> {
+pub(super) fn load_snapshot(db: &Connection, id: &str) -> Result<ContextSnapshot> {
     let conversation = db.query_row(
         "SELECT id,name,created_at,updated_at,metadata,revision,message_count FROM conversations WHERE id=? AND deleted=0", [id], |row| {
             Ok(ConversationRecord { id: row.get(0)?, name: row.get(1)?, created_at: row.get(2)?, updated_at: row.get(3)?, metadata: row.get(4)?, revision: row.get(5)?, message_count: row.get(6)? })
@@ -714,15 +1048,24 @@ fn validate_boundary(record: &ContextRecord, projection: &ContextProjection) -> 
     {
         return Err("Conversation context projection does not match its saved boundary.".into());
     }
-    if projection.kind == ProjectionKind::Restore
-        && (boundary["native_context"]["kind"] != "restore"
-            || boundary["native_context"]["source"] != serde_json::to_value(&projection.source)?
-            || boundary["native_context"]["checkpoint"]
-                != serde_json::to_value(&projection.checkpoint)?
-            || boundary["native_context"]["restored_sequences"]
-                != json!(projection.prefix_sequences))
-    {
-        return Err("Restored context projection differs from its saved boundary.".into());
+    if projection.kind == ProjectionKind::Restore {
+        let native = &boundary["native_context"];
+        let checkpoint_matches = if native.get("checkpoint_identity").is_some() {
+            super::disk_recovery::boundary_identity_matches(
+                native,
+                &projection.checkpoint,
+                &projection.event_id,
+            )
+        } else {
+            native["checkpoint"] == serde_json::to_value(&projection.checkpoint)?
+        };
+        if native["kind"] != "restore"
+            || native["source"] != serde_json::to_value(&projection.source)?
+            || !checkpoint_matches
+            || native["restored_sequences"] != json!(projection.prefix_sequences)
+        {
+            return Err("Restored context projection differs from its saved boundary.".into());
+        }
     }
     Ok(())
 }
@@ -829,11 +1172,14 @@ fn validate_retained(snapshot: &ContextSnapshot, prepared: &PreparedContext) -> 
 mod checks;
 
 #[cfg(test)]
-mod tests {
+mod resume_tests;
+
+#[cfg(test)]
+pub(in crate::session) mod tests {
     use super::*;
     use crate::compaction::{self, CompactionOptions, CompactionOutcome, CompactionResponse};
 
-    pub(super) fn fixture() -> (tempfile::TempDir, SessionStore, String) {
+    pub(in crate::session) fn fixture() -> (tempfile::TempDir, SessionStore, String) {
         let directory = tempfile::tempdir().unwrap();
         let mut store = SessionStore::open(directory.path(), directory.path()).unwrap();
         let page = store
@@ -866,7 +1212,7 @@ mod tests {
         (directory, store, page.id)
     }
 
-    pub(super) fn ready(
+    pub(in crate::session) fn ready(
         store: &SessionStore,
         id: &str,
         kind: CompactionKind,
@@ -898,6 +1244,32 @@ mod tests {
             panic!("fixture summary must reduce this source");
         };
         (snapshot, checkpoint, prepared)
+    }
+
+    #[test]
+    fn history_sources_retain_original_rows_after_compression() {
+        let (_directory, mut store, id) = fixture();
+        let (snapshot, checkpoint, prepared) = ready(&store, &id, CompactionKind::Compression);
+        store
+            .segment_context(&snapshot, &checkpoint, &prepared, "history-compression")
+            .unwrap();
+        let sources = store.history_sources().unwrap();
+        let source = sources.iter().find(|source| source.id == id).unwrap();
+        assert_eq!(&source.records[..snapshot.records.len()], &snapshot.records);
+        assert_eq!(source.records.len(), snapshot.records.len() + 1);
+    }
+
+    #[test]
+    fn original_assistant_cycle_advances_only_with_successful_reduction_commit() {
+        let (_directory, mut store, id) = fixture();
+        let (snapshot, checkpoint, prepared) = ready(&store, &id, CompactionKind::Compression);
+        let current = store
+            .segment_context(&snapshot, &checkpoint, &prepared, "frequency-boundary")
+            .unwrap();
+        assert_eq!(
+            current.metadata["original_assistant_cycle"]["boundary_sequence"],
+            snapshot.source.message_count
+        );
     }
 
     #[test]
@@ -1178,12 +1550,12 @@ mod tests {
         let (_directory, mut store, id) = fixture();
         let other = store.create(None, Map::new()).unwrap();
         let (snapshot, sequence, configuration, request, user) = resume_input(&store, &id);
-        let versions: i64 = store
+        let (versions, configuration_revision): (i64, i64) = store
             .db
             .query_row(
-                "SELECT count(*) FROM configuration_versions WHERE session_id=?",
+                "SELECT count(*),max(revision) FROM configuration_versions WHERE session_id=?",
                 [&id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         store
@@ -1217,7 +1589,7 @@ mod tests {
         let task = &store.list_runs(&id, 60).unwrap()[0];
         assert_eq!(task["state"], "running");
         assert_eq!(task["session_id"], id);
-        assert_eq!(task["configuration_revision"], snapshot.source.revision);
+        assert_eq!(task["configuration_revision"], configuration_revision);
         assert_eq!(task["configuration"], configuration);
         assert_eq!(task["request"]["prompt"], "CURRENT 原文\r\n第二行😀\n");
         assert_eq!(

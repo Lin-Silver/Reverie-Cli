@@ -33,13 +33,18 @@ struct TranscriptSnapshot {
 
 impl SessionStore {
     /// Export the complete ordered transcript, including exact stored payloads and recovery history.
-    /// Only configuration subtrees are sanitized; ordinary message fields remain unchanged.
+    /// Configuration and private recovery metadata are projected; original payloads are unchanged.
     pub fn export_transcript(&self, id: &str) -> Result<Value> {
         validate_id(id)?;
         let tx = self.db.unchecked_transaction()?;
         let source = load_transcript(&tx, id)?;
         let conversation = &source.conversation;
         let mut metadata: Value = serde_json::from_str(&conversation.metadata)?;
+        super::disk_recovery::project_metadata(
+            metadata
+                .as_object_mut()
+                .ok_or("Conversation metadata must be an object.")?,
+        );
         sanitize_configuration(&mut metadata, "runtime_config");
         let messages = source
             .records
@@ -106,7 +111,19 @@ impl SessionStore {
         let count = message_count
             .unwrap_or(snapshot.source.message_count)
             .clamp(0, snapshot.source.message_count);
-        let metadata = fork_metadata(&self.scope, &snapshot.metadata, id, count, workspace)?;
+        let mut metadata = fork_metadata(&self.scope, &snapshot.metadata, id, count, workspace)?;
+        metadata.insert(
+            super::assistant_frequency::CYCLE_KEY.into(),
+            super::assistant_frequency::at_prefix(&snapshot.records, &snapshot.metadata, count)?,
+        );
+        metadata.insert(
+            super::assistant_frequency::HISTORY_KEY.into(),
+            json!(super::assistant_frequency::prefix_history(
+                &snapshot.metadata,
+                count,
+                snapshot.source.message_count
+            )),
+        );
         let checkpoint = self.checkpoint_context(&snapshot)?;
         self.verify_context_checkpoint(&snapshot, &checkpoint)?;
         let forked_id = if metadata.get("assistant_id").and_then(Value::as_str) == Some("aio") {
@@ -185,6 +202,42 @@ impl SessionStore {
         let mut metadata: Map<String, Value> = serde_json::from_str(&source.conversation.metadata)?;
         metadata.remove("native_context_projection");
         metadata.remove("active_context_start");
+        let mut cycle =
+            super::assistant_frequency::at_prefix(&source.records, &snapshot.metadata, count)?;
+        let retained = super::assistant_frequency::prefix_history(
+            &snapshot.metadata,
+            count,
+            source.conversation.message_count,
+        );
+        if id == "aio-mainline" && count < source.conversation.message_count {
+            let offset = source.conversation.message_count;
+            cycle["boundary_sequence"] =
+                json!(cycle["boundary_sequence"].as_i64().unwrap_or(0) + offset);
+            let mut history = metadata
+                .get(super::assistant_frequency::HISTORY_KEY)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            history.push(
+                json!({"at_sequence":offset,"cycle":super::assistant_frequency::reset(offset,0)}),
+            );
+            for mut event in retained {
+                event["at_sequence"] = json!(event["at_sequence"].as_i64().unwrap() + offset);
+                event["cycle"]["boundary_sequence"] =
+                    json!(event["cycle"]["boundary_sequence"].as_i64().unwrap() + offset);
+                history.push(event);
+            }
+            metadata.insert(
+                super::assistant_frequency::HISTORY_KEY.into(),
+                json!(history),
+            );
+        } else {
+            metadata.insert(
+                super::assistant_frequency::HISTORY_KEY.into(),
+                json!(retained),
+            );
+        }
+        metadata.insert(super::assistant_frequency::CYCLE_KEY.into(), cycle);
         let time = now();
         let archives = metadata
             .entry("full_transcript_archives")
@@ -310,7 +363,7 @@ fn checked_source(
     Ok(current)
 }
 
-fn ensure_idle(db: &Connection, id: &str) -> Result<()> {
+pub(super) fn ensure_idle(db: &Connection, id: &str) -> Result<()> {
     let active: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM task_runs WHERE (session_id=?1 OR ?1='aio-mainline') AND state NOT IN ('completed','cancelled','failed','interrupted'))",[id],|row|row.get(0))?;
     if active {
         return Err("A run is already active or queued for this conversation.".into());
@@ -364,7 +417,7 @@ fn fork_metadata(
     } else {
         scope.as_object().cloned().unwrap_or_default()
     };
-    for key in ["pinned_skills", "runtime_config"] {
+    for key in ["pinned_skills", "pinned_skill_bindings", "runtime_config"] {
         if let Some(value) = source.get(key) {
             metadata.insert(key.into(), value.clone());
         }
@@ -376,7 +429,12 @@ fn fork_metadata(
     Ok(metadata)
 }
 
-fn insert_records(db: &Connection, id: &str, start: i64, records: &[ContextRecord]) -> Result<()> {
+pub(super) fn insert_records(
+    db: &Connection,
+    id: &str,
+    start: i64,
+    records: &[ContextRecord],
+) -> Result<()> {
     let mut insert = db.prepare("INSERT INTO messages VALUES (?,?,?,?,?)")?;
     for (offset, record) in records.iter().enumerate() {
         insert.execute(params![
@@ -500,6 +558,7 @@ mod tests {
         let page = store.create(Some("原文😀"), Map::from_iter([
             ("runtime_config".into(), json!({"api_key":"private", "settings":{"api_proxy":"http://user:private@proxy.invalid:80"},"unknown":42})),
             ("pinned_skills".into(), json!(["writer"])),
+            ("pinned_skill_bindings".into(), json!({"writer":{"kind":"local","scope":"User","path":"canonical/writer/SKILL.md"}})),
             ("active_context_start".into(), json!(count.saturating_sub(1))),
         ])).unwrap();
         seed(&mut store, &page.id, count);
@@ -608,6 +667,10 @@ mod tests {
             assert!(!forked.metadata.contains_key("native_context_projection"));
             assert_eq!(forked.metadata["forked_from"], id);
             assert_eq!(forked.metadata["pinned_skills"], json!(["writer"]));
+            assert_eq!(
+                forked.metadata["pinned_skill_bindings"],
+                json!({"writer":{"kind":"local","scope":"User","path":"canonical/writer/SKILL.md"}})
+            );
             assert_eq!(forked.metadata["runtime_config"]["api_key"], "private");
             for (source, copied) in before.iter().zip(&records) {
                 assert_eq!(

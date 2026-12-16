@@ -20,8 +20,12 @@ pub(crate) struct AioStore {
 impl AioStore {
     pub fn open(app: &Path) -> Result<Self> {
         let base = safe_path(app, DATA_DIRECTORY)?;
-        let sessions = SessionStore::open_assistant(&base)?;
-        sessions.db.execute_batch("CREATE TABLE IF NOT EXISTS aio_state(key TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_segments(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT NOT NULL,summary TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS aio_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,segment INTEGER NOT NULL,kind TEXT NOT NULL,branch TEXT NOT NULL,created_at TEXT NOT NULL,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_tasks(id TEXT PRIMARY KEY,branch TEXT NOT NULL UNIQUE,workspace TEXT NOT NULL,configuration TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,acceptance TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}'); CREATE TABLE IF NOT EXISTS aio_outbox(id TEXT PRIMARY KEY,branch TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_signals(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_memory_suppressions(fingerprint TEXT PRIMARY KEY,reason TEXT NOT NULL); CREATE INDEX IF NOT EXISTS aio_events_segment ON aio_events(segment,sequence); CREATE INDEX IF NOT EXISTS aio_tasks_state ON aio_tasks(state); CREATE TABLE IF NOT EXISTS aio_native_memory_jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL,state TEXT NOT NULL);")?;
+        let mut sessions = SessionStore::open_assistant(&base)?;
+        let tx = sessions
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS aio_state(key TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_segments(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT NOT NULL,summary TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS aio_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,segment INTEGER NOT NULL,kind TEXT NOT NULL,branch TEXT NOT NULL,created_at TEXT NOT NULL,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_tasks(id TEXT PRIMARY KEY,branch TEXT NOT NULL UNIQUE,workspace TEXT NOT NULL,configuration TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,acceptance TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}'); CREATE TABLE IF NOT EXISTS aio_outbox(id TEXT PRIMARY KEY,branch TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_signals(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aio_memory_suppressions(fingerprint TEXT PRIMARY KEY,reason TEXT NOT NULL); CREATE INDEX IF NOT EXISTS aio_events_segment ON aio_events(segment,sequence); CREATE INDEX IF NOT EXISTS aio_tasks_state ON aio_tasks(state); CREATE TABLE IF NOT EXISTS aio_native_memory_jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL,state TEXT NOT NULL);")?;
+        tx.commit()?;
         let mut memory = memory::MemoryStore::open(&base)?;
         let suppressions = sessions
             .db
@@ -99,7 +103,7 @@ impl AioStore {
 
     pub fn state(&self) -> Result<Value> {
         let mut state = control(&self.sessions.db)?;
-        let tasks=self.sessions.db.prepare("SELECT t.id,t.branch,t.workspace,CASE WHEN t.state='running' THEN COALESCE((SELECT state FROM task_runs r WHERE r.session_id=t.branch ORDER BY created_at DESC LIMIT 1),t.state) ELSE t.state END,t.revision,t.acceptance FROM aio_tasks t WHERE t.state NOT IN ('completed','cancelled','failed') ORDER BY t.rowid LIMIT 100")?.query_map([],|row|Ok(json!({"id":row.get::<_,String>(0)?,"branch":row.get::<_,String>(1)?,"workspace":row.get::<_,String>(2)?,"state":row.get::<_,String>(3)?,"revision":row.get::<_,i64>(4)?,"acceptance":row.get::<_,String>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let tasks=self.sessions.db.prepare("SELECT t.id,t.branch,t.workspace,CASE WHEN t.state='running' THEN COALESCE((SELECT CASE state WHEN 'completed' THEN 'waiting_incorporation' ELSE state END FROM task_runs r WHERE r.session_id=t.branch ORDER BY created_at DESC LIMIT 1),t.state) ELSE t.state END,t.revision,t.acceptance FROM aio_tasks t WHERE t.state NOT IN ('completed','cancelled','failed') ORDER BY t.rowid LIMIT 100")?.query_map([],|row|Ok(json!({"id":row.get::<_,String>(0)?,"branch":row.get::<_,String>(1)?,"workspace":row.get::<_,String>(2)?,"state":row.get::<_,String>(3)?,"revision":row.get::<_,i64>(4)?,"acceptance":row.get::<_,String>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         state["assistant_id"] = json!("aio");
         state["mainline_id"] = json!(MAINLINE);
         state["tasks"] = json!(tasks);
@@ -515,10 +519,6 @@ impl AioStore {
                 "aio.state",
                 json!({"aio":self.control(payload.get("changes").unwrap_or(&json!({})))?}),
             )),
-            "aioObserve" => Ok((
-                "aio.observation",
-                json!({"observation":null,"available":false,"status":"native_observation_not_migrated"}),
-            )),
             "aioPendingTasks" => Ok(("aio.tasks", json!({"tasks":self.pending_tasks()?}))),
             "aioMessages" => Ok(("aio.messages", json!({"messages":self.pending_messages()?}))),
             "aioRecoverHost" => Ok(("aio.state", json!({"aio":self.recover_host()?}))),
@@ -764,7 +764,7 @@ fn message(
 fn create_task(tx: &Transaction<'_>, task: &Value, now: &str) -> Result<()> {
     let id = text(task, "id");
     let branch = text(task, "branch");
-    let payload = json!({"workspace":task["workspace"],"prompt":task["prompt"],"acceptance":task["acceptance"],"configuration":task["configuration"],"runType":task["runType"]});
+    let payload = json!({"workspace":task["workspace"],"prompt":task["prompt"],"acceptance":task["acceptance"],"configuration":task["configuration"],"runType":task["runType"],"actor":task["actor"],"role":task["role"]});
     if !event(tx, id, "task.created", &payload, branch, now)? {
         return Ok(());
     }
@@ -790,7 +790,9 @@ fn create_task(tx: &Transaction<'_>, task: &Value, now: &str) -> Result<()> {
             branch,
             text(task, "workspace"),
             serde_json::to_string(&task["configuration"])?,
-            text(task, "acceptance")
+            task["acceptance"]
+                .as_str()
+                .ok_or("AiO task acceptance must be text.")?
         ],
     )?;
     message(
@@ -798,7 +800,9 @@ fn create_task(tx: &Transaction<'_>, task: &Value, now: &str) -> Result<()> {
         &format!("{id}-request"),
         branch,
         "user",
-        text(task, "prompt"),
+        task["prompt"]
+            .as_str()
+            .ok_or("AiO task prompt must be text.")?,
         now,
     )
 }
@@ -829,6 +833,190 @@ pub(crate) fn parse_decision(raw: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_initialization_rolls_back_partial_aio_tables_after_index_failure() {
+        let app = tempfile::tempdir().unwrap();
+        let base = data_directory(app.path());
+        let sessions = SessionStore::open_assistant(&base).unwrap();
+        sessions
+            .db
+            .execute_batch("CREATE TABLE aio_tasks(id TEXT PRIMARY KEY,marker TEXT NOT NULL); INSERT INTO aio_tasks VALUES ('existing-task','preserve original row');")
+            .unwrap();
+        drop(sessions);
+
+        let error = AioStore::open(app.path()).err().unwrap().to_string();
+        assert!(error.contains("no such column: state"), "{error}");
+        let db = Connection::open(base.join("conversations.sqlite3")).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT marker FROM aio_tasks WHERE id='existing-task'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "preserve original row"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('aio_state','aio_segments','aio_events','aio_outbox','aio_signals','aio_memory_suppressions','aio_events_segment')", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "A failed AiO schema batch must not commit its earlier tables or indexes"
+        );
+        assert_eq!(
+            db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn completed_execution_waits_for_independent_task_acceptance() {
+        let app = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().to_str().unwrap().to_owned();
+        let mut store = AioStore::open(app.path()).unwrap();
+        store.enable(&json!({"settings":{"mode":"aio"}})).unwrap();
+        let snapshot = store.configuration().unwrap();
+        let revision = store.state().unwrap()["native_revision"].as_u64().unwrap();
+        let accepted = store
+            .accept_decision(
+                &json!({"speech":"","tasks":[{"workspace":root,"mode":"reverie","actor":"worker","prompt":"Write the exact fixture","acceptance":"Independent bytes must match","role":"work"}],"memories":[]}),
+                &json!({"event_id":"acceptance-state"}),
+                std::slice::from_ref(&root),
+                &snapshot,
+                revision,
+                true,
+            )
+            .unwrap();
+        let task = &accepted["tasks"][0];
+        let branch = task["branch"].as_str().unwrap();
+        store.task_state(&json!({"taskId":task["id"],"state":"running","revision":1,"result":{"accepted":false}})).unwrap();
+        store
+            .sessions
+            .begin_run(
+                branch,
+                "acceptance-run",
+                &task["configuration"],
+                1,
+                &json!({"executionRoot":root}),
+                &json!({"role":"user","content":"Explicit repair"}),
+            )
+            .unwrap();
+        store
+            .sessions
+            .finish_run(branch, "acceptance-run", "completed", &json!({}))
+            .unwrap();
+        assert_eq!(
+            store.state().unwrap()["tasks"][0]["state"],
+            "waiting_incorporation"
+        );
+        let persisted: (String, i64, String) = store
+            .sessions
+            .db
+            .query_row(
+                "SELECT state,revision,result FROM aio_tasks WHERE id=?",
+                [task["id"].as_str().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(persisted.0, "running");
+        assert_eq!(persisted.1, 2);
+        assert_eq!(strict_json(&persisted.2).unwrap()["accepted"], false);
+        drop(store);
+        let mut store = AioStore::open(app.path()).unwrap();
+        assert_eq!(
+            store.state().unwrap()["tasks"][0]["state"],
+            "waiting_incorporation"
+        );
+        store
+            .task_state(&json!({"taskId":task["id"],"state":"waiting_incorporation","revision":2}))
+            .unwrap();
+        store.task_state(&json!({"taskId":task["id"],"state":"completed","revision":3,"result":{"accepted":true}})).unwrap();
+        assert!(
+            store.state().unwrap()["tasks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn main_tasks_persist_the_role_in_the_assistant_store() {
+        let app = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().to_str().unwrap().to_owned();
+        let mut store = AioStore::open(app.path()).unwrap();
+        store.enable(&json!({"settings":{"mode":"aio"}})).unwrap();
+        let snapshot = store.configuration().unwrap();
+        let revision = store.state().unwrap()["native_revision"].as_u64().unwrap();
+        let original_prompt = "  Inspect the owned fixture\r\n完整原文 😀  ";
+        let original_acceptance = "  Read back actual fixture state\r\n完整验收条件  ";
+        let task = json!({"workspace":root,"mode":"aio","actor":"main","prompt":original_prompt,"acceptance":original_acceptance,"role":"work"});
+        for (actor, mode) in [("worker", "aio"), ("main", "reverie")] {
+            let mut invalid = task.clone();
+            invalid["actor"] = json!(actor);
+            invalid["mode"] = json!(mode);
+            assert!(
+                store
+                    .accept_decision(
+                        &json!({"speech":"","tasks":[invalid],"memories":[]}),
+                        &json!({"event_id":"invalid-role"}),
+                        std::slice::from_ref(&root),
+                        &snapshot,
+                        revision,
+                        true,
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            store
+                .pending_tasks()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let accepted = store
+            .accept_decision(
+                &json!({"speech":"","tasks":[task],"memories":[]}),
+                &json!({"event_id":"main-role"}),
+                std::slice::from_ref(&root),
+                &snapshot,
+                revision,
+                true,
+            )
+            .unwrap();
+        let task = &accepted["tasks"][0];
+        let page = store
+            .sessions
+            .page(task["branch"].as_str().unwrap(), None, 10)
+            .unwrap();
+        assert_eq!(page.metadata["executor_role"], "main");
+        assert_eq!(page.metadata["assistant_id"], "aio");
+        assert_eq!(page.metadata["parent"], MAINLINE);
+        assert_eq!(page.metadata["task_id"], task["id"]);
+        assert_eq!(page.metadata["runtime_config"]["settings"]["mode"], "aio");
+        assert_eq!(page.messages[0]["content"], original_prompt);
+        assert_eq!(
+            store.pending_tasks().unwrap()[0]["acceptance"],
+            original_acceptance
+        );
+        let original_event: String = store
+            .sessions
+            .db
+            .query_row(
+                "SELECT payload FROM aio_events WHERE id=?",
+                [task["id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let original_event: Value = serde_json::from_str(&original_event).unwrap();
+        assert_eq!(original_event["prompt"], original_prompt);
+        assert_eq!(original_event["actor"], "main");
+    }
+
     #[test]
     fn decision_context_bounds_mainline_and_reply_branch_without_losing_saved_prose() {
         let app = tempfile::tempdir().unwrap();

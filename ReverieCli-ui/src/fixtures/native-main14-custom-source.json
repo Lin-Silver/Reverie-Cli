@@ -1,0 +1,250 @@
+{
+  "active": true,
+  "catalog_live": false,
+  "config_fields": [],
+  "custom_provider_formats": [
+    {
+      "description": "",
+      "id": "openai-chat",
+      "label": "OpenAI Chat Completions"
+    },
+    {
+      "description": "",
+      "id": "openai-responses",
+      "label": "OpenAI Responses"
+    },
+    {
+      "description": "",
+      "id": "anthropic",
+      "label": "Anthropic Messages"
+    },
+    {
+      "description": "",
+      "id": "gemini",
+      "label": "Gemini"
+    }
+  ],
+  "custom_providers": [
+    {
+      "active": true,
+      "api_key_configured": true,
+      "api_key_env": "",
+      "api_key_masked": "FIRS...ONLY",
+      "api_key_source": "config",
+      "base_url": "http://127.0.0.1:60823/v1",
+      "enabled": true,
+      "format": "openai-chat",
+      "format_label": "OpenAI Chat Completions",
+      "id": "parent-a",
+      "max_context_tokens": 128000,
+      "max_tokens": 111,
+      "model_context_limits": {},
+      "models": [
+        {
+          "context_length": null,
+          "context_limit": 0,
+          "description": "",
+          "display_name": "parent-runtime-controller",
+          "id": "parent-runtime-controller",
+          "max_output_tokens": null,
+          "needs_context_limit": true,
+          "reasoning": {
+            "control": "effort",
+            "options": [
+              {
+                "description": "",
+                "id": "off",
+                "label": "off"
+              },
+              {
+                "description": "",
+                "id": "minimal",
+                "label": "minimal"
+              },
+              {
+                "description": "",
+                "id": "low",
+                "label": "low"
+              },
+              {
+                "description": "",
+                "id": "medium",
+                "label": "medium"
+              },
+              {
+                "description": "",
+                "id": "high",
+                "label": "high"
+              },
+              {
+                "description": "",
+                "id": "xhigh",
+                "label": "xhigh"
+              },
+              {
+                "description": "",
+                "id": "max",
+                "label": "max"
+              }
+            ],
+            "value": "max"
+          },
+          "suggested_context_limit": 128000,
+          "thinking": true,
+          "tool_calling": true,
+          "transport": "openai-chat",
+          "vision": false
+        }
+      ],
+      "models_synced_at": 0,
+      "models_url": "http://127.0.0.1:60823/v1/models",
+      "name": "First-party Custom A",
+      "reasoning_effort": "max",
+      "selected_model_display_name": "",
+      "selected_model_id": "parent-runtime-controller",
+      "supports_vision": false,
+      "thinking": true
+    },
+    {
+      "active": false,
+      "api_key_configured": true,
+      "api_key_env": "",
+      "api_key_masked": "FIRS...ONLY",
+      "api_key_source": "config",
+      "base_url": "http://127.0.0.1:60823/v1",
+      "enabled": true,
+      "format": "openai-chat",
+      "format_label": "OpenAI Chat Completions",
+      "id": "child-b",
+      "max_context_tokens": 128000,
+      "max_tokens": 222,
+      "model_context_limits": {},
+      "models": [
+        {
+          "context_length": null,
+          "context_limit": 0,
+          "description": "",
+          "display_name": "worker-runtime-controller",
+          "id": "worker-runtime-controller",
+          "max_output_tokens": null,
+          "needs_context_limit": true,
+          "reasoning": {
+            "control": "effort",
+            "options": [
+              {
+                "description": "",
+                "id": "off",
+                "label": "off"
+              },
+              {
+                "description": "",
+                "id": "minimal",
+                "label": "minimal"
+              },
+              {
+                "description": "",
+                "id": "low",
+                "label": "low"
+              },
+              {
+                "description": "",
+                "id": "medium",
+                "label": "medium"
+              },
+              {
+                "description": "",
+                "id": "high",
+                "label": "high"
+              },
+              {
+                "description": "",
+                "id": "xhigh",
+                "label": "xhigh"
+              },
+              {
+                "description": "",
+                "id": "max",
+                "label": "max"
+              }
+            ],
+            "value": "max"
+          },
+          "suggested_context_limit": 128000,
+          "thinking": true,
+          "tool_calling": true,
+          "transport": "openai-chat",
+          "vision": false
+        }
+      ],
+      "models_synced_at": 0,
+      "models_url": "http://127.0.0.1:60823/v1/models",
+      "name": "First-party Custom B",
+      "reasoning_effort": "max",
+      "selected_model_display_name": "",
+      "selected_model_id": "worker-runtime-controller",
+      "supports_vision": false,
+      "thinking": true
+    }
+  ],
+  "display_name": "Custom Provider",
+  "id": "custom",
+  "models": [
+    {
+      "context_length": null,
+      "context_limit": 0,
+      "description": "",
+      "display_name": "parent-runtime-controller",
+      "id": "parent-runtime-controller",
+      "max_output_tokens": null,
+      "needs_context_limit": true,
+      "reasoning": {
+        "control": "effort",
+        "options": [
+          {
+            "description": "",
+            "id": "off",
+            "label": "off"
+          },
+          {
+            "description": "",
+            "id": "minimal",
+            "label": "minimal"
+          },
+          {
+            "description": "",
+            "id": "low",
+            "label": "low"
+          },
+          {
+            "description": "",
+            "id": "medium",
+            "label": "medium"
+          },
+          {
+            "description": "",
+            "id": "high",
+            "label": "high"
+          },
+          {
+            "description": "",
+            "id": "xhigh",
+            "label": "xhigh"
+          },
+          {
+            "description": "",
+            "id": "max",
+            "label": "max"
+          }
+        ],
+        "value": "max"
+      },
+      "suggested_context_limit": 128000,
+      "thinking": true,
+      "tool_calling": true,
+      "transport": "openai-chat",
+      "vision": false
+    }
+  ],
+  "selected_model_id": "parent-runtime-controller",
+  "selected_provider_id": "parent-a"
+}

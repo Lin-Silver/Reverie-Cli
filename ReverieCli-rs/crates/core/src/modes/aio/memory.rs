@@ -165,7 +165,10 @@ impl MemoryStore {
                 return Err("AiO memory backup failed its integrity check.".into());
             }
         }
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS memories(id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,scope TEXT NOT NULL,memory_type TEXT NOT NULL,status TEXT NOT NULL,content TEXT NOT NULL,tags TEXT NOT NULL,confidence REAL NOT NULL,updated_at TEXT NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_memories_status_updated ON memories(status,updated_at DESC); CREATE INDEX IF NOT EXISTS idx_memories_type_scope ON memories(memory_type,scope); CREATE INDEX IF NOT EXISTS idx_memories_fingerprint ON memories(fingerprint); CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(id UNINDEXED,search_text,tokenize='unicode61'); CREATE TABLE IF NOT EXISTS assistant_memory_suppressions(fingerprint TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS assistant_memory_sources(event_id TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(event_id,kind)); INSERT OR IGNORE INTO memory_meta VALUES ('schema_version','2'); INSERT OR IGNORE INTO memory_meta VALUES ('revision','0');")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS memories(id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,scope TEXT NOT NULL,memory_type TEXT NOT NULL,status TEXT NOT NULL,content TEXT NOT NULL,tags TEXT NOT NULL,confidence REAL NOT NULL,updated_at TEXT NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_memories_status_updated ON memories(status,updated_at DESC); CREATE INDEX IF NOT EXISTS idx_memories_type_scope ON memories(memory_type,scope); CREATE INDEX IF NOT EXISTS idx_memories_fingerprint ON memories(fingerprint); CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(id UNINDEXED,search_text,tokenize='unicode61'); CREATE TABLE IF NOT EXISTS assistant_memory_suppressions(fingerprint TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS assistant_memory_sources(event_id TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(event_id,kind)); INSERT OR IGNORE INTO memory_meta VALUES ('schema_version','2'); INSERT OR IGNORE INTO memory_meta VALUES ('revision','0');")?;
+        tx.commit()?;
         let legacy = safe_path(&directory, "memory_items.json")?;
         if legacy.is_file()
             && db.query_row("SELECT count(*) FROM memories", [], |row| {
@@ -280,7 +283,21 @@ impl MemoryStore {
         {
             return Ok(None);
         }
-        if let Some(raw)=tx.query_row("SELECT payload FROM memories WHERE fingerprint=? AND status='active' ORDER BY updated_at DESC LIMIT 1",[&fingerprint],|row|row.get::<_,String>(0)).optional()?{return Ok(Some(strict_json(&raw)?));}
+        if let Some(raw) = tx.query_row("SELECT payload FROM memories WHERE fingerprint=? AND status='active' ORDER BY updated_at DESC LIMIT 1", [&fingerprint], |row| row.get::<_, String>(0)).optional()? {
+            let mut item = strict_json(&raw)?;
+            let mut sources = strings(&item, "source_event_ids")?;
+            if !sources.iter().any(|source| source == event) {
+                sources.push(event.into());
+                item["source_event_ids"] = json!(sources);
+                let mut evidence = item["evidence"].as_array().cloned().unwrap_or_default();
+                evidence.push(json!({"event_id":event}));
+                item["evidence"] = json!(evidence);
+                item["updated_at"] = json!(crate::session::now());
+                write(&tx, &item)?;
+            }
+            tx.commit()?;
+            return Ok(Some(item));
+        }
         let now = crate::session::now();
         let item = json!({"id":format!("mem_{}",uuid::Uuid::new_v4().simple()),"scope":"assistant","type":kind,"content":content,"evidence":[{"event_id":event}],"confidence":confidence.clamp(0.0,1.0),"tags":[],"decay":0.02,"created_at":now,"updated_at":now,"source_event_ids":[event],"status":"active","metadata":{},"provenance":provenance,"source":"aio","version":1,"supersedes":[],"superseded_by":"","valid_from":"","valid_to":"","last_accessed_at":"","access_count":0,"fingerprint":fingerprint});
         write(&tx, &item)?;
@@ -373,6 +390,82 @@ fn write(tx: &Transaction<'_>, item: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_initialization_rolls_back_partial_memory_tables_after_index_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("memory");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("memory.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE memories(id TEXT PRIMARY KEY,status TEXT,updated_at TEXT,memory_type TEXT,scope TEXT,content TEXT); INSERT INTO memories VALUES ('existing-memory','active','2026-12-11','fact','assistant','preserve original memory');")
+            .unwrap();
+        drop(db);
+
+        let error = MemoryStore::open(root.path()).err().unwrap().to_string();
+        assert!(error.contains("no such column: fingerprint"), "{error}");
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT content FROM memories WHERE id='existing-memory'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "preserve original memory"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('memory_meta','idx_memories_status_updated','idx_memories_type_scope')", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "A failed memory schema batch must not commit its earlier tables or indexes"
+        );
+        assert!(
+            root.path()
+                .join("backups/memory.before-rust-3.0.sqlite3")
+                .is_file()
+        );
+        assert_eq!(
+            db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn duplicate_memories_retain_all_source_events_for_later_tombstones() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = MemoryStore::open(root.path()).unwrap();
+        let proposal = json!({"content":"保存每章完整原文","kind":"preference","provenance":"explicit_statement","confidence":1.0});
+        let first = store.remember(&proposal, "event-first").unwrap().unwrap();
+        let duplicate = store
+            .remember(&proposal, "event-duplicate")
+            .unwrap()
+            .unwrap();
+        assert_eq!(duplicate["id"], first["id"]);
+        assert_eq!(
+            duplicate["source_event_ids"],
+            json!(["event-first", "event-duplicate"])
+        );
+        assert_eq!(duplicate["evidence"].as_array().unwrap().len(), 2);
+        let repeated = store
+            .remember(&proposal, "event-duplicate")
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeated["evidence"].as_array().unwrap().len(), 2);
+        store.edit(text(&first, "id"), None).unwrap();
+        drop(store);
+        let mut store = MemoryStore::open(root.path()).unwrap();
+        let paraphrase = json!({"content":"用户喜欢将完整正文逐章留存","kind":"preference","provenance":"inferred"});
+        assert!(
+            store
+                .remember(&paraphrase, "event-duplicate")
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.list("", 10).unwrap().is_empty());
+    }
+
     #[test]
     fn future_memory_schema_is_rejected_before_schema_or_journal_changes() {
         let root = tempfile::tempdir().unwrap();

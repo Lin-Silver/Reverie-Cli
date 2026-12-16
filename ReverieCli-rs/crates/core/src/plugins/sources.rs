@@ -16,6 +16,47 @@ fn canonical(path: &str) -> Result<PathBuf> {
     }
     Ok(Path::new(path).canonicalize()?)
 }
+
+pub(super) fn market_archive_location(
+    kind: MarketKind,
+    market_location: &str,
+    location: &str,
+) -> Result<String> {
+    if kind != MarketKind::Manifest {
+        return Ok(location.into());
+    }
+    if location.is_empty() || location.contains(['\n', '\r', '\0']) || location.starts_with('-') {
+        return Err("Supply a valid marketplace archive URL.".into());
+    }
+    let resolved = reqwest::Url::parse(market_location)?.join(location)?;
+    markets::validate_location(MarketKind::Manifest, resolved.as_str())
+}
+
+pub(super) fn market_git_location(kind: &str, declaration: &Value) -> Result<String> {
+    let location = declaration[if kind == "github" { "repo" } else { "url" }]
+        .as_str()
+        .ok_or("Git extension needs its repository location.")?;
+    let parts = location.split('/').collect::<Vec<_>>();
+    let shorthand = parts.len() == 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && !matches!(*part, "." | "..")
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        });
+    if kind == "github" && !shorthand {
+        return Err("GitHub extension needs an owner/repository identity.".into());
+    }
+    if kind == "github" || (kind == "git-subdir" && shorthand) {
+        return Ok(format!(
+            "https://github.com/{}.git",
+            location.strip_suffix(".git").unwrap_or(location)
+        ));
+    }
+    Ok(location.to_owned())
+}
+
 async fn cancelled_lock(path: &Path, cancel: &CancellationToken) -> Result<fs::File> {
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -56,7 +97,7 @@ async fn git_package(
         .to_string_lossy()
         .into_owned();
     if !repository.join("HEAD").is_file() {
-        markets::git(&["init".into(), "--bare".into(), directory.clone()], cancel).await?;
+        markets::bare_git(&directory, &["init".into(), "--bare".into()], cancel).await?;
     }
     let revision = revision.unwrap_or("HEAD");
     if revision.is_empty() || revision.starts_with('-') || revision.contains(['\0', '\r', '\n']) {
@@ -64,10 +105,9 @@ async fn git_package(
     }
     let fixed = revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
     let commit = if fixed
-        && markets::git(
+        && markets::bare_git(
+            &directory,
             &[
-                "-C".into(),
-                directory.clone(),
                 "cat-file".into(),
                 "-e".into(),
                 format!("{revision}^{{commit}}"),
@@ -79,27 +119,22 @@ async fn git_package(
     {
         revision.to_lowercase()
     } else {
-        markets::git(
+        markets::bare_git(
+            &directory,
             &[
-                "-C".into(),
-                directory.clone(),
                 "fetch".into(),
                 "--depth=1".into(),
                 "--no-tags".into(),
-                location,
+                location.clone(),
                 revision.into(),
             ],
             cancel,
         )
         .await?;
         let commit = String::from_utf8(
-            markets::git(
-                &[
-                    "-C".into(),
-                    directory.clone(),
-                    "rev-parse".into(),
-                    "FETCH_HEAD^{commit}".into(),
-                ],
+            markets::bare_git(
+                &directory,
+                &["rev-parse".into(), "FETCH_HEAD^{commit}".into()],
                 cancel,
             )
             .await?,
@@ -120,14 +155,11 @@ async fn git_package(
     } else {
         format!("{commit}:{}", path.to_string_lossy().replace('\\', "/"))
     };
-    let inventory = markets::git(
-        &[
-            "-C".into(),
-            directory.clone(),
-            "ls-tree".into(),
-            "-rl".into(),
-            tree.clone(),
-        ],
+    markets::prefetch_package_objects(&directory, &location, &tree, cancel).await?;
+    let inventory = markets::catalog_git(
+        &directory,
+        &location,
+        &["ls-tree".into(), "-rl".into(), tree.clone()],
         cancel,
     )
     .await?;
@@ -160,10 +192,12 @@ async fn git_package(
     let archive = tempfile::NamedTempFile::new_in(temporary)?.into_temp_path();
     let archive_output = crate::config::canonical_project(temporary)?
         .join(archive.file_name().ok_or("Archive has no file name.")?);
-    markets::git(
+    markets::catalog_git(
+        &directory,
+        &location,
         &[
-            "-C".into(),
-            directory,
+            "-c".into(),
+            "core.autocrlf=false".into(),
             "archive".into(),
             "--format=zip".into(),
             format!("--output={}", archive_output.display()),
@@ -380,20 +414,8 @@ impl PluginStore {
                             );
                         }
                     }
-                    "git" | "github" | "git-subdir" => {
-                        let location = if entry.source_kind == "github" {
-                            format!(
-                                "https://github.com/{}.git",
-                                declaration["repo"]
-                                    .as_str()
-                                    .ok_or("GitHub extension needs a repository.")?
-                            )
-                        } else {
-                            declaration["url"]
-                                .as_str()
-                                .ok_or("Git extension needs a URL.")?
-                                .to_owned()
-                        };
+                    "git" | "github" | "git-subdir" | "url" => {
+                        let location = market_git_location(&entry.source_kind, declaration)?;
                         let location = markets::validate_location(MarketKind::Git, &location)?;
                         let subdirectory = declaration["path"].as_str().unwrap_or("");
                         let commit = git_package(
@@ -411,13 +433,15 @@ impl PluginStore {
                         verification = "fixed_git";
                         json!({"kind":"git","location":location,"subdirectory":subdirectory,"commit":commit})
                     }
-                    "url" | "archive" => {
+                    "archive" => {
                         let location = declaration["url"]
                             .as_str()
                             .ok_or("Archive extension needs a URL.")?;
+                        let location =
+                            market_archive_location(market.kind, &market.location, location)?;
                         let expected = declaration["sha256"].as_str().or(source.sha256.as_deref());
                         let (hash, verified) = archive_package(
-                            location,
+                            &location,
                             expected,
                             &destination,
                             staging.path(),
@@ -527,7 +551,14 @@ impl PluginStore {
             verification: verification.into(),
             profile,
         };
-        self.register(&id, version, staging, request.expected_revision)
+        let store = self.clone();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            store.register(&id, version, staging, request.expected_revision, &|| {
+                cancel.is_cancelled()
+            })
+        })
+        .await?
     }
     pub async fn prepare_update(
         &self,

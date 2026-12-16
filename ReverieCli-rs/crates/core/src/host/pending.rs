@@ -41,6 +41,7 @@ impl KernelHost {
         }) {
             return Err("An identical tool call is already awaiting a human decision. Continue independent work.".into());
         }
+        run.pause_at_tool_boundary(control, emit).await?;
         if let Some(mut approval) = self.approval(run, control, call, args, review)? {
             if permissions::mode(&run.config["security"]) == "auto" {
                 if pending.is_empty() {
@@ -60,16 +61,30 @@ impl KernelHost {
                 });
                 return Ok(result);
             }
-            approval.present(control, emit)?;
-            let answer = approval
-                .answer(run, control, true)
-                .await?
-                .ok_or("Missing human decision.")?;
-            emit(json!({"type":"run.control","state":"running"}));
-            self.validate_pending(run, call, args, &approval)?;
-            approval.apply(run, control, &answer)?;
+            self.approve_tool(run, control, call, args, approval, emit)
+                .await?;
         }
         self.tool(run, control, call, args, emit).await
+    }
+
+    pub(super) async fn approve_tool(
+        &self,
+        run: &Run,
+        control: &RunControl,
+        call: &ToolCall,
+        args: &Value,
+        mut approval: Approval,
+        emit: &impl Fn(Value),
+    ) -> Result<()> {
+        approval.present(control, emit)?;
+        let answer = approval
+            .answer(run, control, true)
+            .await?
+            .ok_or("Missing human decision.")?;
+        run.pause_at_tool_boundary(control, emit).await?;
+        emit(json!({"type":"run.control","state":"running"}));
+        self.validate_pending(run, call, args, &approval)?;
+        approval.apply(run, control, &answer)
     }
 
     pub(super) async fn advance_approvals(
@@ -87,12 +102,17 @@ impl KernelHost {
             } else {
                 approval.present(control, emit)?;
                 match approval.answer(run, control, wait).await? {
-                    Some(answer) => self
-                        .validate_pending(run, &front.call, &front.args, approval)
-                        .and_then(|()| approval.apply(run, control, &answer)),
+                    Some(answer) => {
+                        run.pause_at_tool_boundary(control, emit).await?;
+                        self.validate_pending(run, &front.call, &front.args, approval)
+                            .and_then(|()| approval.apply(run, control, &answer))
+                    }
                     None => break,
                 }
             };
+            if decision.is_ok() {
+                run.pause_at_tool_boundary(control, emit).await?;
+            }
             let mut current = pending.pop_front().unwrap();
             let index = run
                 .messages
@@ -133,6 +153,7 @@ impl KernelHost {
                 &message,
             )?;
             run.messages[index] = message;
+            run.publish_view(&current.call.id, emit)?;
             run.tool_activity(activity, emit);
             emit(json!({"type":"run.control","state":"running","approval_id":current.approval.id}));
         }
@@ -174,6 +195,7 @@ impl KernelHost {
 
 impl Run {
     pub(super) fn tool_activity(&mut self, activity: Value, emit: &impl Fn(Value)) {
+        self.thinking_guard.activity(&activity);
         emit(json!({"type":"ui.event","event":activity}));
         self.activities.push(activity);
     }

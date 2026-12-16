@@ -1,5 +1,7 @@
 # Reverie-Gamer Modeling Pipeline
 
+> 历史 Python Gamer/建模集成资料；不作为 Rust 完整能力或独立 Engine 编辑器的声明。模型包、外部软件和运行验证需各自核对；当前原生范围及未完成四作品见[任务入口](../../tasks/rust-3.0/README.md)。官方 Live2D/Cubism 已[移除](../../tasks/rust-3.0/live2d-scope-removal-20261212.md)。
+
 ## Purpose
 
 Reverie CLI includes a built-in modeling workflow for `Reverie-Gamer`.

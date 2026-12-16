@@ -23,7 +23,7 @@ pub(super) fn private_command(text: &str) -> bool {
     let mut words = text.split_whitespace();
     match (words.next(), words.next()) {
         (Some("/connectors" | "/connector"), Some("key" | "api-key")) => true,
-        (Some("/modelscope"), Some(action)) => {
+        (Some("/modelscope" | "/nvidia" | "/opencode"), Some(action)) => {
             matches!(
                 action.to_ascii_lowercase().as_str(),
                 "key" | "api-key" | "apikey" | "login"
@@ -83,7 +83,7 @@ impl Tui {
     fn start_connector_operation(&mut self, action: &str, payload: Value) -> Result<()> {
         self.start_plugin_operation(action, payload)?;
         self.connectors.background = true;
-        self.status = format!("MCP / Connector {action} · /connectors stop");
+        self.status = format!("MCP {action} · /mcp stop");
         Ok(())
     }
     pub(super) async fn stop_connector_operation(&mut self) -> Result<()> {
@@ -635,5 +635,18 @@ mod tests {
         assert!(private_command("/connector api-key manual:test"));
         assert!(private_command("  /connectors key manual:test"));
         assert!(!private_command("/connectors list"));
+    }
+
+    #[test]
+    fn provider_credentials_never_enter_terminal_history_or_echo() {
+        for source in ["nvidia", "modelscope", "opencode"] {
+            for action in ["key", "api-key", "apikey", "login", "KEY"] {
+                assert!(private_command(&format!(
+                    "  /{source} {action} pasted-secret"
+                )));
+            }
+            assert!(!private_command(&format!("/{source} status")));
+            assert!(!private_command(&format!("/{source} key-env NVIDIA_KEY")));
+        }
     }
 }

@@ -131,6 +131,12 @@ impl Parsers {
             )
             .into());
         }
+        let raw_toml = (path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("toml")))
+        .then(|| std::str::from_utf8(&bytes).ok().map(str::to_owned))
+        .flatten();
         let Some(body) = source_text(bytes) else {
             return Ok(document);
         };
@@ -143,10 +149,24 @@ impl Parsers {
             .with_extension("")
             .to_string_lossy()
             .replace(['/', '\\'], ".");
-        if let Some(syntax) = Syntax::from_extension(&extension) {
+        if crate::configurations::is_xml(&extension, &body) {
+            document.chunks = crate::configurations::xml_sections(&module, &body, &extension);
+        } else if let Some(syntax) = Syntax::from_extension(&extension) {
             (document.chunks, document.references) = self.code(syntax, &module, &body)?;
-        } else if matches!(extension.as_str(), "md" | "mdx") {
-            document.chunks = headings(&module, &body);
+        } else if matches!(extension.as_str(), "md" | "mdx" | "rst" | "txt") {
+            document.chunks = crate::documents::sections(&module, &body, &extension);
+        } else if matches!(extension.as_str(), "json" | "gltf") {
+            document.chunks = crate::configurations::json_sections(&module, &body, &extension);
+        } else if extension == "toml" {
+            document.chunks = raw_toml
+                .as_deref()
+                .map(|raw| crate::configurations::toml_sections(&module, raw))
+                .unwrap_or_default();
+        } else if matches!(extension.as_str(), "yaml" | "yml") {
+            (document.chunks, document.references) =
+                crate::configurations::yaml_sections(&module, &body);
+        } else if matches!(extension.as_str(), "ini" | "cfg" | "conf") {
+            document.chunks = crate::ini::sections(&module, &body).unwrap_or_default();
         }
         let lines: Vec<&str> = body.lines().collect();
         for start in (0..lines.len()).step_by(60) {
@@ -499,40 +519,6 @@ fn enclosing_scope(mut node: Node<'_>, source: &[u8], file_class: Option<&str>) 
         scopes.insert(0, file_class);
     }
     scopes.join(".").replace(':', ".").replace("..", ".")
-}
-
-fn headings(module: &str, body: &str) -> Vec<Chunk> {
-    let mut chunks = Vec::new();
-    for (index, line) in body.lines().enumerate() {
-        let line = line.trim_start();
-        if !line.starts_with('#') {
-            continue;
-        }
-        let Some(title) = line.trim_start_matches('#').strip_prefix(' ') else {
-            continue;
-        };
-        let title = title.trim();
-        if title.is_empty() {
-            continue;
-        }
-        let line = (index + 1) as u32;
-        chunks.push(Chunk {
-            name: title.to_owned(),
-            symbol: format!("{module}.{title}"),
-            kind: "PROPERTY".into(),
-            start_line: line,
-            end_line: line,
-            signature: title.to_owned(),
-            documentation: String::new(),
-            body: String::new(),
-            language: "markdown".into(),
-            parent: None,
-        });
-        if chunks.len() == 512 {
-            break;
-        }
-    }
-    chunks
 }
 
 #[cfg(test)]

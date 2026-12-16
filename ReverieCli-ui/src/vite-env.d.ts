@@ -20,6 +20,7 @@ interface ReverieDesktopApi {
   switchWorkspace(projectRoot: string): Promise<string | null>;
   deleteWorkspace(projectRoot: string): Promise<{ projectRoot: string; deletedSessions: number; preferences: UiPreferences } | null>;
   selectAttachment(projectRoot?: string): Promise<ComposerAttachment | null>;
+  exportSession(request: import("../electron/session-export").SessionExportRequest): Promise<import("../electron/session-export").SessionExportResult | null>;
   importDroppedFiles(files: File[], projectRoot?: string): Promise<ComposerAttachment[]>;
   pasteImage(projectRoot: string): Promise<ComposerAttachment>;
   retryAttachment(projectRoot: string, item: ComposerAttachment, copy?: boolean): Promise<ComposerAttachment>;

@@ -13,7 +13,7 @@ const blank=(root:string):ConnectorViewState=>({root,management:null,connectors:
 const message=(error:unknown)=>error instanceof Error?error.message:String(error);
 export function connectorObject(value:unknown):Record<string,unknown>|null {return value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;}
 
-export function useConnectors(active:boolean,projectRoot:string) {
+export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
   const [draft,setDraft]=useState<ConnectorDraft>({name:'',serverId:'',query:''}),[state,setState]=useState<ConnectorViewState|null>(null);
   const [review,setReview]=useState<ConnectorReview|null>(null),[oauth,setOAuth]=useState<ConnectorOAuthReview|null>(null);
   const [loading,setLoading]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[pending,setPending]=useState<Operation|null>(null),[result,setResult]=useState<{root:string;content:unknown}|null>(null);
@@ -41,7 +41,7 @@ export function useConnectors(active:boolean,projectRoot:string) {
     const bound={root:scope.current,generation:generation.current};if(!bound.root)return null;
     const read=++readGeneration.current;setLoading(true);
     const [mcp,connectors]=await Promise.allSettled([
-      window.reverie.request('listMcp',{projectRoot:bound.root}),window.reverie.request('listConnectors',{projectRoot:bound.root})
+      window.reverie.request('listMcp',{projectRoot:bound.root}),mcpOnly?Promise.resolve({connectors:{connectors:[],pending:[],pending_credential_cleanup:0} as ConnectorsState,mcp_diagnostics:[]}):window.reverie.request('listConnectors',{projectRoot:bound.root})
     ]);
     if(!current(bound)||read!==readGeneration.current)return null;
     setLoading(false);
@@ -52,16 +52,17 @@ export function useConnectors(active:boolean,projectRoot:string) {
     }
     const failures=[mcp,connectors].flatMap(reply=>reply.status==='rejected'?[message(reply.reason)]:[]);setError(failures.join('\n'));
     return mcp.status==='fulfilled'&&connectors.status==='fulfilled'?{management:mcp.value,connectors:connectors.value.connectors}:null;
-  },[acceptConnectors,acceptManagement,current]);
+  },[acceptConnectors,acceptManagement,current,mcpOnly]);
   useEffect(()=>{setReview(null);setOAuth(null);setResult(null);setError('');setNotice('');if(active&&projectRoot)void reload();},[active,projectRoot,reload]);
   useEffect(()=>window.reverie?.onEvent?.(envelope=>{
+    if(mcpOnly)return;
     const event=connectorObject(envelope.event)||envelope;
     if(event.project_root!==scope.current)return;
     if(event.type==='mcp.notification'&&typeof event.authorization_id==='string'&&typeof event.status==='string'){
       const bound=bind();setState(previous=>previous?.root===bound.root&&previous.connectors?{...previous,connectors:{...previous.connectors,pending:previous.connectors.pending.map(item=>item.authorization_id===event.authorization_id?{...item,status:String(event.status)}:item)}}:previous);
       if(event.status==='callback_received'||event.status==='denied')void reload();
     }
-  }),[reload]);
+  }),[reload,mcpOnly]);
   const perform=async(action:string,serverId:string,work:(op:Operation)=>Promise<void>,authorizationId?:string)=>{
     if(operation.current)return;
     const op:Operation={...bind(),id:crypto.randomUUID(),action,serverId,authorizationId};

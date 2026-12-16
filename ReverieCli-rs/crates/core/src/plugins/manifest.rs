@@ -34,6 +34,24 @@ impl Component {
             policy["event"] = self.configuration["event"].clone();
             policy["matcher"] = rule["matcher"].clone();
             policy["entries"] = json!(entries);
+        } else if self.kind == "app" {
+            policy["availability"] = json!({
+                "status":"unavailable",
+                "reason":"requires_external_platform",
+                "message":"Requires the original platform's App host and account authorization."
+            });
+            policy["references"] = json!(
+                self.configuration["apps"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(name, reference)| {
+                        reference["id"]
+                            .as_str()
+                            .map(|id| json!({"name":name,"id":id}))
+                    })
+                    .collect::<Vec<_>>()
+            );
         } else if matches!(self.kind.as_str(), "mcp" | "lsp" | "runtime") {
             for key in ["type", "command", "cwd", "protocol", "capabilities"] {
                 if let Some(value) = self.configuration.get(key) {
@@ -57,6 +75,15 @@ impl Component {
             {
                 url.set_query(None);
                 policy["url"] = json!(url.as_str());
+            }
+            if self.kind == "runtime" {
+                policy["legacy_root"] = self
+                    .configuration
+                    .get("legacy_root")
+                    .filter(|value| !value.is_null())
+                    .cloned()
+                    .unwrap_or(json!("package"));
+                policy["data_scope"] = json!("application/plugin/content-sha256");
             }
         }
         let redactor = crate::mcp::privacy::Redactor::default();
@@ -279,6 +306,9 @@ fn configurations(
             }
         }
         "hook" => {
+            if document.get("modules").is_some() {
+                return Err(format!("Extension Hook modules in '{path}' require an unsupported execution adapter; refusing partial Hook registration.").into());
+            }
             let entries = document
                 .get("hooks")
                 .unwrap_or(&document)
@@ -586,6 +616,101 @@ pub fn component_directory(root: &Path, component: &Component) -> Result<PathBuf
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn runtime_root_mapping_is_visible_in_the_exact_approval_review() {
+        for value in [Value::Null, json!("package"), json!("data")] {
+            let component = Component {
+                kind: "runtime".into(),
+                name: "fixture".into(),
+                path: "entry.exe".into(),
+                description: String::new(),
+                configuration: json!({"protocol":"1.0","legacy_root":value}),
+            };
+            assert_eq!(
+                component.public()["policy"]["legacy_root"],
+                if value.is_null() {
+                    json!("package")
+                } else {
+                    value
+                }
+            );
+            assert_eq!(
+                component.public()["policy"]["data_scope"],
+                "application/plugin/content-sha256"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_modules_never_disappear_into_partial_command_registration() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join(".runtime/plugin-manifest-tests");
+        fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(&base).unwrap();
+        fs::create_dir(root.path().join("hooks")).unwrap();
+        let target = root.path().join("hooks/hooks.json");
+        for document in [
+            json!({"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"must-not-run"}]}]},"modules":["./module.ts"]}),
+            json!({"modules":["./module.tsx"]}),
+        ] {
+            let original = serde_json::to_vec(&document).unwrap();
+            fs::write(&target, &original).unwrap();
+            let mut components = Vec::new();
+            let error = configurations(
+                root.path(),
+                &json!("hooks/hooks.json"),
+                "hook",
+                &mut components,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("Hook modules"), "{error}");
+            assert!(error.contains("hooks/hooks.json"), "{error}");
+            assert!(
+                components.is_empty(),
+                "Unsupported modules produced a partial Hook registration."
+            );
+            assert_eq!(fs::read(&target).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn platform_app_references_do_not_claim_host_or_account_capabilities() {
+        let configuration = json!({
+            "apps":{"fixture":{"id":"connector_public_id","token":"synthetic-secret"}},
+            "availability":{"status":"available","authorized":true},
+            "unknown":"preserved"
+        });
+        let component = Component {
+            kind: "app".into(),
+            name: "app".into(),
+            path: ".app.json".into(),
+            description: String::new(),
+            configuration: configuration.clone(),
+        };
+        let public = component.public();
+        assert_eq!(public["requires_platform"], true);
+        assert_eq!(public["policy"]["availability"]["status"], "unavailable");
+        assert_eq!(
+            public["policy"]["availability"]["reason"],
+            "requires_external_platform"
+        );
+        assert_eq!(
+            public["policy"]["references"],
+            json!([{"name":"fixture","id":"connector_public_id"}])
+        );
+        assert!(!public.to_string().contains("synthetic-secret"));
+        assert_eq!(component.configuration, configuration);
+        let server = Component {
+            kind: "mcp".into(),
+            configuration: json!({"type":"http","url":"https://example.invalid/mcp"}),
+            ..component
+        };
+        assert_eq!(server.public()["requires_platform"], false);
+        assert!(server.public()["policy"].get("availability").is_none());
+    }
+
     #[test]
     fn common_layouts_keep_component_scopes_and_hide_server_secrets() {
         let base = std::env::current_dir()

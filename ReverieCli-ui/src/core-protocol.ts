@@ -2,6 +2,7 @@ import type { CoreActionName } from "../electron/core-actions";
 import type { ComposerAttachment } from "../electron/attachments";
 import type {McpServerRecord,McpConfigurationState,McpSnapshotState,McpConfigurationRequest,McpControlRequest,McpResourceRequest,McpPromptRequest,ConnectorsState,ConnectorDiscovery,ConnectorRequest,AuthorizeConnectorRequest,CompleteConnectorAuthorizationRequest,CancelConnectorAuthorizationRequest,ConnectorApiKeyRequest,ClearConnectorCredentialsRequest,StartedConnectorAuthorization} from './generated/core-types';
 import type {SemanticDevice,SemanticResourcesState,SkillLookupRequest,AddMarketRequest,SetMarketEnabledRequest,MarketRequest,MarketsState,MarketSource,MarketEntry,PreparePluginRequest,ActivatePluginRequest,PluginControlRequest,PluginCandidate} from './generated/core-types';
+import type {LspControlRequest} from './generated/core-types';
 import type {
   ContextUsage,
   TokenFilters,
@@ -23,6 +24,8 @@ import type {
   SessionListState,
   SessionState,
   SettingsState,
+  MediaConnectionState,
+  MediaSection,
   SkillDetail,
   SkillsState,
   SubagentRunLog,
@@ -38,12 +41,23 @@ type McpManagementFields={mcp:McpConfigurationState;servers:McpServerRecord[];ef
 type ConnectorUpdateEnvelope=Envelope<'connector.updated',{connector:Record<string,unknown>;connectors:ConnectorsState;operation_id:string}>;
 type ContextOperationPayload={operationId?:string;expectedRevision?:number;device?:SemanticDevice;threads?:number};
 type SemanticEnvelope=Envelope<'context.resources',{semantic:SemanticResourcesState;operation_id?:string;health?:Record<string,unknown>;pending_restart?:boolean}>;
+export interface LspServerReview {project_root:string;server_id:string;identity_sha256:string;configuration_sha256:string;authorization_revision:number;trusted:boolean;enabled:boolean;status:string;command:string;args:string[];cwd:string;env_keys:string[];executable:string|null;executable_sha256:string|null;argument_files:Array<{path:string;sha256:string}>}
+export interface LspRuntimeServer {id:string;name:string;origin:string;status:string;error?:string|null}
+export type LspStatus=Envelope<'lsp.status',{project_root:string;servers:LspServerReview[];runtime:{project_root:string;servers:LspRuntimeServer[]}}>;
 type PluginUpdateEnvelope=Envelope<'plugin.updated',{plugin_id:string;plugins:PluginsState;settings:SettingsState}>;
 type PluginPreparedEnvelope=Envelope<'plugin.prepared',{plugin_id:string;candidate:PluginCandidate;plugins:PluginsState}>;
 export interface PluginInspection {plugin_id:string;record:PluginRecord;active:PluginCandidate|null;revision:number}
+export interface PluginUpdateCheck {plugin_id:string;phase?:string;status?:string;sha256?:string;candidate_sha256?:string;previous_sha256?:string;active_sha256?:string;previous_retained?:boolean;reason?:string;error?:string}
+type PluginRefreshEnvelope=Envelope<'plugins',{plugins:PluginsState;operation_id:string;status:'completed'|'cancelled'|'already_checking';checks:PluginUpdateCheck[]}>;
 export interface AiOState {assistant_id:'aio';mainline_id:string;enabled:boolean;proactive:boolean;paused:boolean;tasks:Array<{id:string;branch:string;workspace:string;state:string;revision:number}>}
 /** Native context accounting is a local estimate, even with exact text tokenization. */
 export interface CoreContextUsage extends ContextUsage {
+  compaction_policy?: {
+    mode: "tokens" | "assistant_messages";
+    original_assistant_messages: number;
+    threshold: number;
+    boundary_sequence: number;
+  };
   basis?: string;
   text_exact?: boolean;
   envelope_estimated?: boolean;
@@ -156,6 +170,9 @@ interface CoreRequestMap {
   getConversationConfig: { payload: { sessionId: string; configuration?: Record<string, unknown>; revision?: number }; response: Envelope<"conversation.config", { configuration: Record<string, unknown>; revision: number; error: string; models: ModelSourcesState; workspace: WorkspaceState; settings: SettingsState }> };
   getFileChanges: { payload: { sessionId: string }; response: Envelope<"file.changes", { session_id: string; changes: FileChange[] }> };
   getContextStatus: { payload: EmptyPayload; response: Envelope<"context.status", { context_engine: NonNullable<WorkspaceState["context_engine"]> }> };
+  getLspStatus:{payload:EmptyPayload;response:LspStatus};
+  setLspTrust:{payload:Pick<LspControlRequest,'serverId'|'identitySha256'|'authorizationRevision'>&{trusted:boolean};response:LspStatus};
+  setLspEnabled:{payload:Pick<LspControlRequest,'serverId'|'identitySha256'|'authorizationRevision'>&{enabled:boolean};response:LspStatus};
   getSemanticResources:{payload:EmptyPayload;response:SemanticEnvelope};
   installSemanticResources:{payload:ContextOperationPayload&{directory:string;manifestSha256:string};response:SemanticEnvelope};
   selectSemanticResources:{payload:ContextOperationPayload&{manifestSha256:string};response:SemanticEnvelope};
@@ -166,13 +183,18 @@ interface CoreRequestMap {
   unloadSemanticModels:{payload:ContextOperationPayload;response:SemanticEnvelope};
   indexSemanticWorkspace:{payload:ContextOperationPayload&{force?:boolean};response:Envelope<'context.semantic-indexed',{result:Record<string,unknown>;context_engine:NonNullable<WorkspaceState['context_engine']>;semantic:SemanticResourcesState;operation_id:string}>};
   stopContextOperation:{payload:{operationId:string};response:Envelope<'context.control',{operation_id:string;state:string}>};
+  getMemoryManagement:{payload:{projectRoot?:string;operationId?:string};response:Envelope<'memory.management',{operation_id:string;memory:{project_root:string;native_available:boolean;snapshot:Record<string,unknown>}}>};
+  previewLegacyMemoryImport:{payload:{projectRoot:string;operationId:string};response:Envelope<'memory.import-plan',{operation_id:string;memory:{project_root:string;native_available:boolean;plan:Record<string,unknown>}}>};
+  correctMemory:{payload:{projectRoot:string;operationId:string;memoryId:string;expectedNativeRevision:number;content:string;tags?:string[];confirmed:true};response:Envelope<'memory.mutation',{operation_id:string;memory:{project_root:string;native_revision:number;changed:boolean;item:Record<string,unknown>|null}}>};
+  deleteMemory:{payload:{projectRoot:string;operationId:string;memoryId:string;expectedNativeRevision:number;hard?:boolean;confirmed:true};response:Envelope<'memory.mutation',{operation_id:string;memory:{project_root:string;native_revision:number;deleted:boolean;hard:boolean}}>};
+  importLegacyMemory:{payload:{projectRoot:string;operationId:string;sourceDigest:string;confirmed:true};response:Envelope<'memory.mutation',{operation_id:string;memory:{project_root:string;native_revision:number;receipt:Record<string,unknown>}}>};
   queryContext:{payload:ContextOperationPayload&{query:string;strategy?:'auto'|'basic'|'hybrid';limit?:number;estimatedTokens?:number};response:Envelope<'context.results',{results:Array<{file_path:string;start_line:number;end_line:number;content:string;content_hash:string;revision:number;sources:string[]}>;context_engine:NonNullable<WorkspaceState['context_engine']>;retrieval:Record<string,unknown>;operation_id:string}>};
   getContextUsage: { payload: { sessionId?: string }; response: Envelope<"context.usage", { usage: CoreContextUsage | null }> };
   revealProviderSecret: { payload: { kind: "provider" | "standard" | "custom"; field?: string; source?: string; index?: number; profileId?: string; providerId?: string }; response: Envelope<"provider.secret", { value: string }> };
   listApiKeyEnvironmentVariables: { payload: Record<string, never>; response: Envelope<"provider.environment", { names: string[] }> };
   getSubagents: { payload: EmptyPayload; response: Envelope<"subagents", { subagents: SubagentsState }> };
   getSubagentRunLog: { payload: { runId: string }; response: Envelope<"subagent.log", { run_id: string; log: SubagentRunLog }> };
-  createSession: { payload: { name?: string }; response: Envelope<"session.created", { session: SessionState; sessions: SessionListState; skills?: SkillsState }> };
+  createSession: { payload: { name?: string; sourceSessionId?: string; configuration?: Record<string, unknown> }; response: Envelope<"session.created", { session: SessionState; sessions: SessionListState; skills?: SkillsState }> };
   runPrompt: {
     payload: { prompt: string; sessionId: string; mode?: string; configuration?: Record<string, unknown>; stream?: boolean; projectRoot?: string; noIndex?: boolean; freshSession?: boolean; source?: string; model?: string; reasoning?: string; attachments?: ComposerAttachment[]; runId?: string; runType?: "prompt" | "review"; goalContext?: string };
     response: Envelope<"prompt.result", { result: PromptResult; sessions: SessionListState; recovery: RecoveryState }>;
@@ -192,16 +214,22 @@ interface CoreRequestMap {
   deleteSession: { payload: { sessionId: string; confirmed: true }; response: Envelope<"session.updated", { session: SessionState | null; sessions: SessionListState }> };
   deleteSessions: { payload: { sessionIds: string[]; confirmed: true }; response: Envelope<"sessions.deleted", { deleted_session_ids: string[]; session: SessionState | null; sessions: SessionListState }> };
   resolveApproval: { payload: { approvalId: unknown; sessionId?: string; projectRoot?: string; decision: ApprovalDecision; message?: string }; response: Envelope<"approval.resolved", { approval_id: string; decision: ApprovalDecision }> };
-  resolveUserInput: { payload: { questionId: string; sessionId: string; projectRoot: string; answer?: string; cancelled?: boolean }; response: Envelope<"user.resolved", { question_id: string }> };
+  resolveUserInput: { payload: { questionId: string; sessionId: string; projectRoot: string; runId?: string; answer?: string; selectedOptionId?: string; cancelled?: boolean }; response: Envelope<"user.resolved", { question_id: string }> };
   getModelSources: { payload: EmptyPayload; response: Envelope<"models", { models: ModelSourcesState }> };
   getTokenStatistics: { payload: { filters?: TokenFilters; projectRoot?: string }; response: Envelope<"token.statistics", { statistics: TokenStatisticsData }> };
   exportTokenStatistics: { payload: { filters?: TokenFilters; projectRoot?: string }; response: Envelope<"token.csv", { filename: string; content: string }> };
   setTokenPrice: { payload: { modelKey: string; price: TokenPrice }; response: Envelope<"token.price", { model_key: string; price: TokenPrice }> };
-  refreshModelSources: { payload: EmptyPayload; response: Envelope<"models", { models: ModelSourcesState; catalog_error?: string }> };
+  refreshModelSources: { payload: { source?: string }; response: Envelope<"models", { models: ModelSourcesState; catalog_error?: string }> };
   selectModel: { payload: { source: string; modelId: string; profileId?: string; reasoning?: string; compact?: boolean }; response: Envelope<"model.selected", ModelSelectionResult> };
-  getImageModelSources: { payload: EmptyPayload; response: Envelope<"image-models", { imageModels: ImageModelSourcesState }> };
-  refreshImageModelSources: { payload: EmptyPayload; response: Envelope<"image-models", { imageModels: ImageModelSourcesState }> };
-  selectImageModel: { payload: { source: string; modelId: string }; response: Envelope<"image-model.selected", { selected: Record<string, unknown>; imageModels: ImageModelSourcesState }> };
+  getImageModelSources: { payload: { sessionId?: string }; response: Envelope<"image-models", { imageModels: ImageModelSourcesState }> };
+  refreshImageModelSources: { payload: { sessionId?: string; operationId?: string }; response: Envelope<"image-models", { imageModels: ImageModelSourcesState; catalog_error?: string; operation_id?: string; project_root?: string; cancelled?: boolean }> };
+  selectImageModel: { payload: { source: string; modelId: string; expectedDigest?: string }; response: Envelope<"image-model.selected", { selected: Record<string, unknown>; imageModels: ImageModelSourcesState }> };
+  getVideoModelSources: { payload: { sessionId?: string }; response: Envelope<"video-models", { videoModels: ImageModelSourcesState }> };
+  refreshVideoModelSources: { payload: { sessionId?: string; operationId?: string }; response: Envelope<"video-models", { videoModels: ImageModelSourcesState; catalog_error?: string; operation_id?: string; project_root?: string; cancelled?: boolean }> };
+  stopMediaModelRefresh: { payload: { projectRoot: string; operationId: string }; response: Envelope<"media.control", { operation_id: string; state: "stopping" }> };
+  selectVideoModel: { payload: { source: string; modelId: string; expectedDigest?: string }; response: Envelope<"video-model.selected", { selected: Record<string, unknown>; videoModels: ImageModelSourcesState }> };
+  setMediaConfig: { payload: { section: MediaSection; expectedDigest: string; patch: Partial<Omit<MediaConnectionState, "has_api_key">> & { api_key?: string | null }; clearFields?: Array<"api_key" | "api_key_env" | "base_url" | "default_model"> }; response: Envelope<"media.updated", { settings: SettingsState; workspace: WorkspaceState }> };
+  migrateMediaConfig: { payload: { expectedDigest: string; confirmed: true }; response: Envelope<"media.updated", { settings: SettingsState; workspace: WorkspaceState }> };
   setSetting: { payload: { key: string; value: unknown }; response: Envelope<"setting.updated", { success: boolean; message: string; settings: SettingsState; models?: ModelSourcesState; workspace?: WorkspaceState }> };
   listSettings: { payload: EmptyPayload; response: Envelope<"settings", { settings: SettingsState }> };
   setProviderConfig: { payload: { source: string; patch: Record<string, unknown>; clearFields?: string[]; sessionId?: string; projectRoot?: string; assistantId?: "aio" }; response: Envelope<"provider.updated", { models: ModelSourcesState; workspace: WorkspaceState }> };
@@ -225,7 +253,7 @@ interface CoreRequestMap {
   setPluginHooks: {payload:PluginControlRequest;response:PluginUpdateEnvelope};
   setPluginAutoUpdate: {payload:PluginControlRequest;response:PluginUpdateEnvelope};
   stopPluginOperation: {payload:{operation_id:string};response:Envelope<'plugin.control',{operation_id:string;cancelled:boolean}>};
-  refreshPlugins: { payload: EmptyPayload; response: Envelope<"plugins", { plugins: PluginsState }> };
+  refreshPlugins: { payload: ExtensionContext; response: PluginRefreshEnvelope };
   refreshSkills: { payload: EmptyPayload; response: Envelope<"skills", { skills: SkillsState }> };
   pinSkill: { payload: { skill: string; draft?:boolean }; response: SkillPinEnvelope };
   unpinSkill: { payload: { skill: string; draft?:boolean }; response: SkillPinEnvelope };
@@ -240,7 +268,8 @@ interface CoreRequestMap {
   refreshMarket: { payload: MarketRequest; response: CoreResponse<"queryMarket"> };
   stopMarketRefresh: { payload: {market_id: string}; response: Envelope<"market.control", {market_id: string; cancelled: boolean}> };
   indexWorkspace: { payload: EmptyPayload; response: Envelope<"workspace.indexed", { result: Record<string, unknown>; workspace: WorkspaceState }> };
-  rollbackCheckpoint: { payload: { checkpointId: string; confirmed: true }; response: Envelope<"rollback.result", { result: Record<string, unknown>; recovery: RecoveryState }> };
+  getRecovery: { payload: { sessionId?: string }; response: Envelope<"recovery", { recovery: RecoveryState }> };
+  rollbackCheckpoint: { payload: { checkpointId: string; expectedRevision: number; confirmed: true; operationId: string }; response: Envelope<"rollback.result", { result: { success: boolean; status: string; message: string; restored_files: unknown[]; restored_messages: unknown[]; errors: string[]; [key: string]: unknown }; recovery: RecoveryState; operation_id: string }> };
   workspaceMentions: { payload: { query: string; limit: number }; response: Envelope<"workspace.mentions", { query: string; items: WorkspaceMention[]; elapsed_ms: number; context_engine: NonNullable<WorkspaceState["context_engine"]> }> };
   deleteProjectData: { payload: { projectRoot: string; confirmed: true }; response: Envelope<"project.deleted", { project_root: string; project_data_dir: string; deleted_sessions: number; deleted: string[] }> };
   /** RIU P1 view dereference. The renderer receives only the model-safe, path-free

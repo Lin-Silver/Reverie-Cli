@@ -46,6 +46,21 @@ function setup(options:{held?:boolean;orphan?:boolean;credentialProblem?:boolean
   function Harness(){const [active,setActive]=useState(true);controller=useConnectors(active,'fixture/workspace');return <><button onClick={()=>setActive(value=>!value)}>切页</button>{active&&<ConnectorsView controller={controller} onOpenPlugin={openPlugin}/>}</>;}
   return {request,openExternal,openPlugin,Harness,getController:()=>controller!,changeTarget:()=>{management={...management,mcp:{...management.mcp,revision:management.mcp.revision+1},servers:management.servers.map(server=>server.id===remote.id?{...server,url:'https://changed.test',fingerprint:'d'.repeat(64)}:server)};},emit:(event:Record<string,unknown>)=>listeners.forEach(listener=>listener({event}))};
 }
+it('keeps the 3.0 MCP surface usable without Connector account entry points or reads',async()=>{
+  const fixture=setup({orphan:true});
+  function McpHarness(){const controller=useConnectors(true,'fixture/workspace',true);return <ConnectorsView controller={controller} mcpOnly/>;}
+  render(<McpHarness/>);
+  await screen.findByRole('heading',{name:remote.name});
+  expect(screen.getByRole('heading',{name:'MCP',level:1})).toBeTruthy();
+  expect(screen.getByText('添加或完整替换手动 MCP 配置')).toBeTruthy();
+  expect(screen.getByRole('button',{name:'读取资源'})).toBeTruthy();
+  expect(screen.getByRole('button',{name:'读取提示词'})).toBeTruthy();
+  expect(screen.queryByRole('button',{name:'发现并审阅 OAuth'})).toBeNull();
+  expect(screen.queryByRole('button',{name:'设置 API Key'})).toBeNull();
+  expect(screen.queryByText('进行中的 Connector 授权')).toBeNull();
+  expect(fixture.request.mock.calls.some(([action])=>action==='listConnectors')).toBe(false);
+});
+
 it('keeps disabled and out-of-mode configurations visible and delegates plugin controls',async()=>{
   const fixture=setup();render(<fixture.Harness/>);await screen.findByRole('heading',{name:remote.name});
   expect(screen.getByText(disabled.name)).toBeTruthy();expect(screen.getByText('配置与连接诊断')).toBeTruthy();expect(screen.getByText('Invalid type',{exact:false})).toBeTruthy();

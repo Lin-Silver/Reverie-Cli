@@ -21,7 +21,14 @@ def default_paths(root: Path = ROOT) -> list[Path]:
         "ReverieCli-ui/README.md", "plugins/README.md",
         "plugins/blender/README.md", "plugins/game_models/README.md",
     )]
-    paths.extend(sorted((root / "docs").rglob("*.md")))
+    paths.extend(sorted(path for name in ("docs", "tasks")
+                        for path in (root / name).rglob("*.md")
+                        if "before" not in path.relative_to(root).parts
+                        and not path.is_symlink()))
+    for name in ("Plan.md", "ReverieCli-rs/README.md", "plugins/blender/VERIFICATION.md",
+                 "scripts/verification/fixtures/mcp-apps/README.md", "testdata/context-evaluation/README.md"):
+        if (root / name).is_file():
+            paths.append(root / name)
     # API.md is ignored local material, absent from a normal Git checkout.
     if (root / "API.md").is_file():
         paths.append(root / "API.md")
@@ -31,13 +38,15 @@ def default_paths(root: Path = ROOT) -> list[Path]:
 def prose(text: str) -> str:
     lines = []
     fence = ""
+    fence_length = 0
     for line in text.splitlines():
-        match = re.match(r"\s{0,3}(`{3,}|~{3,})", line)
+        match = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
         if match:
             marker = match.group(1)[0]
             if not fence:
                 fence = marker
-            elif fence == marker:
+                fence_length = len(match.group(1))
+            elif fence == marker and len(match.group(1)) >= fence_length and not match.group(2).strip():
                 fence = ""
             lines.append("")
         else:
@@ -46,9 +55,10 @@ def prose(text: str) -> str:
 
 
 def anchors(text: str) -> set[str]:
-    result = set(re.findall(r"\bid=[\"']([^\"']+)[\"']", text))
+    body = prose(text)
+    result = set(re.findall(r"\bid=[\"']([^\"']+)[\"']", body))
     counts: dict[str, int] = {}
-    for line in prose(text).splitlines():
+    for line in body.splitlines():
         match = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
         if not match:
             continue

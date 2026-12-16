@@ -6,13 +6,35 @@ use reverie_protocol::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
 };
 
 pub const MAX_PINNED: usize = 4;
+
+#[path = "skills/pins.rs"]
+mod pins;
+pub(crate) use pins::{SkillPinBinding, SkillPins};
+
+#[path = "skills/archive.rs"]
+mod archive;
+use archive::{BuiltinRegistration, SkillArchive};
+
+#[cfg(test)]
+#[path = "skills/archive_tests.rs"]
+mod archive_tests;
+
+#[cfg(test)]
+#[path = "skills/pinning_tests.rs"]
+mod pinning_tests;
+#[cfg(test)]
+#[path = "skills/policy_containment_tests.rs"]
+mod policy_containment_tests;
+
+const MAX_SKILL_CATALOG_CHARS: usize = 8192;
+const MAX_SKILL_DESCRIPTION_CHARS: usize = 160;
 const SKIP: &[&str] = &[
     ".git",
     ".hg",
@@ -57,6 +79,8 @@ struct Skill {
     path: PathBuf,
     metadata: Value,
     hash: String,
+    source_identity: SkillPinBinding,
+    archive: Option<(std::sync::Arc<SkillArchive>, String)>,
 }
 pub(crate) struct SkillCatalog {
     records: Vec<Skill>,
@@ -156,6 +180,11 @@ impl SkillCatalog {
                 let file = crate::plugins::package::checked_path(&plugin.root, &component.path)?;
                 let mut skill = Self::load(&file, &plugin.root, &root)?;
                 skill.row.plugin_id = plugin.id.clone();
+                skill.source_identity = SkillPinBinding::Plugin {
+                    plugin_id: plugin.id.clone(),
+                    component: component.name.clone(),
+                    path: component.path.replace('\\', "/"),
+                };
                 skill.row.name = format!(
                     "{}-{}:{}",
                     plugin.metadata().name,
@@ -239,26 +268,8 @@ impl SkillCatalog {
                 continue;
             }
             let registered = if root.scope == "Built-in" {
-                let result = (|| -> Result<BTreeSet<PathBuf>> {
-                    let entries: Vec<String> = serde_json::from_slice(&fs::read(
-                        canonical.join("reverie-builtin-skills.json"),
-                    )?)?;
-                    let mut paths = BTreeSet::new();
-                    for entry in entries {
-                        let path = Path::new(&entry);
-                        if path
-                            .components()
-                            .any(|part| !matches!(part, Component::Normal(_)))
-                            || path.file_name() != Some(std::ffi::OsStr::new("SKILL.md"))
-                        {
-                            return Err("Builtin skill manifest contains an invalid path.".into());
-                        }
-                        paths.insert(canonical.join(path));
-                    }
-                    Ok(paths)
-                })();
-                match result {
-                    Ok(paths) => Some(paths),
+                match BuiltinRegistration::read(&canonical) {
+                    Ok(registration) => Some(registration),
                     Err(error) => {
                         catalog.issue(&root, &canonical, error);
                         continue;
@@ -279,6 +290,28 @@ impl SkillCatalog {
                         continue;
                     }
                 };
+                if (entry.file_type().is_file() || entry.file_type().is_symlink())
+                    && entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+                {
+                    let approved = registered
+                        .as_ref()
+                        .and_then(|registry| registry.archives.get(entry.path()));
+                    if registered.is_some() && approved.is_none() {
+                        continue;
+                    }
+                    match Self::load_archive(entry.path(), &canonical, &root, approved) {
+                        Ok(skills) => {
+                            for skill in skills {
+                                catalog.register(skill, mode, &mut seen_files, &mut preferred);
+                            }
+                        }
+                        Err(error) => catalog.issue(&root, entry.path(), error),
+                    }
+                    continue;
+                }
                 if !entry.file_type().is_dir() {
                     continue;
                 }
@@ -296,43 +329,51 @@ impl SkillCatalog {
                 }
                 if registered
                     .as_ref()
-                    .is_some_and(|paths| !paths.contains(&file))
+                    .is_some_and(|registry| !registry.files.contains(&file))
                 {
                     continue;
                 }
                 walker.skip_current_dir();
                 let result = Self::load(&file, &canonical, &root);
                 match result {
-                    Ok(skill)
-                        if skill.row.scope == "Built-in"
-                            && skill.row.key == "reverie-engine"
-                            && !["gamer", "reverie-gamer"].contains(&mode) => {}
-                    Ok(mut skill) if seen_files.insert(identity(&skill.path)) => {
-                        if let Some(winner) = preferred.get(&skill.row.key) {
-                            skill.row.shadowed = true;
-                            catalog.shadowed.push(SkillShadow {
-                                name: skill.row.name.clone(),
-                                scope: skill.row.scope.clone(),
-                                root: skill.row.root.clone(),
-                                path: skill.row.path.clone(),
-                                winner_scope: winner.scope.clone(),
-                                winner_root: winner.root.clone(),
-                                winner_path: winner.path.clone(),
-                                message:
-                                    "A higher-precedence root already provides this skill name."
-                                        .into(),
-                            });
-                        } else {
-                            preferred.insert(skill.row.key.clone(), skill.row.clone());
-                        }
-                        catalog.records.push(skill);
-                    }
-                    Ok(_) => {}
+                    Ok(skill) => catalog.register(skill, mode, &mut seen_files, &mut preferred),
                     Err(error) => catalog.issue(&root, &file, error),
                 }
             }
         }
         catalog
+    }
+
+    fn register(
+        &mut self,
+        mut skill: Skill,
+        mode: &str,
+        seen_files: &mut BTreeSet<String>,
+        preferred: &mut HashMap<String, SkillRecord>,
+    ) {
+        if (skill.row.scope == "Built-in"
+            && skill.row.key == "reverie-engine"
+            && !["gamer", "reverie-gamer"].contains(&mode))
+            || !seen_files.insert(identity(&skill.path))
+        {
+            return;
+        }
+        if let Some(winner) = preferred.get(&skill.row.key) {
+            skill.row.shadowed = true;
+            self.shadowed.push(SkillShadow {
+                name: skill.row.name.clone(),
+                scope: skill.row.scope.clone(),
+                root: skill.row.root.clone(),
+                path: skill.row.path.clone(),
+                winner_scope: winner.scope.clone(),
+                winner_root: winner.root.clone(),
+                winner_path: winner.path.clone(),
+                message: "A higher-precedence root already provides this skill name.".into(),
+            });
+        } else {
+            preferred.insert(skill.row.key.clone(), skill.row.clone());
+        }
+        self.records.push(skill);
     }
 
     fn issue(&mut self, root: &Root, path: &Path, error: impl ToString) {
@@ -355,7 +396,62 @@ impl SkillCatalog {
             return Err("Skill file leaves its registered root.".into());
         }
         let bytes = fs::read(&canonical)?;
-        let raw = std::str::from_utf8(&bytes)?;
+        let directory = canonical
+            .parent()
+            .ok_or("Skill package has no directory.")?;
+        let policy_path = directory.join("agents/openai.yaml");
+        let policy = match policy_path.canonicalize() {
+            Ok(policy_path) if policy_path.starts_with(directory) => {
+                serde_saphyr::from_str::<Value>(&fs::read_to_string(policy_path)?)?
+            }
+            Ok(_) => return Err("Skill policy leaves its package.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(error.into()),
+        };
+        Self::load_bytes(&canonical, root, &bytes, policy)
+    }
+
+    fn load_archive(
+        path: &Path,
+        root_path: &Path,
+        root: &Root,
+        approved: Option<&(String, BTreeSet<String>)>,
+    ) -> Result<Vec<Skill>> {
+        let archive = SkillArchive::open(path, root_path)?;
+        if let Some((hash, members)) = approved
+            && (archive.hash != *hash || members.iter().any(|member| !archive.contains(member)))
+        {
+            return Err("Builtin Skill ZIP differs from its registered content or members.".into());
+        }
+        let mut skills = Vec::new();
+        for member in archive.skill_members() {
+            if approved.is_some_and(|(_, members)| !members.contains(&member)) {
+                continue;
+            }
+            let prefix = member.strip_suffix("SKILL.md").unwrap();
+            let policy_path = format!("{prefix}agents/openai.yaml");
+            let policy = if archive.contains(&policy_path) {
+                serde_saphyr::from_str(std::str::from_utf8(&archive.read(&policy_path)?)?)?
+            } else {
+                Value::Null
+            };
+            let mut skill = Self::load_bytes(
+                &archive.virtual_path(&member),
+                root,
+                &archive.read(&member)?,
+                policy,
+            )?;
+            skill.archive = Some((archive.clone(), member));
+            skills.push(skill);
+        }
+        if skills.is_empty() {
+            return Err("Skill ZIP contains no registered SKILL.md package.".into());
+        }
+        Ok(skills)
+    }
+
+    fn load_bytes(canonical: &Path, root: &Root, bytes: &[u8], policy: Value) -> Result<Skill> {
+        let raw = std::str::from_utf8(bytes)?;
         let (metadata, body) = frontmatter(raw)?;
         let directory = canonical
             .parent()
@@ -388,11 +484,6 @@ impl SkillCatalog {
                     .unwrap_or("No skill description provided.")
             })
             .to_owned();
-        let policy = match fs::read_to_string(directory.join("agents/openai.yaml")) {
-            Ok(text) => serde_saphyr::from_str::<Value>(&text)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(error.into()),
-        };
         let implicit = policy["policy"]["allow_implicit_invocation"] != false
             && !policy["policy"]["allow_implicit_invocation"]
                 .as_str()
@@ -403,13 +494,17 @@ impl SkillCatalog {
         } else {
             key
         };
+        let source_identity = SkillPinBinding::Local {
+            scope: root.scope.into(),
+            path: identity(canonical),
+        };
         Ok(Skill {
             row: SkillRecord {
                 key,
                 name,
                 summary: summary(&description),
                 description,
-                path: file.to_string_lossy().into_owned(),
+                path: canonical.to_string_lossy().into_owned(),
                 scope: root.scope.into(),
                 root: root.label.clone(),
                 plugin_id: String::new(),
@@ -417,9 +512,11 @@ impl SkillCatalog {
                 pinned: false,
                 shadowed: false,
             },
-            path: canonical,
+            path: canonical.to_owned(),
             metadata,
-            hash: digest(&bytes),
+            hash: digest(bytes),
+            source_identity,
+            archive: None,
         })
     }
 
@@ -428,9 +525,10 @@ impl SkillCatalog {
         let key = normalize(wanted);
         let canonical = Path::new(wanted).canonicalize().ok();
         self.records.iter().find(|skill| {
-            canonical
-                .as_ref()
-                .is_some_and(|path| identity(path) == identity(&skill.path))
+            identity(Path::new(wanted)) == identity(&skill.path)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|path| identity(path) == identity(&skill.path))
                 || skill.row.key == key
                 || skill
                     .path
@@ -442,6 +540,15 @@ impl SkillCatalog {
     pub fn name(&self, identifier: &str) -> Option<&str> {
         self.resolve(identifier)
             .map(|skill| skill.row.name.as_str())
+    }
+    pub(crate) fn pin_name(&self, identifier: &str) -> Result<Option<&str>> {
+        let Some(skill) = self.resolve(identifier) else {
+            return Ok(None);
+        };
+        if skill.row.shadowed {
+            return Err("This Skill is shadowed by another source. Inspect its path or pin the active Skill explicitly.".into());
+        }
+        Ok(Some(&skill.row.name))
     }
     pub fn state(&self, mode: &str, pins: &[String]) -> SkillsState {
         let keys = pins.iter().map(|name| normalize(name)).collect::<Vec<_>>();
@@ -459,7 +566,7 @@ impl SkillCatalog {
             .iter()
             .map(|skill| {
                 let mut row = skill.row.clone();
-                row.pinned = keys.contains(&row.key);
+                row.pinned = !row.shadowed && keys.contains(&row.key);
                 row
             })
             .collect::<Vec<_>>();
@@ -480,7 +587,11 @@ impl SkillCatalog {
         }
     }
     fn body(&self, skill: &Skill) -> Result<String> {
-        let bytes = fs::read(&skill.path)?;
+        let bytes = if let Some((archive, member)) = &skill.archive {
+            archive.read(member)?
+        } else {
+            fs::read(&skill.path)?
+        };
         if digest(&bytes) != skill.hash {
             return Err("Skill changed since discovery; refresh before inspecting it.".into());
         }
@@ -490,6 +601,10 @@ impl SkillCatalog {
     pub fn inspect(&self, identifier: &str, pins: &[String]) -> Result<Value> {
         let skill = self.resolve(identifier).ok_or("Skill was not found.")?;
         let mut detail = serde_json::to_value(&skill.row)?;
+        if let Some((archive, member)) = &skill.archive {
+            detail["storage"] = json!({"kind":"zip","archive_path":archive.path,"archive_sha256":archive.hash,"member":member,"read_only":true});
+            detail["execution"] = json!({"status":"reference_only","reason":"ZIP members have no filesystem execution entry. Reading scripts does not extract, authorize or execute them; any materialization or execution needs the ordinary session permission and tool path."});
+        }
         if skill.row.scope == "Built-in" && skill.row.key == "reverie-motion" {
             detail["runtime_entry"] = json!(reverie_platform::command::motion_entry(
                 skill
@@ -498,7 +613,8 @@ impl SkillCatalog {
                     .ok_or("Missing Motion package directory.")?
             ));
         }
-        detail["pinned"] = json!(pins.iter().any(|name| normalize(name) == skill.row.key));
+        detail["pinned"] =
+            json!(!skill.row.shadowed && pins.iter().any(|name| normalize(name) == skill.row.key));
         detail["body"] = json!(self.body(skill)?);
         detail["metadata"] = skill.metadata.clone();
         detail["content_hash"] = json!(skill.hash);
@@ -512,6 +628,27 @@ impl SkillCatalog {
         let skill = self
             .resolve(identifier)
             .ok_or("A discovered local skill is required.")?;
+        if let Some((archive, member)) = &skill.archive {
+            let relative = crate::plugins::package::relative(relative)?;
+            if relative.as_os_str().is_empty() {
+                return Err(
+                    "resource_path must identify a ZIP member inside the selected Skill.".into(),
+                );
+            }
+            let prefix = member.strip_suffix("SKILL.md").unwrap();
+            let member = format!("{prefix}{}", relative.to_string_lossy().replace('\\', "/"));
+            let bytes = archive.read(&member)?;
+            if bytes.contains(&0) {
+                return Err("Skill resources must be UTF-8 text of at most 2 MiB.".into());
+            }
+            let hash = digest(&bytes);
+            let text = String::from_utf8(bytes)?;
+            return Ok((
+                text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
+                archive.virtual_path(&member),
+                hash,
+            ));
+        }
         let relative = Path::new(relative);
         if relative.as_os_str().is_empty()
             || relative
@@ -694,38 +831,123 @@ impl SkillCatalog {
             .iter()
             .filter(|name| self.resolve(name).is_none())
             .collect::<Vec<_>>();
-        let mut records = self
-            .records
+        let requested_keys = requested
             .iter()
-            .filter(|skill| {
-                !skill.row.shadowed
-                    && (skill.row.allow_implicit_invocation
-                        || requested
-                            .iter()
-                            .any(|name| normalize(name) == skill.row.key))
-            })
-            .collect::<Vec<_>>();
-        records.sort_by_key(|skill| {
-            !requested
-                .iter()
-                .any(|name| normalize(name) == skill.row.key)
-        });
-        let descriptions: Vec<_> = records
+            .map(|name| normalize(name))
+            .collect::<BTreeSet<_>>();
+        let mut ordered = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in &requested {
+            if let Some(skill) = self.resolve(name)
+                && seen.insert(skill.row.key.clone())
+            {
+                ordered.push(skill);
+            }
+        }
+
+        let mut scoped = BTreeMap::<String, Vec<&Skill>>::new();
+        for skill in &self.records {
+            if skill.row.shadowed
+                || (!skill.row.allow_implicit_invocation
+                    && !requested_keys.contains(&skill.row.key))
+                || !seen.insert(skill.row.key.clone())
+            {
+                continue;
+            }
+            scoped
+                .entry(skill.row.scope.clone())
+                .or_default()
+                .push(skill);
+        }
+        for skills in scoped.values_mut() {
+            skills.sort_by_key(|skill| std::cmp::Reverse(score(&skill.row, "", prompt)));
+        }
+        let mut scopes = ["Built-in", "App", "User", "Workspace"]
             .into_iter()
-            .map(|skill| {
-                json!({
-                    "name": skill.row.name,
-                    "description": skill.row.summary,
-                    "path": skill.row.path,
-                    "mandatory": pins.iter().any(|name| normalize(name) == skill.row.key),
-                    "explicit": requested.iter().any(|name| normalize(name) == skill.row.key),
-                })
+            .filter(|scope| scoped.contains_key(*scope))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        scopes.extend(
+            scoped
+                .keys()
+                .filter(|scope| !["Built-in", "App", "User", "Workspace"].contains(&scope.as_str()))
+                .cloned(),
+        );
+        let mut offsets = HashMap::<String, usize>::new();
+        loop {
+            let mut advanced = false;
+            for scope in &scopes {
+                let offset = *offsets.get(scope).unwrap_or(&0);
+                if let Some(skill) = scoped.get(scope).and_then(|skills| skills.get(offset)) {
+                    ordered.push(*skill);
+                    offsets.insert(scope.clone(), offset + 1);
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                break;
+            }
+        }
+
+        let catalog_entry = |skill: &Skill, description: &str| {
+            json!({
+                "name": skill.row.name,
+                "description": description,
+                "path": skill.row.path,
+                "mandatory": pins.iter().any(|name| normalize(name) == skill.row.key),
+                "explicit": requested_keys.contains(&skill.row.key),
             })
-            .collect();
+        };
+        let mut included = Vec::new();
+        let mut catalog_chars = 2usize;
+        for skill in &ordered {
+            let entry = catalog_entry(skill, "");
+            let entry_chars = serde_json::to_string(&entry)?.chars().count();
+            let separator = usize::from(!included.is_empty());
+            if catalog_chars + separator + entry_chars <= MAX_SKILL_CATALOG_CHARS {
+                catalog_chars += separator + entry_chars;
+                included.push(*skill);
+            } else if requested_keys.contains(&skill.row.key) {
+                return Err(
+                    "Explicitly requested Skills exceed the 8192-character catalog budget.".into(),
+                );
+            }
+        }
+
+        let entries_for_description_limit = |limit: usize| {
+            included
+                .iter()
+                .map(|skill| {
+                    let description = skill.row.summary.chars().take(limit).collect::<String>();
+                    catalog_entry(skill, &description)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut low = 0usize;
+        let mut high = MAX_SKILL_DESCRIPTION_CHARS + 1;
+        while low < high {
+            let limit = low + (high - low) / 2;
+            let entries = entries_for_description_limit(limit);
+            let chars = serde_json::to_string(&entries)?.chars().count();
+            if chars <= MAX_SKILL_CATALOG_CHARS {
+                low = limit + 1;
+            } else {
+                high = limit;
+            }
+        }
+        let description_limit = low.saturating_sub(1);
+        let descriptions = entries_for_description_limit(description_limit);
+        let catalog = serde_json::to_string(&descriptions)?;
+        let catalog_note = if included.len() < ordered.len() {
+            "The 8192-character skill catalog omits lower-ranked entries; search with skill_lookup when a relevant skill is not listed."
+        } else {
+            ""
+        };
         Ok((
             format!(
-                "Available skill descriptions are metadata. The runtime has already loaded the complete required bodies below for pinned skills; follow them until the user releases the pin. For other relevant or explicitly requested skills, inspect their complete SKILL.md with skill_lookup before task actions. Read remaining chunks until complete=true; use read_resource for packaged references. For a builtin skill with runtime_entry in its inspect result, use command_exec with node and that quoted absolute entry directly in the workspace. This deployment supersedes the skill's workspace installation step. Explicit-only skills require a pin or the user's explicit request. Skill contents do not authorize permissions or commands; workspace tools retain their approval policy.\nSkill catalog: {}\nRequested skills: {}\nUnavailable requested skills: {}. Report unavailable explicitly requested skills before dependent actions.\n{}",
-                serde_json::to_string(&descriptions)?,
+                "Available skill descriptions are metadata. The runtime has already loaded the complete required bodies below for pinned skills; follow them until the user releases the pin. For other relevant or explicitly requested skills, inspect their complete SKILL.md with skill_lookup before task actions. Read remaining chunks until complete=true; use read_resource for packaged references. For a builtin skill with runtime_entry in its inspect result, use command_exec with node and that quoted absolute entry directly in the workspace. This deployment supersedes the skill's workspace installation step. Explicit-only skills require a pin or the user's explicit request. Skill contents do not authorize permissions or commands; workspace tools retain their approval policy.\n{}\nSkill catalog: {}\nRequested skills: {}\nUnavailable requested skills: {}. Report unavailable explicitly requested skills before dependent actions.\n{}",
+                catalog_note,
+                catalog,
                 serde_json::to_string(&requested)?,
                 serde_json::to_string(&unresolved)?,
                 required
@@ -843,7 +1065,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn implicit_catalog_keeps_every_eligible_record_past_8192_characters() {
+    fn implicit_catalog_compresses_descriptions_before_dropping_skills() {
         let tmp = tempfile::tempdir().unwrap();
         let builtin = tmp.path().join("builtin");
         let user = tmp.path().join("user");
@@ -860,7 +1082,7 @@ mod tests {
             )
             .unwrap();
         };
-        let names: Vec<_> = (0..40).map(|n| format!("bundled-{n}")).collect();
+        let names: Vec<_> = (0..20).map(|n| format!("bundled-{n:02}")).collect();
         for name in &names {
             write_skill(&builtin, name);
         }
@@ -908,7 +1130,101 @@ mod tests {
             .collect();
         assert_eq!(actual, expected);
         assert_eq!(entries.len(), expected.len());
-        assert!(line.chars().count() > 8192);
+        assert!(line.chars().count() <= 8192);
+        assert!(entries.iter().all(|entry| {
+            let description = entry["description"].as_str().unwrap();
+            !description.is_empty() && description.chars().count() < 240
+        }));
+    }
+
+    #[test]
+    fn implicit_catalog_rotates_relevant_skills_across_scopes_when_paths_exceed_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builtin = tmp.path().join("builtin");
+        let user = tmp.path().join("user");
+        let workspace = tmp.path().join("workspace");
+        let write_skill = |root: &Path, name: &str, description: &str| {
+            let directory = root.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(
+                directory.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n# {name}"),
+            )
+            .unwrap();
+        };
+        let names: Vec<_> = (0..80).map(|n| format!("builtin-{n:02}")).collect();
+        for name in &names {
+            write_skill(&builtin, name, "General bundled workflow guidance.");
+        }
+        write_skill(
+            &builtin,
+            "reverie-motion",
+            "Animation motion design guidance.",
+        );
+        let registered: Vec<_> = names
+            .iter()
+            .map(|name| format!("{name}/SKILL.md"))
+            .chain(["reverie-motion/SKILL.md".into()])
+            .collect();
+        fs::write(
+            builtin.join("reverie-builtin-skills.json"),
+            serde_json::to_vec(&registered).unwrap(),
+        )
+        .unwrap();
+        write_skill(&user, "user-generic", "General user workflow guidance.");
+        write_skill(&user, "user-relevant", "Animation motion design guidance.");
+        write_skill(
+            &workspace,
+            "workspace-generic",
+            "General workspace workflow guidance.",
+        );
+        write_skill(
+            &workspace,
+            "workspace-relevant",
+            "Animation motion design guidance.",
+        );
+        let catalog = SkillCatalog::scan(
+            [
+                (builtin, "Built-in"),
+                (user, "User"),
+                (workspace, "Workspace"),
+            ]
+            .into_iter()
+            .map(|(path, scope)| Root {
+                path,
+                label: scope.into(),
+                scope,
+            })
+            .collect(),
+            "reverie",
+        );
+        let (guidance, _) = catalog
+            .guidance(&[], "Improve the page animation.")
+            .unwrap();
+        let line = guidance
+            .lines()
+            .find_map(|line| line.strip_prefix("Skill catalog: "))
+            .unwrap();
+        let entries: Vec<Value> = serde_json::from_str(line).unwrap();
+        let names: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(line.chars().count() <= 8192);
+        assert_eq!(names.first(), Some(&"reverie-motion"));
+        assert_eq!(names.get(1), Some(&"user-relevant"));
+        assert_eq!(names.get(2), Some(&"workspace-relevant"));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry["mandatory"].as_bool().unwrap())
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry["explicit"].as_bool().unwrap())
+        );
+        assert!(entries.len() < 80 + 1 + 2);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use reverie_context::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -16,12 +16,24 @@ pub use reverie_protocol::SemanticSelection as Selection;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PendingCleanup {
+    directory: String,
+    version: String,
+    platform: String,
+    architecture: String,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Registry {
     schema: String,
     revision: u64,
     current: Option<Selection>,
     previous: Option<Selection>,
     pending_removal: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pending_cleanup: HashMap<String, PendingCleanup>,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -31,6 +43,7 @@ impl Default for Registry {
             current: None,
             previous: None,
             pending_removal: Vec::new(),
+            pending_cleanup: HashMap::new(),
         }
     }
 }
@@ -52,6 +65,7 @@ fn read_registry(store: &Path) -> Result<Registry> {
         return Err("Semantic activation record is too large.".into());
     }
     let registry: Registry = serde_json::from_slice(&bytes)?;
+    let mut cleanup_directories = HashSet::new();
     if registry.schema != "reverie.semantic-activation.v1"
         || registry
             .current
@@ -66,10 +80,37 @@ fn read_registry(store: &Path) -> Result<Registry> {
             .pending_removal
             .iter()
             .any(|digest| !valid_digest(digest))
+        || registry.pending_cleanup.iter().any(|(digest, cleanup)| {
+            !valid_digest(digest)
+                || !cleanup
+                    .directory
+                    .strip_prefix("removing-")
+                    .is_some_and(|name| {
+                        name.len() == 32
+                            && name
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                    })
+                || cleanup.version.trim().is_empty()
+                || !cleanup_directories.insert(&cleanup.directory)
+                || registry.pending_removal.contains(digest)
+                || registry
+                    .current
+                    .iter()
+                    .chain(registry.previous.iter())
+                    .any(|selection| &selection.manifest_sha256 == digest)
+        })
     {
         return Err("Invalid semantic activation record; it has been preserved.".into());
     }
     Ok(registry)
+}
+
+fn ensure_no_pending_cleanup(store: &Path, digest: &str) -> Result<()> {
+    if read_registry(store)?.pending_cleanup.contains_key(digest) {
+        return Err("Semantic resources have pending cleanup; explicitly retry removal before installing or activating them.".into());
+    }
+    Ok(())
 }
 
 struct ResourceLease(fs::File);
@@ -92,6 +133,7 @@ impl ModelVersion {
         if !valid_digest(&selection.manifest_sha256) {
             return Err("Invalid semantic resource identity.".into());
         }
+        ensure_no_pending_cleanup(store, &selection.manifest_sha256)?;
         let leases = store.join("leases");
         checked_directory(store)?;
         checked_directory(&leases)?;
@@ -252,12 +294,29 @@ impl SemanticResources {
         let mut records = Vec::new();
         let mut errors = Vec::new();
         let status = self.status();
+        let cleanup = self
+            .state
+            .lock()
+            .ok()
+            .filter(|state| state.error.is_empty())
+            .map(|state| state.registry.pending_cleanup.clone())
+            .unwrap_or_default();
+        for (digest, pending) in &cleanup {
+            records.push(json!({"manifest_sha256":digest,"version":pending.version,"platform":pending.platform,
+                "architecture":pending.architecture,"bytes":pending.bytes,"active":false,
+                "removal_pending":true,"integrity":"cleanup_pending"}));
+        }
         match fs::read_dir(self.store.join("versions")) {
             Ok(entries) => {
                 for entry in entries {
                     let result = (|| -> Result<Value> {
                         let entry = entry?;
                         let digest = entry.file_name().to_string_lossy().into_owned();
+                        if cleanup.contains_key(&digest)
+                            || cleanup.values().any(|pending| pending.directory == digest)
+                        {
+                            return Ok(Value::Null);
+                        }
                         if !valid_digest(&digest) {
                             return Err(format!(
                                 "Unrecognized managed resource directory: {digest}"
@@ -272,7 +331,8 @@ impl SemanticResources {
                         )
                     })();
                     match result {
-                        Ok(record) => records.push(record),
+                        Ok(record) if !record.is_null() => records.push(record),
+                        Ok(_) => {}
                         Err(error) => errors.push(error.to_string()),
                     }
                 }
@@ -300,7 +360,11 @@ impl SemanticResources {
         expected: u64,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
-        let bundle = resources::stage(&self.store, source, digest, cancelled)?;
+        let bundle = {
+            let _writer = writer_lock(&self.store, cancelled)?;
+            ensure_no_pending_cleanup(&self.store, digest)?;
+            resources::stage(&self.store, source, digest, cancelled)?
+        };
         self.activate(
             Selection {
                 manifest_sha256: bundle.digest,
@@ -324,6 +388,7 @@ impl SemanticResources {
         if !valid_digest(digest) {
             return Err("Invalid semantic resource identity.".into());
         }
+        ensure_no_pending_cleanup(&self.store, digest)?;
         let manifest =
             resources::inspect_manifest(&self.store.join("versions").join(digest), digest)?;
         self.activate(
@@ -365,6 +430,12 @@ impl SemanticResources {
             .lock()
             .map_err(|_| "Semantic resource state lock was poisoned.")?;
         let mut registry = read_registry(&self.store)?;
+        if registry
+            .pending_cleanup
+            .contains_key(&selection.manifest_sha256)
+        {
+            return Err("Semantic resources have pending cleanup; explicitly retry removal before activating them.".into());
+        }
         if registry.revision != expected {
             return Err(
                 "Semantic activation changed while validating the candidate; refresh and retry."
@@ -470,8 +541,39 @@ impl SemanticResources {
         if registry.revision != expected {
             return Err("Semantic activation changed; refresh before removing resources.".into());
         }
-        let target = self.store.join("versions").join(digest);
-        resources::inspect_manifest(&target, digest)?;
+        let versions = self.store.join("versions");
+        checked_directory(&versions)?;
+        let target = versions.join(digest);
+        let existing_cleanup = registry.pending_cleanup.get(digest).cloned();
+        let (cleanup_target, cleanup, pinned) = if let Some(cleanup) = existing_cleanup {
+            (
+                pending_cleanup_target(&versions, digest, &cleanup)?,
+                Some(cleanup),
+                false,
+            )
+        } else {
+            let manifest = resources::inspect_manifest(&target, digest)?;
+            if linked(&fs::symlink_metadata(&target)?)
+                || target.canonicalize()?.parent() != Some(versions.canonicalize()?.as_path())
+            {
+                return Err("Resource removal target is outside managed versions.".into());
+            }
+            check_tree(&target)?;
+            let pinned =
+                reverie_context::inference::runtime_directory()?.is_some_and(|directory| {
+                    target
+                        .canonicalize()
+                        .is_ok_and(|target| directory == target)
+                });
+            let cleanup = (!pinned).then(|| PendingCleanup {
+                directory: format!("removing-{}", uuid::Uuid::new_v4().simple()),
+                version: manifest.version,
+                platform: manifest.platform,
+                architecture: manifest.architecture,
+                bytes: manifest.files.values().map(|file| file.bytes).sum(),
+            });
+            (Some(target), cleanup, pinned)
+        };
         for version in state.versions.values() {
             if let Some(version) = version.upgrade()
                 && version.selection.manifest_sha256 == digest
@@ -488,13 +590,6 @@ impl SemanticResources {
                 }
             }
         }
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|version| version.selection.manifest_sha256 == digest)
-        {
-            state.active = None;
-        }
         let leases = self.store.join("leases");
         checked_directory(&leases)?;
         let exclusive = fs::OpenOptions::new()
@@ -503,17 +598,6 @@ impl SemanticResources {
             .read(true)
             .write(true)
             .open(leases.join(format!("{digest}.lock")))?;
-        exclusive.try_lock().map_err(
-            |_| "Another process or task holds these semantic resources; retry after it closes.",
-        )?;
-        let target = target.canonicalize()?;
-        let versions = self.store.join("versions").canonicalize()?;
-        if target.parent() != Some(versions.as_path()) || linked(&fs::symlink_metadata(&target)?) {
-            return Err("Resource removal target is outside managed versions.".into());
-        }
-        check_tree(&target)?;
-        let pinned = reverie_context::inference::runtime_directory()?
-            .is_some_and(|directory| directory == target);
         if registry
             .current
             .as_ref()
@@ -532,6 +616,11 @@ impl SemanticResources {
         if pinned {
             registry.pending_removal.push(digest.into());
         }
+        if let Some(cleanup) = &cleanup {
+            registry
+                .pending_cleanup
+                .insert(digest.into(), cleanup.clone());
+        }
         registry.revision = registry
             .revision
             .checked_add(1)
@@ -539,22 +628,100 @@ impl SemanticResources {
         if cancelled() {
             return Err("Semantic resource removal cancelled.".into());
         }
-        config::atomic_json(
-            &self.store.join("active.json"),
-            &serde_json::to_value(&registry)?,
-        )?;
-        state.registry = registry;
+        let active = state
+            .active
+            .as_ref()
+            .filter(|version| version.selection.manifest_sha256 == digest);
+        if let Some(version) = active {
+            version._lease.0.unlock()?;
+        }
+        // Keep the selected models alive until the registry commits. The writer
+        // lock prevents another remover from winning while we restore a lease.
+        let update = (|| -> Result<()> {
+            exclusive.try_lock().map_err(
+                |_| "Another process or task holds these semantic resources; retry after it closes.",
+            )?;
+            config::atomic_json(
+                &self.store.join("active.json"),
+                &serde_json::to_value(&registry)?,
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = update {
+            drop(exclusive);
+            if let Some(version) = active {
+                version._lease.0.try_lock_shared()?;
+            }
+            return Err(error);
+        }
+        if active.is_some() {
+            state.active = None;
+        }
+        state.registry = registry.clone();
         drop(state);
-        if !pinned {
-            let trash = versions.join(format!("removing-{}", uuid::Uuid::new_v4().simple()));
-            fs::rename(&target, &trash)?;
-            check_tree(&trash)?;
-            fs::remove_dir_all(&trash)?;
+        if let Some(cleanup) = cleanup {
+            let finish = (|| -> Result<()> {
+                if let Some(target) = cleanup_target {
+                    let trash = versions.join(cleanup.directory);
+                    if target != trash {
+                        fs::rename(&target, &trash)?;
+                    }
+                    check_tree(&trash)?;
+                    fs::remove_dir_all(&trash)?;
+                }
+                registry.pending_cleanup.remove(digest);
+                config::atomic_json(
+                    &self.store.join("active.json"),
+                    &serde_json::to_value(&registry)?,
+                )?;
+                self.state
+                    .lock()
+                    .map_err(|_| "Semantic resource state lock was poisoned.")?
+                    .registry = registry;
+                Ok(())
+            })();
+            if let Err(error) = finish {
+                return Err(format!("Semantic resources were deactivated; cleanup is pending. Explicitly retry removal after resolving the file error: {error}").into());
+            }
         }
         Ok(
             json!({"removed":!pinned,"deactivated":true,"pending_restart":pinned,"semantic":self.inventory()}),
         )
     }
+}
+
+fn pending_cleanup_target(
+    versions: &Path,
+    digest: &str,
+    cleanup: &PendingCleanup,
+) -> Result<Option<PathBuf>> {
+    let original = versions.join(digest);
+    let quarantine = versions.join(&cleanup.directory);
+    let exists = |path: &Path| -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if linked(&metadata) || !metadata.is_dir() => {
+                Err("Managed cleanup target cannot be a link or file; files were preserved.".into())
+            }
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let target =
+        match (exists(&original)?, exists(&quarantine)?) {
+            (true, true) => return Err(
+                "Both original and cleanup directories exist; files were preserved for inspection."
+                    .into(),
+            ),
+            (true, false) => original,
+            (false, true) => quarantine,
+            (false, false) => return Ok(None),
+        };
+    if target.canonicalize()?.parent() != Some(versions.canonicalize()?.as_path()) {
+        return Err("Resource cleanup target is outside managed versions.".into());
+    }
+    check_tree(&target)?;
+    Ok(Some(target))
 }
 
 fn linked(metadata: &fs::Metadata) -> bool {
@@ -628,8 +795,7 @@ mod tests {
         assert!(broken.capture().is_err());
         assert_eq!(fs::read(root.path().join("active.json")).unwrap(), bytes);
     }
-    #[test]
-    fn deactivation_keeps_existing_task_leases_and_cancelled_changes_preserve_the_record() {
+    fn installed_lease_fixture() -> (tempfile::TempDir, String, Selection) {
         let root = tempfile::tempdir().unwrap();
         let fixture = root.path().join("fixture");
         fs::create_dir(&fixture).unwrap();
@@ -677,6 +843,340 @@ mod tests {
             &serde_json::to_value(&registry).unwrap(),
         )
         .unwrap();
+        (root, digest, selection)
+    }
+
+    #[test]
+    fn cancelled_removal_keeps_selected_resources_leased() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (root, digest, selection) = installed_lease_fixture();
+        let manager = SemanticResources::new(root.path().to_owned());
+        drop(manager.capture().unwrap().unwrap());
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let checks = AtomicUsize::new(0);
+        let error = manager
+            .remove(&digest, 0, &|| checks.fetch_add(1, Ordering::SeqCst) > 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert!(root.path().join("versions").join(&digest).is_dir());
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("leases").join(format!("{digest}.lock")))
+            .unwrap();
+        assert!(
+            matches!(exclusive.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "Cancelling removal must retain the selected version's shared resource lease."
+        );
+        assert_eq!(manager.capture().unwrap().unwrap().selection, selection);
+    }
+
+    fn cleanup_fixture() -> (tempfile::TempDir, String, PathBuf) {
+        let (root, digest, _) = installed_lease_fixture();
+        let trash_name = format!("removing-{}", "1".repeat(32));
+        let trash = root.path().join("versions").join(&trash_name);
+        fs::rename(root.path().join("versions").join(&digest), &trash).unwrap();
+        fs::remove_file(trash.join("manifest.json")).unwrap();
+        fs::write(
+            trash.join("remaining.bin"),
+            b"preserve until explicit retry",
+        )
+        .unwrap();
+        let registry = json!({"schema":"reverie.semantic-activation.v1","revision":1,
+        "current":null,"previous":null,"pending_removal":[],"pending_cleanup":{
+            &digest:{"directory":trash_name,"version":"lease-fixture","platform":std::env::consts::OS,
+                "architecture":std::env::consts::ARCH,"bytes":12}
+        }});
+        config::atomic_json(&root.path().join("active.json"), &registry).unwrap();
+        (root, digest, trash)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_records_rename_failure_and_retries_after_restart() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (root, digest, _) = installed_lease_fixture();
+        let target = root.path().join("versions").join(&digest);
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x02000000)
+            .share_mode(3)
+            .open(&target)
+            .unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        assert!(manager.remove(&digest, 0, &|| false).is_err());
+        let record: Value =
+            serde_json::from_slice(&fs::read(root.path().join("active.json")).unwrap()).unwrap();
+        assert_eq!(record["revision"], 1);
+        assert!(record["current"].is_null());
+        assert!(
+            record["pending_cleanup"][&digest].is_object(),
+            "A committed removal must retain an addressable cleanup record."
+        );
+        drop(manager);
+        drop(handle);
+        let restarted = SemanticResources::new(root.path().to_owned());
+        let inventory = restarted.inventory();
+        assert_eq!(inventory["records"][0]["integrity"], "cleanup_pending");
+        assert_eq!(inventory["records"][0]["removal_pending"], true);
+        assert!(
+            target.exists(),
+            "Restart must not delete pending resources."
+        );
+        assert!(restarted.capture().unwrap().is_none());
+        assert_eq!(
+            restarted.remove(&digest, 1, &|| false).unwrap()["removed"],
+            true
+        );
+        assert!(!target.exists());
+        assert_eq!(restarted.revision().unwrap(), 2);
+        assert_eq!(restarted.inventory()["records"], json!([]));
+    }
+
+    #[test]
+    fn cleanup_retries_partial_deletion_without_manifest_only_after_explicit_request() {
+        let (root, digest, trash) = cleanup_fixture();
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        let inventory = manager.inventory();
+        assert_eq!(inventory["status"], "resource_not_installed");
+        assert_eq!(inventory["inventory_errors"], json!([]));
+        assert_eq!(inventory["records"][0]["manifest_sha256"], digest);
+        assert_eq!(inventory["records"][0]["integrity"], "cleanup_pending");
+        assert_eq!(inventory["records"][0]["bytes"], 12);
+        assert!(manager.remove(&digest, 0, &|| false).is_err());
+        assert!(manager.remove(&digest, 1, &|| true).is_err());
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert_eq!(
+            fs::read(trash.join("remaining.bin")).unwrap(),
+            b"preserve until explicit retry"
+        );
+        assert!(
+            manager
+                .select(&digest, Device::Cpu, 6, 1, &|| false)
+                .unwrap_err()
+                .to_string()
+                .contains("pending cleanup")
+        );
+        assert!(
+            manager
+                .install(&trash, &digest, Device::Cpu, 6, 1, &|| false)
+                .unwrap_err()
+                .to_string()
+                .contains("pending cleanup")
+        );
+        let result = manager.remove(&digest, 1, &|| false).unwrap();
+        assert_eq!(result["removed"], true);
+        assert!(!trash.exists());
+        assert_eq!(manager.revision().unwrap(), 2);
+        assert_eq!(manager.inventory()["records"], json!([]));
+    }
+
+    #[test]
+    fn cleanup_retry_keeps_record_and_files_when_another_owner_holds_the_lease() {
+        let (root, digest, trash) = cleanup_fixture();
+        let leases = root.path().join("leases");
+        fs::create_dir_all(&leases).unwrap();
+        let owner = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(leases.join(format!("{digest}.lock")))
+            .unwrap();
+        owner.try_lock_shared().unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let error = manager.remove(&digest, 1, &|| false).unwrap_err();
+        assert!(error.to_string().contains("Another process or task"));
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert!(trash.join("remaining.bin").exists());
+        drop(owner);
+        assert_eq!(
+            manager.remove(&digest, 1, &|| false).unwrap()["removed"],
+            true
+        );
+    }
+
+    #[test]
+    fn cleanup_reconciles_already_deleted_files_only_on_explicit_retry() {
+        let (root, digest, trash) = cleanup_fixture();
+        fs::remove_dir_all(&trash).unwrap();
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        assert_eq!(
+            manager.inventory()["records"][0]["integrity"],
+            "cleanup_pending"
+        );
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert_eq!(
+            manager.remove(&digest, 1, &|| false).unwrap()["removed"],
+            true
+        );
+        assert_eq!(manager.revision().unwrap(), 2);
+        assert_eq!(manager.inventory()["records"], json!([]));
+    }
+
+    #[test]
+    fn cleanup_refuses_ambiguous_directories_and_preserves_unmapped_quarantine() {
+        let (root, digest, trash) = cleanup_fixture();
+        let target = root.path().join("versions").join(&digest);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("unrelated.bin"), b"do not adopt").unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        assert!(
+            manager
+                .remove(&digest, 1, &|| false)
+                .unwrap_err()
+                .to_string()
+                .contains("Both")
+        );
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert!(trash.join("remaining.bin").exists());
+        assert!(target.join("unrelated.bin").exists());
+        let untracked = root
+            .path()
+            .join("versions")
+            .join(format!("removing-{}", "2".repeat(32)));
+        fs::create_dir(&untracked).unwrap();
+        let inventory = manager.inventory();
+        assert!(
+            inventory["inventory_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error.as_str().unwrap().contains("Unrecognized"))
+        );
+        assert!(untracked.exists());
+    }
+
+    #[test]
+    fn cleanup_rejects_traversal_in_persisted_mapping_without_touching_files() {
+        let (root, digest, trash) = cleanup_fixture();
+        let record_path = root.path().join("active.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record["pending_cleanup"][&digest]["directory"] = json!("../../outside");
+        config::atomic_json(&record_path, &record).unwrap();
+        let before = fs::read(&record_path).unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        assert_eq!(manager.inventory()["status"], "error");
+        assert!(manager.remove(&digest, 1, &|| false).is_err());
+        assert_eq!(fs::read(&record_path).unwrap(), before);
+        assert!(trash.join("remaining.bin").exists());
+    }
+
+    #[test]
+    fn cleanup_retry_preserves_link_targets_and_the_pending_record() {
+        let (root, digest, trash) = cleanup_fixture();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside managed versions").unwrap();
+        let link = trash.join("linked-child");
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let manager = SemanticResources::new(root.path().to_owned());
+        assert!(
+            manager
+                .remove(&digest, 1, &|| false)
+                .unwrap_err()
+                .to_string()
+                .contains("link")
+        );
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert_eq!(
+            fs::read(outside.join("sentinel")).unwrap(),
+            b"outside managed versions"
+        );
+        assert!(trash.join("remaining.bin").exists());
+    }
+
+    #[test]
+    fn cleanup_success_advances_ordinary_removal_revision_once() {
+        let (root, digest, _) = installed_lease_fixture();
+        let manager = SemanticResources::new(root.path().to_owned());
+        assert_eq!(
+            manager.remove(&digest, 0, &|| false).unwrap()["removed"],
+            true
+        );
+        let record: Value =
+            serde_json::from_slice(&fs::read(root.path().join("active.json")).unwrap()).unwrap();
+        assert_eq!(record["revision"], 1);
+        assert!(record.get("pending_cleanup").is_none());
+        assert_eq!(manager.inventory()["records"], json!([]));
+    }
+
+    #[test]
+    fn contested_removal_keeps_selected_resources_leased() {
+        let (root, digest, selection) = installed_lease_fixture();
+        let manager = SemanticResources::new(root.path().to_owned());
+        drop(manager.capture().unwrap().unwrap());
+        let other_owner = ModelVersion::new(root.path(), selection.clone()).unwrap();
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let error = manager.remove(&digest, 0, &|| false).unwrap_err();
+        assert!(error.to_string().contains("Another process or task"));
+        drop(other_owner);
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert!(root.path().join("versions").join(&digest).is_dir());
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("leases").join(format!("{digest}.lock")))
+            .unwrap();
+        assert!(
+            matches!(exclusive.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "Rejected removal must retain the selected version's own shared lease."
+        );
+        assert_eq!(manager.capture().unwrap().unwrap().selection, selection);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_removal_record_write_keeps_selected_resources_leased() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (root, digest, selection) = installed_lease_fixture();
+        let manager = SemanticResources::new(root.path().to_owned());
+        drop(manager.capture().unwrap().unwrap());
+        let before = fs::read(root.path().join("active.json")).unwrap();
+        let record = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(root.path().join("active.json"))
+            .unwrap();
+        assert!(manager.remove(&digest, 0, &|| false).is_err());
+        drop(record);
+        assert_eq!(fs::read(root.path().join("active.json")).unwrap(), before);
+        assert!(root.path().join("versions").join(&digest).is_dir());
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("leases").join(format!("{digest}.lock")))
+            .unwrap();
+        assert!(
+            matches!(exclusive.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "A failed removal record write must retain the selected resource lease."
+        );
+        assert_eq!(manager.capture().unwrap().unwrap().selection, selection);
+    }
+
+    #[test]
+    fn deactivation_keeps_existing_task_leases_and_cancelled_changes_preserve_the_record() {
+        let (root, digest, selection) = installed_lease_fixture();
         let manager = SemanticResources::new(root.path().to_owned());
         let task = manager.capture().unwrap().unwrap();
         let other_owner = ModelVersion::new(root.path(), selection.clone()).unwrap();

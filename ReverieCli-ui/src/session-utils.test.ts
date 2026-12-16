@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { groupTranscriptMessages, inlineStaticTurnMessages, messageReasoningText, previousTurnBoundary, resolveToolResultNames, reuseSessionMessages, refreshSessionWindow, sessionIsEmpty, toolCallNames, toolCallRecords, visibleSessionMessages } from "./session-utils";
 import type { LiveTurn, SessionState } from "./types";
+import nativeMcpAppTool from "./fixtures/native-c04-mcp-app-tool.json";
 
 describe("inline static turns", () => {
   const turn: LiveTurn = { userText: "Show the supplied data", assistantText: "Answer", reasoningText: "Native thought", events: [], error: "",
@@ -119,6 +120,70 @@ describe("session interaction helpers", () => {
     ] });
     expect(rows[1]).toMatchObject({ message: { content: "Inspect first", tool_calls: [] } });
   });
+  it("restores Thinking Tool lifecycle failures from native JSON without merging them into provider reasoning", () => {
+    const rows = groupTranscriptMessages([
+      { role: "user", content: "Inspect the public evidence" },
+      { role: "assistant", content: "Provisional text", reasoning_content: "Native trace", tool_calls: [
+        { id: "think-native", function: { name: "deep_think", arguments: '{"thought":"Public evidence"}' } },
+      ] },
+      { role: "tool", tool_call_id: "think-native", content: JSON.stringify({ success: false, output: "", error: "No reasoning was supplied." }) },
+    ]);
+    expect(rows[1]).toMatchObject({ kind: "message", message: { content: null, reasoning_content: "Native trace", tool_calls: [] } });
+    expect(rows[2]).toMatchObject({ kind: "activity", events: [{
+      tool_call_id: "think-native", arguments: '{"thought":"Public evidence"}', success: false, status: "error", error: "No reasoning was supplied.",
+    }] });
+    expect(JSON.stringify(rows)).not.toContain("Provisional text");
+  });
+
+  it("does not turn a successful Thinking Tool confirmation into public reasoning or a final answer", () => {
+    const rows = groupTranscriptMessages([
+      { role: "assistant", content: null, tool_calls: [{ id: "think-ok", function: { name: "think", arguments: '{"thought":"Public analysis"}' } }] },
+      { role: "tool", tool_call_id: "think-ok", content: JSON.stringify({ success: true, output: "Thought recorded. Now act on it -- call a real tool or answer the user.", data: { tag: "think_tool", thought: "Public analysis" } }) },
+    ]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "activity", events: [{ tool_name: "think", success: true, status: "success", arguments: '{"thought":"Public analysis"}' }] });
+  });
+
+  it("restores a result-only Thinking Tool page from its typed public summary data", () => {
+    const rows = groupTranscriptMessages([
+      { role: "tool", tool_call_id: "paged-think", name: "deep_think", content: JSON.stringify({ success: true, output: "Thought recorded. Now act on it: Read the file", data: { tag: "think_tool", thought: "Paged public evidence", topic: "Page boundary", next_step: "Read the file", characters: 21 } }) },
+    ]);
+    expect(rows).toMatchObject([{ kind: "activity", events: [{ tool_name: "deep_think", tool_call_id: "paged-think", success: true, arguments: { thought: "Paged public evidence", topic: "Page boundary", next_step: "Read the file" } }] }]);
+  });
+
+  it("keeps one Thinking Tool call when a saved lifecycle is repeated", () => {
+    const call = { role: "assistant", content: null, tool_calls: [{ id: "replayed-think", function: { name: "deep_think", arguments: '{"thought":"Only once"}' } }] };
+    const result = { role: "tool", tool_call_id: "replayed-think", content: JSON.stringify({ success: true, output: "Thought recorded." }) };
+    const rows = groupTranscriptMessages([call, result, call, result]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "activity", events: [{ tool_call_id: "replayed-think", success: true }] });
+    if (rows[0].kind === "activity") expect(rows[0].events).toHaveLength(1);
+  });
+
+  it("does not merge Thinking Tool calls from separate user turns even when IDs and arguments repeat", () => {
+    const call = { role: "assistant", content: null, tool_calls: [{ id: "reused-id", function: { name: "deep_think", arguments: '{"thought":"Same public evidence"}' } }] };
+    const result = { role: "tool", tool_call_id: "reused-id", content: JSON.stringify({ success: true, output: "Thought recorded." }) };
+    const rows = groupTranscriptMessages([{ role: "user", content: "First turn" }, call, result, { role: "user", content: "Second turn" }, call, result]);
+    const activities = rows.filter(row => row.kind === "activity");
+    expect(activities).toHaveLength(2);
+    expect(activities.every(row => row.events.length === 1 && row.events[0].success === true)).toBe(true);
+  });
+
+  it("keeps separate ID-less Thinking Tool calls instead of deduplicating their text", () => {
+    const call = { role: "assistant", content: null, tool_calls: [{ function: { name: "deep_think", arguments: '{"thought":"Same text"}' } }] };
+    const rows = groupTranscriptMessages([call, call]);
+    expect(rows[0]).toMatchObject({ kind: "activity", events: [{ tool_name: "deep_think" }, { tool_name: "deep_think" }] });
+    if (rows[0].kind === "activity") expect(rows[0].events).toHaveLength(2);
+  });
+
+  it("restores an unnamed Thinking Tool result by its native data tag without reclassifying other tools", () => {
+    const content = JSON.stringify({ success: true, output: "Thought recorded.", data: { tag: "think_tool", thought: "Tagged public evidence", topic: "", next_step: "" } });
+    const rows = groupTranscriptMessages([{ role: "tool", tool_call_id: "tagged", content }]);
+    expect(rows[0]).toMatchObject({ kind: "activity", events: [{ tool_name: "deep_think", arguments: { thought: "Tagged public evidence", topic: "", next_step: "" } }] });
+    const ordinary = groupTranscriptMessages([{ role: "tool", tool_call_id: "read", name: "read_file", content }]);
+    expect(ordinary[0]).toMatchObject({ kind: "activity", events: [{ tool_name: "read_file" }] });
+  });
+
   it("does not treat hidden workspace memory as a visible conversation", () => {
     const messages = [{ role: "system", content: "memory" }];
     expect(visibleSessionMessages(messages)).toEqual([]);
@@ -181,6 +246,30 @@ describe("session interaction helpers", () => {
 // never carries it. A render_view FAILURE must stay an ordinary activity row so
 // errors remain visible and nothing fabricates a view.
 describe("view timeline reconstruction", () => {
+  it("restores the exact native MCP App JSON handle after the live turn becomes history", () => {
+    const rows = groupTranscriptMessages([nativeMcpAppTool.message], nativeMcpAppTool.session_id);
+    const view = JSON.parse(nativeMcpAppTool.message.content).data.view;
+    expect(rows).toEqual([expect.objectContaining({ kind: "view", view: expect.objectContaining({
+      sessionId: nativeMcpAppTool.session_id, viewId: view.view_id, revision: view.revision,
+      title: view.title, summary: view.summary, schemaVersion: view.schema_version,
+    }) })]);
+    expect(JSON.stringify(rows)).not.toContain("structuredContent");
+  });
+
+  it("does not restore native MCP handles from failed, malformed or other-session results", () => {
+    const content = JSON.parse(nativeMcpAppTool.message.content);
+    for (const invalid of [
+      { ...content, success: false },
+      { ...content, data: { ...content.data, view: { ...content.data.view, revision: 0 } } },
+      { ...content, data: { ...content.data, view: { ...content.data.view, session_id: "another-session" } } },
+    ]) {
+      const rows = groupTranscriptMessages([{ ...nativeMcpAppTool.message, content: JSON.stringify(invalid) }], nativeMcpAppTool.session_id);
+      expect(rows.some(row => row.kind === "view")).toBe(false);
+    }
+    const ordinary = groupTranscriptMessages([{ ...nativeMcpAppTool.message, name: "read_file" }], nativeMcpAppTool.session_id);
+    expect(ordinary.some(row => row.kind === "view")).toBe(false);
+  });
+
   it("restores a registered MCP App handle while keeping plain MCP text as activity", () => {
     const rows = groupTranscriptMessages([
       { role: "assistant", content: "", tool_calls: [{ id: "mcp-1", function: { name: "mcp_official_get_time" } }] },

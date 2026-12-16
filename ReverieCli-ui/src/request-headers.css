@@ -1,0 +1,12 @@
+.request-headers-editor { min-width: 0; display: flex; flex-direction: column; gap: 9px; margin: 14px 0 0; padding: 0; border: 0; }
+.request-headers-editor legend { margin-bottom: 9px; font-weight: 600; }
+.request-headers-editor label { min-width: 0; display: flex; flex-direction: column; gap: 5px; color: var(--muted); }
+.request-headers-editor input, .request-headers-editor select { min-width: 0; width: 100%; min-height: 30px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--text); font: inherit; }
+.request-headers-editor p { margin: 0; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.request-headers-editor [role="alert"] { color: var(--red); }
+.request-headers-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.request-headers-row > button { min-width: 30px; min-height: 30px; padding: 6px; }
+.request-headers-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.request-headers-editor .request-headers-reveal { flex-direction: row; align-items: center; }
+.request-headers-editor .request-headers-reveal input { width: auto; min-height: 0; }
+.form-modal .request-headers-editor { margin: 0 15px 14px; }

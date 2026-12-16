@@ -52,3 +52,34 @@ it("restores a question draft after navigating away and remounting", async () =>
   await waitFor(() => expect(drafts.has(question.question_id)).toBe(false));
   expect(resolve).toHaveBeenCalledWith("retained\n😀",false);
 });
+
+it("sends an original trusted option ID only after explicitly selecting and submitting it", async () => {
+  const resolve=vi.fn().mockResolvedValue(undefined);
+  const trusted={...question,option_ids:["accept-id","decline-id","cancel-id"]};
+  render(<UserQuestionPanel question={trusted} resolve={resolve} drafts={new Map([["q1",{selected:[0],custom:false,text:""}]])}/>);
+  expect((screen.getByRole('button',{name:'提交回答'}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText('2. B'));
+  expect(resolve).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'提交回答'}));
+  await waitFor(()=>expect(resolve).toHaveBeenCalledWith('B',false,'decline-id'));
+});
+
+it("never attaches a trusted option ID to matching custom text or cancellation", async () => {
+  const resolve=vi.fn().mockResolvedValue(undefined);
+  render(<UserQuestionPanel question={{...question,option_ids:['accept-id','decline-id','cancel-id']}} resolve={resolve}/>);
+  fireEvent.click(screen.getByLabelText('1. A'));
+  fireEvent.click(screen.getByLabelText('4. 自定义回答'));
+  fireEvent.change(screen.getByRole('textbox'),{target:{value:'A'}});
+  fireEvent.click(screen.getByRole('button',{name:'提交回答'}));
+  await waitFor(()=>expect(resolve).toHaveBeenCalledWith('A',false));
+  fireEvent.click(screen.getByRole('button',{name:'取消询问'}));
+  await waitFor(()=>expect(resolve).toHaveBeenLastCalledWith(undefined,true));
+});
+
+it('shows the exact trusted confirmation details before allowing any answer',()=>{
+  const reason='Exact proposal revision 7\nReview the preserved source and requested change.';
+  render(<UserQuestionPanel question={{...question,reason,option_ids:['apply','decline','cancel']}} resolve={vi.fn()}/>);
+  const details=screen.getByText('确认详情').closest('details')!;
+  expect(details.open).toBe(true);expect(details.querySelector('pre')?.textContent).toBe(reason);
+  expect((screen.getByRole('button',{name:'提交回答'}) as HTMLButtonElement).disabled).toBe(true);
+});

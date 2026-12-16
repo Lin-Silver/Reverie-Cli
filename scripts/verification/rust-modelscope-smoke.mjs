@@ -65,7 +65,20 @@ async function closeBridge() {
 
 const projectName = project => project.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g,'_')
   .replace(/_+/g,'_').replace(/\s+/g,' ').replace(/^[ ._]+|[ ._]+$/g,'').slice(0,120);
-const projectData = (app,project) => path.join(app,'.reverie/projects',projectName(project));
+const projectAllocations = new Map();
+function projectData(app,project) {
+  if(!projectAllocations.has(app)) projectAllocations.set(app,new Map());
+  const allocations=projectAllocations.get(app);
+  if(!allocations.has(project)) {
+    let name=projectName(project);
+    if([...allocations.values()].includes(name)) {
+      const identity=createHash('sha1').update(project.replaceAll('\\','/').replace(/\/+$/,'').toLowerCase()).digest('hex').slice(0,16);
+      name=name.slice(0,102)+'--'+identity;
+    }
+    allocations.set(project,name);
+  }
+  return path.join(app,'.reverie/projects',allocations.get(project));
+}
 const database = (base,readOnly=false) => new DatabaseSync(path.toNamespacedPath(path.join(base,'conversations.sqlite3')),{readOnly});
 const jsonFile = (file,value) => {fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(value,null,2)+'\r\n');};
 function legacySession(base,id,metadata={}) {
@@ -75,7 +88,7 @@ function legacySession(base,id,metadata={}) {
   return {file,bytes:fs.readFileSync(file)};
 }
 function owner(base,project) {
-  jsonFile(path.join(base,'project_metadata.json'),{schema:'reverie.project_storage.v4',project_path:project,project_data_name:projectName(project)});
+  jsonFile(path.join(base,'project_metadata.json'),{schema:'reverie.project_storage.v4',project_path:project,project_data_name:path.basename(base)});
 }
 function seedConfig(app,split,model='manual-before',target) {
   const main=target||path.join(app,'.reverie/config.json');
@@ -128,6 +141,8 @@ async function freezeSmoke(split) {
   const projects=['a','b','c'].map(name=>path.join(home,name));
   for(const project of projects) fs.mkdirSync(project,{recursive:true});
   const [a,b,c]=projects, [dataA,dataB,dataC]=projects.map(project=>projectData(app,project));
+  assert.equal(new Set([dataA,dataB,dataC]).size,3,'Freeze fixtures must use distinct project storage directories');
+  owner(dataA,a);
   const aio=path.join(app,'.reverie/aio'), main=seedConfig(app,split);
   const sources=[];
   for(const id of ['active','archived','current','deleted','existing-null','existing-invalid']) {
@@ -203,7 +218,7 @@ async function freezeSmoke(split) {
   const workspaceData=projectData(workspaceApp,workspaceA), otherData=projectData(workspaceApp,workspaceB);
   const globalConfig=seedConfig(workspaceApp,split,'global-before');
   const workspaceConfig=seedConfig(workspaceApp,split,'workspace-before',path.join(workspaceData,'config.json'));
-  legacySession(workspaceData,'workspace-old');legacySession(otherData,'global-old');owner(otherData,workspaceB);
+  legacySession(workspaceData,'workspace-old');owner(workspaceData,workspaceA);legacySession(otherData,'global-old');owner(otherData,workspaceB);
   const workspaceAio=path.join(workspaceApp,'.reverie/aio');legacySession(workspaceAio,'global-aio');
   const originalGlobal=fs.readFileSync(globalConfig);
   request=await openFixture(workspaceA,workspaceApp);
@@ -219,9 +234,10 @@ async function freezeSmoke(split) {
   const failureHome=path.join(root,'failure-'+layout), failureApp=path.join(failureHome,'app');
   const failureA=path.join(failureHome,'a'), failureB=path.join(failureHome,'b');
   fs.mkdirSync(failureA,{recursive:true});fs.mkdirSync(failureB,{recursive:true});
-  const failureDataA=projectData(failureApp,failureA), failureDataB=projectData(failureApp,failureB);
+  // A colliding digest directory sorts before the legacy directory blocked below.
+  const failureDataB=projectData(failureApp,failureB), failureDataA=projectData(failureApp,failureA);
   const failureConfig=seedConfig(failureApp,split);
-  legacySession(failureDataA,'before-failure');legacySession(failureDataB,'retry-import');owner(failureDataB,failureB);
+  legacySession(failureDataA,'before-failure');owner(failureDataA,failureA);legacySession(failureDataB,'retry-import');owner(failureDataB,failureB);
   const failureAio=path.join(failureApp,'.reverie/aio');legacySession(failureAio,'retry-aio');
   request=await openFixture(failureA,failureApp);
   const originalDefaults=fs.readFileSync(failureConfig);

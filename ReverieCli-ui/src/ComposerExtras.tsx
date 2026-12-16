@@ -17,6 +17,7 @@ export interface InputControls {
   mentionError?: string;
   projectRoot: string;
   sessionId: string;
+  assistantId?: 'aio';
   behavior: "queue" | "steer";
   setBehavior: (value: "queue" | "steer") => void;
   streaming: boolean;

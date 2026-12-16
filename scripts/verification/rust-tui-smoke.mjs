@@ -14,6 +14,8 @@ const require = createRequire(import.meta.url);
 const pty = require(path.resolve('ReverieCli-ui/node_modules/node-pty'));
 const {Terminal} = require(path.resolve('ReverieCli-ui/node_modules/@xterm/headless'));
 const display = new Terminal({allowProposedApi: true, cols: 84, rows: 26, scrollback: 1000});
+const conptyResources = () => Object.fromEntries(['MessagePort', 'PipeWrap'].map(name => [name, process.getActiveResourcesInfo().filter(value => value === name).length]));
+const conptyBaseline = conptyResources();
 function screenText() {
   const buffer = display.buffer.active;
   return Array.from({length: buffer.length}, (_, index) => buffer.getLine(index).translateToString(true)).join('\n');
@@ -164,7 +166,7 @@ function openTerminal(sessionId) {
   cursorRepliesEnabled = true;
   const args = ['--project', project, '--no-index'];
   if (sessionId) args.push('--session', sessionId);
-  terminal = pty.spawn(executable, args, {name: 'xterm-256color', cols: display.cols, rows: display.rows, cwd: project, env: environment});
+  terminal = pty.spawn(executable, args, {name: 'xterm-256color', cols: display.cols, rows: display.rows, cwd: project, env: environment, useConptyDll: process.platform === 'win32'});
   terminal.onData(bytes => {output += bytes; display.write(bytes);});
   terminal.onExit(value => {terminalExit = value;});
 }
@@ -199,7 +201,7 @@ try {
   await bridge.request('shutdown');
   markPhase('SDK shutdown');
   assert.equal((await bridge.closed).code, 0);
-  database = new DatabaseSync(path.join(state.workspace.project_data_dir, 'conversations.sqlite3'), {readOnly: true});
+  database = new DatabaseSync(path.toNamespacedPath(path.join(state.workspace.project_data_dir, 'conversations.sqlite3')), {readOnly: true});
   const messageRows = () => database.prepare('SELECT payload FROM messages ORDER BY rowid').all().map(row => JSON.parse(row.payload));
   const completedCount = () => database.prepare("SELECT count(*) AS count FROM task_runs WHERE state='completed'").get().count;
   markPhase('opening pseudoterminal');
@@ -297,9 +299,9 @@ try {
   await wait(() => completedCount() === 4, 'native terminal command completion');
   checks.push('Actual command output reaches terminal scrollback before completion');
   terminal.write('/model\r');
-  await wait(() => screenText().includes('Choose model'), 'model panel');
+  await wait(() => viewportText().includes('Choose model'), 'model panel');
   terminal.write('\x1b');
-  await delay(100);
+  await wait(() => !viewportText().includes('Choose model'), 'model panel cancellation');
   terminal.write('/permission strict\r');
   await wait(() => JSON.parse(database.prepare('SELECT metadata FROM conversations WHERE deleted=0 ORDER BY updated_at DESC LIMIT 1').get().metadata).runtime_config.settings.security.permission_mode === 'strict', 'strict mode change');
   terminal.write('WRITE\r');
@@ -614,8 +616,7 @@ try {
   await closed;
 }
 markPhase('terminal, database and server closed');
+await wait(() => {const current=conptyResources();return Object.keys(conptyBaseline).every(name=>current[name]<=conptyBaseline[name]);}, 'ConPTY MessagePort/PipeWrap returned to baseline');
+report.resources = {baseline: conptyBaseline, after: conptyResources()};
 fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify({passed: true, checks: checks.length, report: path.join(root, 'report.json')}));
-// Unix node-pty releases its native wait thread through the Node event loop.
-// The Windows ConPTY reader worker can remain alive after the verified exit.
-if (process.platform === 'win32') process.exit(0);

@@ -109,7 +109,7 @@ export function isSelectedModel(source: ModelSource, model: ModelRecord): boolea
 }
 
 export function modelReasoningForPicker(source: ModelSource, model: ModelRecord): ModelRecord['reasoning'] {
-  if (isSelectedModel(source, model) && source.selected_reasoning.options.length) return source.selected_reasoning;
+  if (isSelectedModel(source, model) && source.selected_reasoning?.options.length) return source.selected_reasoning;
   const values = source.config?.values;
   const preferred = model.reasoning.control === "toggle" && typeof values?.enable_thinking === "boolean"
     ? String(values.enable_thinking)

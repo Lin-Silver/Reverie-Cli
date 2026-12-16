@@ -1,4 +1,4 @@
-import { Children, isValidElement, memo, createContext, useContext, useMemo, type ReactNode } from "react";
+import { Children, isValidElement, memo, createContext, useContext, useMemo, useRef, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parseFileLink } from "./file-links";
@@ -6,10 +6,15 @@ import { parseAnswerBlock, answerExternalUrl } from "./answer-blocks";
 import { AnswerExternalLink, AnswerImage, RichAnswer } from "./RichAnswer";
 import { useI18n } from "./i18n";
 import "./answer-markdown.css";
+import { AnswerCodeBlock } from "./AnswerCodeBlock";
+import { remarkCommandBlocks } from "./markdown-command-blocks";
+import { sameCommandOwner, type MarkdownCommandOwner } from "./markdown-command";
 
 const isFile = (href: string) => !/^[a-z][a-z\d+.-]*:/i.test(href) || /^(?:file:\/\/|[a-z]:[\\/])/i.test(href);
 
 const AnswerStreamingContext = createContext(false);
+const AnswerCommandOwnerContext = createContext<MarkdownCommandOwner | undefined>(undefined);
+const AnswerCommandsContext = createContext(false);
 const MarkdownDocument = memo(ReactMarkdown);
 type MarkdownNode = { type: string; value?: string; children?: MarkdownNode[] };
 function remarkVisibleLineBreaks() {
@@ -24,7 +29,7 @@ function remarkVisibleLineBreaks() {
     });
   };
 }
-const markdownPlugins = [remarkGfm, remarkVisibleLineBreaks];
+const markdownPlugins = [remarkGfm, remarkCommandBlocks, remarkVisibleLineBreaks];
 const transformAnswerUrl = (value: string) => isFile(value) ? value : defaultUrlTransform(value);
 
 const components: Components = {
@@ -40,11 +45,16 @@ const components: Components = {
         return <div className="answer-table-scroll" role="region" aria-label={t("表格")} tabIndex={0}><table>{tableChildren}</table></div>;
       },
       th: ({ children: heading, ...props }) => <th style={props.style} scope="col">{heading}</th>,
+      code: ({ children, className }) => <code className={className}>{children}</code>,
       pre: function AnswerPre({ children: codeChildren }) {
         const streaming = useContext(AnswerStreamingContext);
+        const owner = useContext(AnswerCommandOwnerContext);
+        const commands = useContext(AnswerCommandsContext);
+        const lastOwner = useRef(owner);
+        if (owner && (!lastOwner.current || !sameCommandOwner(lastOwner.current, owner))) lastOwner.current = owner;
         const { t } = useI18n();
         const elements = Children.toArray(codeChildren);
-        const code = elements.length === 1 && isValidElement<{ className?: string; children?: ReactNode }>(elements[0]) ? elements[0] : null;
+        const code = elements.length === 1 && isValidElement<{ className?: string; children?: ReactNode; "data-command-body"?: string; "data-command-complete"?: boolean }>(elements[0]) ? elements[0] : null;
         const raw = code?.props.className === "language-reverie-ui" && typeof code.props.children === "string" ? code.props.children : null;
         const block = useMemo(() => raw === null ? null : parseAnswerBlock(raw), [raw]);
         if (raw !== null) {
@@ -52,12 +62,15 @@ const components: Components = {
           if (streaming) return <p className="answer-block-pending" role="status">{t("正在整理内容…")}</p>;
           return <div className="answer-block-fallback"><p>{t("此内容暂时无法排版，原始内容已保留。")}</p><pre>{codeChildren}</pre></div>;
         }
-        return <pre>{codeChildren}</pre>;
+        const body = code?.props["data-command-body"];
+        if (typeof body !== "string") return <pre>{codeChildren}</pre>;
+        const label = code?.props.className?.replace(/^language-/, "") || "";
+        return <AnswerCodeBlock key={JSON.stringify([lastOwner.current, body])} body={body} label={label} complete={code?.props["data-command-complete"] === true} owner={owner} commands={commands}>{codeChildren}</AnswerCodeBlock>;
       },
 };
 
-export const AnswerMarkdown = memo(function AnswerMarkdown({ children, streaming = false }: { children: string; streaming?: boolean }) {
-  return <AnswerStreamingContext.Provider value={streaming}><div className="markdown answer-markdown"><MarkdownDocument remarkPlugins={markdownPlugins}
+export const AnswerMarkdown = memo(function AnswerMarkdown({ children, streaming = false, commandOwner, commands = Boolean(commandOwner) }: { children: string; streaming?: boolean; commandOwner?: MarkdownCommandOwner; commands?: boolean }) {
+  return <AnswerStreamingContext.Provider value={streaming}><AnswerCommandOwnerContext.Provider value={commandOwner}><AnswerCommandsContext.Provider value={commands}><div className="markdown answer-markdown"><MarkdownDocument remarkPlugins={markdownPlugins}
     urlTransform={transformAnswerUrl}
-    components={components}>{children}</MarkdownDocument></div></AnswerStreamingContext.Provider>;
+    components={components}>{children}</MarkdownDocument></div></AnswerCommandsContext.Provider></AnswerCommandOwnerContext.Provider></AnswerStreamingContext.Provider>;
 });

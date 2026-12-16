@@ -24,6 +24,23 @@ pub(crate) struct ContextControl {
     completed: AtomicUsize,
     total: AtomicUsize,
 }
+
+impl ContextControl {
+    pub(crate) fn is_owned_action(&self, root: &std::path::Path, actions: &[&str]) -> bool {
+        self.root == root && actions.contains(&self.action.as_str())
+    }
+
+    pub(crate) fn new(action: &str, root: PathBuf, cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            action: action.into(),
+            root,
+            phase: Mutex::new("queued".into()),
+            completed: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextPayload {
@@ -40,6 +57,7 @@ struct ContextPayload {
     strategy: Option<String>,
     limit: Option<usize>,
     estimated_tokens: Option<usize>,
+    rebuild_history: Option<bool>,
 }
 pub struct PendingContextJob {
     id: String,
@@ -53,6 +71,12 @@ pub struct PendingContextJob {
     workspace: Value,
     monitor_key: PathBuf,
     monitor_configuration: PathBuf,
+    history_rebuild: Option<HistoryRebuild>,
+}
+struct HistoryRebuild {
+    index: crate::memory::MemoryIndexer,
+    snapshots: Vec<crate::memory::HistorySnapshot>,
+    expected_revision: u64,
 }
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     mutex
@@ -126,6 +150,9 @@ impl KernelHost {
             return Err("Unsupported background Context Engine action.".into());
         }
         let payload: ContextPayload = serde_json::from_value(payload.clone())?;
+        if payload.rebuild_history == Some(true) && action != "indexWorkspace" {
+            return Err("rebuildHistory is only available on explicit workspace indexing.".into());
+        }
         if action == "removeSemanticResources" && payload.confirmed != Some(true) {
             return Err(
                 "Explicit confirmation is required to remove managed semantic resources.".into(),
@@ -189,6 +216,23 @@ impl KernelHost {
         let workspace = kernel.workspace(&config);
         let monitor_key = kernel.project_data_dir.clone();
         let monitor_configuration = kernel.config.path.clone();
+        let history_rebuild = if payload.rebuild_history == Some(true) {
+            if kernel.assistant_mode {
+                return Err("Project history rebuild cannot use assistant conversations.".into());
+            }
+            let index = crate::memory::MemoryIndexer::new(&monitor_key, &root)?;
+            let snapshots = crate::host::history::snapshots(kernel.session_store()?, &index)?;
+            let expected_revision = index.status()?["revision"]
+                .as_u64()
+                .ok_or("History index revision is unavailable.")?;
+            Some(HistoryRebuild {
+                index,
+                snapshots,
+                expected_revision,
+            })
+        } else {
+            None
+        };
         drop(kernel);
         let id = payload
             .operation_id
@@ -222,6 +266,7 @@ impl KernelHost {
             workspace,
             monitor_key,
             monitor_configuration,
+            history_rebuild,
         })
     }
     pub async fn complete_context_job(
@@ -403,10 +448,16 @@ impl PendingContextJob {
                     self.workspace["context_engine"]["semantic"] = self.resources.status();
                     self.workspace["index_ready"] =
                         self.workspace["context_engine"]["ready"].clone();
-                    (
-                        "workspace.indexed",
-                        json!({"result":result,"workspace":self.workspace}),
-                    )
+                    let mut reply = json!({"result":result,"workspace":self.workspace});
+                    if let Some(history) = self.history_rebuild.take() {
+                        self.progress(sink, "history", 0, history.snapshots.len());
+                        reply["history"] = history.index.rebuild(
+                            &history.snapshots,
+                            history.expected_revision,
+                            &cancelled,
+                        )?;
+                    }
+                    ("workspace.indexed", reply)
                 }
             }
             "queryContext" => {

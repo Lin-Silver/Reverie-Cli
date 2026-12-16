@@ -15,21 +15,44 @@ pub mod connectors;
 mod context_jobs;
 mod context_watch;
 pub mod credentials;
+mod custom_providers;
 pub mod host;
 pub mod lsp;
 mod markets;
 pub mod mcp;
+pub mod mcp_apps;
+mod media_actions;
+pub mod media_generation;
+mod media_settings;
+pub mod memory;
 pub mod models;
 mod modelscope;
 mod modes;
+mod named_providers;
+mod nvidia;
+mod opencode;
 mod permissions;
 pub mod plugins;
+mod project_storage;
+#[cfg(test)]
+mod project_storage_tests;
 pub mod provider;
+mod provider_catalog;
+mod recovery;
+mod recovery_actions;
+mod request_identity;
+#[cfg(test)]
+mod schema_context_tests;
 pub mod semantic_resources;
 pub mod session;
 mod session_actions;
+mod session_creation;
 mod skill_actions;
 mod skills;
+pub mod subagents;
+mod support_actions;
+mod tool_schema;
+pub mod views;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -46,6 +69,7 @@ pub struct Kernel {
     view_session: Option<String>,
     workspace_mode: bool,
     assistant_mode: bool,
+    queued_recovery: HashMap<(PathBuf, String), host::recovery::RecoveryRun>,
 }
 
 pub const ACTIONS: &[&str] = &[
@@ -70,7 +94,13 @@ pub const ACTIONS: &[&str] = &[
     "resumePrompt",
     "compactContext",
     "getContextUsage",
+    "getSubagents",
+    "getSubagentRunLog",
+    "getRecovery",
+    "rollbackCheckpoint",
     "stopPrompt",
+    "pausePrompt",
+    "continuePrompt",
     "resolveApproval",
     "resolveUserInput",
     "listTools",
@@ -95,14 +125,13 @@ pub const ACTIONS: &[&str] = &[
     "setMcpEnabled",
     "readMcpResource",
     "getMcpPrompt",
-    "listConnectors",
-    "discoverConnector",
-    "authorizeConnector",
-    "completeConnectorAuthorization",
-    "cancelConnectorAuthorization",
-    "revokeConnector",
-    "setConnectorApiKey",
-    "clearConnectorCredentials",
+    "getLspStatus",
+    "getView",
+    "setViewState",
+    "updateViewModelContext",
+    "callViewTool",
+    "setLspTrust",
+    "setLspEnabled",
     "wstyleCommand",
     "aioState",
     "aioControl",
@@ -117,6 +146,11 @@ pub const ACTIONS: &[&str] = &[
     "aioReply",
     "aioTaskState",
     "aioMemory",
+    "getMemoryManagement",
+    "correctMemory",
+    "deleteMemory",
+    "previewLegacyMemoryImport",
+    "importLegacyMemory",
     "listSkills",
     "refreshSkills",
     "inspectSkill",
@@ -140,9 +174,26 @@ pub const ACTIONS: &[&str] = &[
     "addStandardModel",
     "updateStandardModel",
     "deleteStandardModel",
+    "addCustomProvider",
+    "updateCustomProvider",
+    "deleteCustomProvider",
+    "refreshCustomProviderModels",
+    "selectCustomProviderModel",
+    "getImageModelSources",
+    "refreshImageModelSources",
+    "selectImageModel",
+    "getVideoModelSources",
+    "refreshVideoModelSources",
+    "stopMediaModelRefresh",
+    "selectVideoModel",
+    "setMediaConfig",
+    "migrateMediaConfig",
     "listSettings",
     "setSetting",
     "listSessions",
+    "searchSessions",
+    "listCommands",
+    "resolveComputerImage",
     "createSession",
     "getSession",
     "renameSession",
@@ -168,10 +219,11 @@ impl Kernel {
 
     pub fn with_app_root(project_root: PathBuf, app_root: PathBuf) -> io::Result<Self> {
         let project_root = config::canonical_project(&project_root)?;
-        let project_data_dir = app_root
-            .join(".reverie/projects")
-            .join(config::project_name(&project_root));
+        let project_data_dir =
+            project_storage::resolve(&app_root.join(".reverie/projects"), &project_root)?;
         let config = config::ConfigStore::new(&app_root);
+        media_settings::auto_migrate(&config)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         let semantic = Arc::new(semantic_resources::SemanticResources::new(
             app_root.join(".reverie/resources/semantic"),
         ));
@@ -188,6 +240,7 @@ impl Kernel {
             view_session: None,
             workspace_mode: false,
             assistant_mode: false,
+            queued_recovery: HashMap::new(),
         })
     }
 
@@ -223,8 +276,18 @@ impl Kernel {
         self.session_config(id, models::SelectionUse::Execution)
     }
 
+    pub(crate) fn scoped_effective(&self) -> std::io::Result<Value> {
+        self.config
+            .effective_with_custom(&self.app_root.join(".reverie/profiles"))
+    }
+
+    pub(crate) fn global_effective(&self) -> std::io::Result<Value> {
+        config::ConfigStore::new(&self.app_root)
+            .effective_with_custom(&self.app_root.join(".reverie/profiles"))
+    }
+
     fn session_config(&mut self, id: Option<&str>, purpose: models::SelectionUse) -> Result<Value> {
-        let defaults = self.config.effective()?;
+        let defaults = self.scoped_effective()?;
         let Some(id) = id else {
             return Ok(defaults);
         };
@@ -233,6 +296,68 @@ impl Kernel {
             Some(snapshot) => models::resolve_selection(&defaults, snapshot, purpose),
             None => Ok(defaults),
         }
+    }
+
+    fn select_custom_model(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        context: Option<u64>,
+        reasoning: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        let defaults = self.scoped_effective()?;
+        let mut selected = self.session_config(session_id, models::SelectionUse::Catalog)?;
+        let found = custom_providers::find(&defaults["custom_providers"], provider_id)?;
+        let provider_id = found["id"].as_str().unwrap();
+        let provider = selected["custom_providers"]["providers"]
+            .as_array_mut()
+            .and_then(|rows| rows.iter_mut().find(|row| row["id"] == provider_id))
+            .ok_or("Custom provider is unavailable.")?;
+        custom_providers::views::choose(provider, model_id, context, reasoning)?;
+        let model_id = provider["selected_model_id"].as_str().unwrap().to_owned();
+        selected["active_model_source"] = json!("custom");
+        selected["custom_providers"]["active_provider_id"] = json!(provider_id);
+        let page = session_id
+            .map(|id| self.session_store()?.page(id, None, 1))
+            .transpose()?;
+        let previous = page
+            .as_ref()
+            .and_then(|page| page.metadata.get("runtime_config"))
+            .unwrap_or(&Value::Null);
+        let snapshot = models::capture_with_previous(&selected, previous);
+        let selected = models::resolve(&selected, &snapshot)?;
+        let legacy = self.app_root.join(".reverie/profiles");
+        let scope_snapshot = self.config.custom_snapshot(&legacy)?;
+        if let Some(page) = page {
+            // Explicit selection may enable this shared provider, but session parameters stay local.
+            self.config
+                .custom_update(&scope_snapshot, provider_id, |provider| {
+                    provider["enabled"] = json!(true);
+                    Ok(())
+                })?;
+            self.session_store()?.update_metadata(
+                session_id.unwrap(),
+                Map::from_iter([("runtime_config".into(), snapshot)]),
+                page.revision,
+            )?;
+        } else {
+            session::defaults::freeze_inheriting(
+                &self.app_root,
+                &self.project_data_dir,
+                &self.project_root,
+                self.workspace_mode,
+                &defaults,
+            )?;
+            self.config.custom_select(
+                &scope_snapshot,
+                provider_id,
+                &model_id,
+                context,
+                reasoning,
+            )?;
+        }
+        Ok(selected)
     }
 
     pub fn context_status(&self) -> Value {
@@ -327,17 +452,15 @@ impl Kernel {
         &mut self,
         root: &std::path::Path,
     ) -> Result<Arc<Mutex<reverie_context::ContextEngine>>> {
-        let key = self.context_key_for(root);
+        let key = self.context_key_for(root)?;
         self.shared_context_at(root, &key)
     }
 
-    fn context_key_for(&self, root: &std::path::Path) -> PathBuf {
+    fn context_key_for(&self, root: &std::path::Path) -> io::Result<PathBuf> {
         if root == self.project_root {
-            self.project_data_dir.clone()
+            Ok(self.project_data_dir.clone())
         } else {
-            self.project_data_dir
-                .join("executions")
-                .join(config::project_name(root))
+            project_storage::resolve(&self.project_data_dir.join("executions"), root)
         }
     }
 
@@ -373,44 +496,56 @@ impl Kernel {
         )?;
         let sessions = self.session_store()?.list()?;
         let skills = self.skills_state(self.view_session.clone().as_deref(), false)?;
+        let commands = self.commands_payload(self.view_session.clone().as_deref())?;
         Ok(
-            json!({"protocol_version":1,"core":{"version":VERSION,"interface_version":"1.0","implementation":"rust","release_status":"development"},"workspace":self.workspace(&config),"models":models::sources(&config),"settings":models::settings(&config,&self.config.path,self.workspace_mode),"sessions":sessions,"capabilities":{"actions":ACTIONS},
+            json!({"protocol_version":1,"core":{"version":VERSION,"interface_version":"1.0","implementation":"rust","release_status":"development"},"workspace":self.workspace(&config),"models":models::sources(&config),"settings":self.media_settings_view(&config,self.view_session.as_deref())?,"sessions":sessions,"capabilities":{"actions":ACTIONS},
                 "plugins":plugins::PluginStore::new(&self.app_root)?.state(Some(&self.project_root))?,
                 "skills":skills,
-                "commands":{"available":false,"status":"migration_pending","sections":[],"items":[]},
+                "commands":commands,
                 "recovery":{"available":false,"status":"migration_pending","summary":{"available":false},"operations":[],"checkpoints":[]}}),
         )
     }
 
     fn configure_project(&mut self, root: &str) -> Result<()> {
         let project = config::canonical_project(std::path::Path::new(root))?;
-        if project != self.project_root {
-            self.sessions = None;
-            if !self.assistant_mode {
-                self.view_session = None;
-            }
-            self.project_root = project;
-            self.project_data_dir = self
-                .app_root
-                .join(".reverie/projects")
-                .join(config::project_name(&self.project_root));
-        }
-        let workspace_path = self.project_data_dir.join("config.json");
-        self.workspace_mode = if !self.assistant_mode && workspace_path.exists() {
+        let project_data_dir = if project == self.project_root {
+            self.project_data_dir.clone()
+        } else {
+            project_storage::resolve(&self.app_root.join(".reverie/projects"), &project)?
+        };
+        let workspace_path = project_data_dir.join("config.json");
+        let workspace_mode = if !self.assistant_mode && workspace_path.exists() {
             config::ConfigStore::at(workspace_path.clone()).load()?["use_workspace_config"]
                 .as_bool()
                 .unwrap_or(false)
         } else {
             false
         };
-        self.config = if self.workspace_mode {
+        let config = if workspace_mode {
             config::ConfigStore::at(workspace_path)
         } else {
             config::ConfigStore::new(&self.app_root)
         };
-        let database = self.project_data_dir.join("context/rust-3.0.sqlite3");
-        if !self.contexts.contains_key(&self.project_data_dir) && database.is_file() {
-            self.shared_context()?;
+        media_settings::auto_migrate(&config)?;
+        let database = project_data_dir.join("context/rust-3.0.sqlite3");
+        let context = if !self.contexts.contains_key(&project_data_dir) && database.is_file() {
+            Some(reverie_context::ContextEngine::open(&project, &database)?)
+        } else {
+            None
+        };
+        if project != self.project_root {
+            self.sessions = None;
+            if !self.assistant_mode {
+                self.view_session = None;
+            }
+            self.project_root = project;
+            self.project_data_dir = project_data_dir;
+        }
+        self.workspace_mode = workspace_mode;
+        self.config = config;
+        if let Some(context) = context {
+            self.contexts
+                .insert(self.project_data_dir.clone(), Arc::new(Mutex::new(context)));
         }
         Ok(())
     }
@@ -439,6 +574,18 @@ impl Kernel {
             self.configure_project(root)?;
         }
         match action {
+            "getImageModelSources"
+            | "getVideoModelSources"
+            | "selectImageModel"
+            | "selectVideoModel"
+            | "setMediaConfig"
+            | "migrateMediaConfig" => self.handle_media(action, payload),
+            "getView" | "setViewState" | "updateViewModelContext" => {
+                self.handle_views(action, payload)
+            }
+            "searchSessions" | "listCommands" | "resolveComputerImage" => {
+                self.handle_support(action, payload)
+            }
             "listPlugins" | "refreshPlugins" => Ok((
                 "plugins",
                 json!({"plugins":plugins::PluginStore::new(&self.app_root)?.state(Some(&self.project_root))?}),
@@ -485,14 +632,33 @@ impl Kernel {
                 json!({"context_engine":self.context_status()}),
             )),
             "indexWorkspace" => {
+                let rebuild = payload
+                    .get("rebuildHistory")
+                    .map(|value| value.as_bool().ok_or("rebuildHistory must be boolean."))
+                    .transpose()?
+                    .unwrap_or(false);
+                if rebuild && self.assistant_mode {
+                    return Err(
+                        "Project history rebuild cannot use assistant conversations.".into(),
+                    );
+                }
                 let result = self
                     .context_engine()?
                     .index(payload["force"].as_bool().unwrap_or(false))?;
-                let config = self.config.effective()?;
-                Ok((
-                    "workspace.indexed",
-                    json!({"result":result,"workspace":self.workspace(&config)}),
-                ))
+                let config = self.scoped_effective()?;
+                let mut reply = json!({"result":result,"workspace":self.workspace(&config)});
+                if rebuild {
+                    let index = crate::memory::MemoryIndexer::new(
+                        &self.project_data_dir,
+                        &self.project_root,
+                    )?;
+                    let snapshots = crate::host::history::snapshots(self.session_store()?, &index)?;
+                    let revision = index.status()?["revision"]
+                        .as_u64()
+                        .ok_or("History index revision is unavailable.")?;
+                    reply["history"] = index.rebuild(&snapshots, revision, &|| false)?;
+                }
+                Ok(("workspace.indexed", reply))
             }
             "queryContext" => {
                 let query = string(payload, "query")?;
@@ -521,12 +687,13 @@ impl Kernel {
                 "sessions",
                 json!({"sessions":self.session_store()?.list()?}),
             )),
+            "getRecovery" => self.handle_recovery_read(payload),
             "getContextUsage" => {
                 let selected = payload["sessionId"]
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| self.view_session.clone());
-                let defaults = self.config.effective()?;
+                let defaults = self.scoped_effective()?;
                 let store = self.session_store()?;
                 let id = selected.or(store.selected()?);
                 let usage = if let Some(id) = id {
@@ -541,49 +708,16 @@ impl Kernel {
                         host::describe_context_usage(&store.history(&id)?, &configuration);
                     usage["session_id"] = json!(id);
                     usage["revision"] = json!(page.revision);
+                    usage["compaction_policy"] =
+                        host::describe_compaction_policy(store, &id, &configuration)?;
                     usage
                 } else {
                     Value::Null
                 };
                 Ok(("context.usage", json!({"usage":usage})))
             }
-            "queueConversationRun" => {
-                let configuration = models::without_secrets(
-                    payload
-                        .get("configuration")
-                        .ok_or("Task configuration is required.")?,
-                );
-                models::resolve(&self.config.effective()?, &configuration)?;
-                let execution_root = payload["executionRoot"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.project_root.to_string_lossy().into_owned());
-                let revision = self.session_store()?.register_run(
-                    string(payload, "sessionId")?,
-                    string(payload, "runId")?,
-                    &configuration,
-                    payload["configurationRevision"]
-                        .as_i64()
-                        .ok_or("Configuration revision is required.")?,
-                    &execution_root,
-                    &models::without_secrets(payload.get("request").unwrap_or(&json!({}))),
-                )?;
-                Ok(("conversation.run", json!({"revision":revision})))
-            }
-            "updateConversationRun" => {
-                let result = payload.get("result").map(models::without_secrets);
-                let revision = self.session_store()?.update_run(
-                    string(payload, "sessionId")?,
-                    string(payload, "runId")?,
-                    string(payload, "state")?,
-                    payload["revision"]
-                        .as_i64()
-                        .ok_or("Task revision is required.")?,
-                    payload["executionRoot"].as_str(),
-                    result.as_ref(),
-                )?;
-                Ok(("conversation.run", json!({"revision":revision})))
-            }
+            "queueConversationRun" => self.queue_recovery_run(payload),
+            "updateConversationRun" => self.update_recovery_run(payload),
             "listConversationRuns" => Ok((
                 "conversation.runs",
                 json!({"runs":self.session_store()?.list_runs(string(payload,"sessionId")?,payload["limit"].as_i64().unwrap_or(60))?}),
@@ -593,17 +727,11 @@ impl Kernel {
                 json!({"runs":self.session_store()?.recover_runs(&[])?}),
             )),
             "createSession" => {
-                let defaults = self.config.effective()?;
-                let pins = self.pinned_skills(None)?;
-                let mut snapshot = models::capture(&defaults);
-                snapshot["pinned_skills"] = json!(pins);
-                let metadata = Map::from_iter([
-                    ("runtime_config".into(), snapshot),
-                    ("pinned_skills".into(), json!(pins)),
-                ]);
-                let page = self
-                    .session_store()?
-                    .create(payload["name"].as_str(), metadata)?;
+                let page = self.create_session(
+                    payload["name"].as_str(),
+                    payload["sourceSessionId"].as_str(),
+                    payload.get("configuration"),
+                )?;
                 self.view_session = Some(page.id.clone());
                 let skills = self.skills_state(Some(&page.id), false)?;
                 Ok((
@@ -659,63 +787,22 @@ impl Kernel {
                     json!({"sessions":self.session_store()?.list()?}),
                 ))
             }
-            "deleteSession" | "deleteSessions" => {
-                if payload["confirmed"] != true {
-                    return Err("Deleting sessions requires confirmed=true.".into());
-                }
-                let ids = if action == "deleteSession" {
-                    vec![string(payload, "sessionId")?.to_owned()]
-                } else {
-                    payload["sessionIds"]
-                        .as_array()
-                        .ok_or("sessionIds must be an array.")?
-                        .iter()
-                        .map(|item| {
-                            item.as_str()
-                                .map(str::to_owned)
-                                .ok_or("Session identifier must be text.")
-                        })
-                        .collect::<std::result::Result<Vec<_>, _>>()?
-                };
-                if ids.is_empty() {
-                    return Err("At least one session id is required.".into());
-                }
-                for id in &ids {
-                    self.session_store()?.page(id, None, 1)?;
-                    if id == "aio-mainline" {
-                        return Err("The persistent AiO mainline cannot be deleted.".into());
-                    }
-                }
-                for id in &ids {
-                    self.session_store()?.delete(id)?;
-                }
-                if self
-                    .view_session
-                    .as_ref()
-                    .is_some_and(|id| ids.contains(id))
-                {
-                    self.view_session = None;
-                }
-                Ok((
-                    if action == "deleteSession" {
-                        "session.updated"
-                    } else {
-                        "sessions.deleted"
-                    },
-                    json!({"deleted_session_ids":ids,"session":null,"sessions":self.session_store()?.list()?}),
-                ))
-            }
+            "deleteSession" | "deleteSessions" => self.handle_delete_sessions(
+                action,
+                payload,
+                &tokio_util::sync::CancellationToken::new(),
+            ),
             "getConversationConfig" => {
                 let id = string(payload, "sessionId")?;
                 let mut page = self.session_store()?.page(id, None, 1)?;
-                let defaults = self.config.effective()?;
+                let defaults = self.scoped_effective()?;
                 let mut snapshot = page
                     .metadata
                     .get("runtime_config")
                     .cloned()
                     .unwrap_or_else(|| models::capture(&defaults));
                 if let Some(replacement) = payload.get("configuration") {
-                    models::resolve(&self.config.effective()?, replacement)?;
+                    models::resolve(&self.scoped_effective()?, replacement)?;
                     snapshot = models::without_secrets(replacement);
                     page.revision = self.session_store()?.update_metadata(
                         id,
@@ -731,16 +818,35 @@ impl Kernel {
                         page.revision,
                     )?;
                 }
-                let config = models::resolve(
-                    &self.config.effective()?,
-                    payload.get("executionConfiguration").unwrap_or(&snapshot),
-                )?;
-                let fields = json!({"configuration":snapshot,"revision":page.revision,"error":"","ownership":{"assistant_id":page.metadata.get("assistant_id"),"workspace":page.metadata.get("workspace_path"),"session_id":id},"active_model":models::active_summary(&config),"models":models::sources(&config),"workspace":self.workspace(&config),"settings":models::settings(&config,&self.config.path,self.workspace_mode)});
+                let defaults = self.scoped_effective()?;
+                let selected = payload.get("executionConfiguration").unwrap_or(&snapshot);
+                let inspection = payload.get("executionConfiguration").is_none();
+                let selection_error = if inspection {
+                    models::resolve(&defaults, selected)
+                        .err()
+                        .map(|error| error.to_string())
+                } else {
+                    None
+                };
+                let config = if inspection {
+                    models::resolve_selection(&defaults, selected, models::SelectionUse::State)
+                        .unwrap_or_else(|_| defaults.clone())
+                } else {
+                    models::resolve(&defaults, selected)?
+                };
+                let active_model = if selection_error.is_some() {
+                    Value::Null
+                } else {
+                    models::active_summary(&config)
+                };
+                let mut sources = models::sources(&config);
+                sources["active_model"] = active_model.clone();
+                let fields = json!({"configuration":snapshot,"revision":page.revision,"error":selection_error.unwrap_or_default(),"ownership":{"assistant_id":page.metadata.get("assistant_id"),"workspace":page.metadata.get("workspace_path"),"session_id":id},"active_model":active_model,"models":sources,"workspace":self.workspace(&config),"settings":models::settings(&config,&self.config.path,self.workspace_mode)});
                 Ok(("conversation.config", fields))
             }
             "getWorkspaceConfig" => {
                 self.view_session = None;
-                let config = self.config.effective()?;
+                let config = self.scoped_effective()?;
                 Ok((
                     "workspace.config",
                     json!({"models":models::sources(&config),"workspace":self.workspace(&config),"settings":models::settings(&config,&self.config.path,self.workspace_mode)}),
@@ -753,7 +859,39 @@ impl Kernel {
             }
             "selectModel" => {
                 let source = payload["source"].as_str().unwrap_or("standard");
-                if !matches!(source, "standard" | "modelscope") {
+                if source == "custom" {
+                    let defaults = self.scoped_effective()?;
+                    let provider = payload["providerId"]
+                        .as_str()
+                        .or_else(|| defaults["custom_providers"]["active_provider_id"].as_str())
+                        .ok_or("Custom provider id is required.")?;
+                    let model = payload["modelId"]
+                        .as_str()
+                        .or(payload["model"].as_str())
+                        .ok_or("Model id is required.")?;
+                    let context = payload
+                        .get("contextLimit")
+                        .map(|value| {
+                            value
+                                .as_u64()
+                                .ok_or("contextLimit must be a positive integer.")
+                        })
+                        .transpose()?;
+                    let selected = self.select_custom_model(
+                        provider,
+                        model,
+                        context,
+                        payload["reasoning"].as_str(),
+                        payload["sessionId"].as_str(),
+                    )?;
+                    return Ok((
+                        "model.selected",
+                        json!({"models":models::sources(&selected),"selected":models::public_view(&models::active(&selected).ok_or("Selected custom model is unavailable.")?),"workspace":self.workspace(&selected)}),
+                    ));
+                }
+                if !matches!(source, "standard" | "modelscope" | "nvidia" | "opencode")
+                    && !models::named::supported(source)
+                {
                     return Err(
                         format!("Provider source {source} has not yet been migrated.").into(),
                     );
@@ -764,15 +902,19 @@ impl Kernel {
                     .ok_or("Model id is required.")?;
                 let choose = |mut config: Value, snapshot: &Value| -> io::Result<Value> {
                     config["active_model_source"] = json!(source);
-                    if source == "modelscope" {
+                    if matches!(source, "modelscope" | "nvidia" | "opencode")
+                        || models::named::supported(source)
+                    {
                         if snapshot["model_ref"]["source"] == source {
-                            modelscope::apply_session_settings(
-                                &mut config["modelscope"],
+                            models::apply_provider_settings(
+                                source,
+                                &mut config[source],
                                 &snapshot["provider_settings"],
                             );
                         }
-                        modelscope::choose(
-                            &mut config["modelscope"],
+                        models::choose_provider(
+                            source,
+                            &mut config[source],
                             model,
                             payload["reasoning"].as_str(),
                         )?;
@@ -791,7 +933,7 @@ impl Kernel {
                 let selected = if let Some(id) = payload["sessionId"].as_str() {
                     let page = self.session_store()?.page(id, None, 1)?;
                     let selected = choose(
-                        self.config.effective()?,
+                        self.scoped_effective()?,
                         page.metadata.get("runtime_config").unwrap_or(&Value::Null),
                     )?;
                     let mut snapshot = page
@@ -809,9 +951,19 @@ impl Kernel {
                         page.revision,
                     )?;
                     selected
-                } else if source == "modelscope" {
-                    let cfg = self.config.activate_modelscope(
-                        |cfg| modelscope::choose(cfg, model, payload["reasoning"].as_str()),
+                } else if matches!(source, "modelscope" | "nvidia" | "opencode")
+                    || models::named::supported(source)
+                {
+                    let cfg = self.config.activate_provider(
+                        source,
+                        |cfg| {
+                            models::choose_provider(
+                                source,
+                                cfg,
+                                model,
+                                payload["reasoning"].as_str(),
+                            )
+                        },
                         |effective| {
                             session::defaults::freeze_inheriting(
                                 &self.app_root,
@@ -822,14 +974,14 @@ impl Kernel {
                             )
                         },
                     )?;
-                    let mut selected = self.config.effective()?;
-                    selected["modelscope"] = cfg;
+                    let mut selected = self.scoped_effective()?;
+                    selected[source] = cfg;
                     selected["active_model_source"] = json!(source);
                     selected
                 } else {
                     let mut selected = Value::Null;
                     self.config.update(|root| {
-                        selected = choose(self.config.effective()?, &Value::Null)?;
+                        selected = choose(self.scoped_effective()?, &Value::Null)?;
                         for key in [
                             "active_model_source",
                             "active_model_index",
@@ -843,8 +995,10 @@ impl Kernel {
                     })?;
                     selected
                 };
-                let model = if source == "modelscope" {
-                    let cfg = &selected["modelscope"];
+                let model = if models::named::supported(source) {
+                    models::active_summary(&selected)
+                } else if matches!(source, "modelscope" | "nvidia") {
+                    let cfg = &selected[source];
                     json!({"model":cfg["selected_model_id"],"model_display_name":cfg["selected_model_display_name"],"provider":"openai-chat"})
                 } else {
                     models::without_secrets(
@@ -857,11 +1011,17 @@ impl Kernel {
                 ))
             }
             "setProviderConfig" => {
-                if payload["source"] != "modelscope" {
-                    return Err("Unsupported provider configuration.".into());
-                }
+                let source = payload["source"].as_str().unwrap_or_default();
                 self.config
-                    .update_modelscope(false, |cfg| modelscope::patch(cfg, payload))?;
+                    .update_provider(source, false, |cfg| match source {
+                        "modelscope" => modelscope::patch(cfg, payload),
+                        "nvidia" => nvidia::patch(cfg, payload),
+                        "opencode" => opencode::patch(cfg, payload),
+                        source if models::named::supported(source) => {
+                            models::named::patch(cfg, source, payload)
+                        }
+                        _ => Err(io::Error::other("Unsupported provider configuration.")),
+                    })?;
                 let effective = self
                     .session_config(payload["sessionId"].as_str(), models::SelectionUse::Catalog)?;
                 Ok((
@@ -870,12 +1030,28 @@ impl Kernel {
                 ))
             }
             "revealProviderSecret" => {
-                let config = self.config.effective()?;
+                let config = self.scoped_effective()?;
                 if payload["field"].as_str().unwrap_or("api_key") != "api_key" {
                     return Err("Unknown secret field.".into());
                 }
+                if payload["kind"] == "custom" {
+                    let reference = payload["providerId"]
+                        .as_str()
+                        .ok_or("providerId is required.")?;
+                    let record = custom_providers::find(&config["custom_providers"], reference)?;
+                    let (_, key) =
+                        custom_providers::api_key_with(&record, |name| std::env::var(name).ok());
+                    return Ok(("provider.secret", json!({"value":key.unwrap_or_default()})));
+                }
                 let row = match payload["kind"].as_str() {
-                    Some("provider") if payload["source"] == "modelscope" => &config["modelscope"],
+                    Some("provider")
+                        if matches!(
+                            payload["source"].as_str(),
+                            Some("modelscope" | "nvidia" | "opencode")
+                        ) =>
+                    {
+                        &config[payload["source"].as_str().unwrap()]
+                    }
                     Some("standard") => {
                         let items = config["models"]
                             .as_array()
@@ -890,7 +1066,7 @@ impl Kernel {
                 ))
             }
             "addStandardModel" | "updateStandardModel" | "deleteStandardModel" => {
-                self.config.effective()?;
+                self.scoped_effective()?;
                 let mut edited_index = 0;
                 let mut added_profile = None;
                 self.config.update_standard_models(|items, active| {
@@ -937,6 +1113,7 @@ impl Kernel {
                             let existing = &mut items[index];
                             let profile = existing["profile_id"].clone();
                             edited_index = index;
+                            models::preserve_redacted_urls(existing, &mut model, payload);
                             let mut values = existing.as_object().cloned().unwrap_or_default();
                             values.extend(model);
                             if let Some(cleared) = payload["clearFields"].as_array() {
@@ -952,7 +1129,7 @@ impl Kernel {
                     }
                     Ok(())
                 })?;
-                let effective = self.config.effective()?;
+                let effective = self.scoped_effective()?;
                 let mut reply = json!({"index":edited_index,"models":models::sources(&effective),"workspace":self.workspace(&effective)});
                 if let Some(id) = added_profile {
                     reply["profile_id"] = json!(id);
@@ -964,7 +1141,7 @@ impl Kernel {
                     .session_config(payload["sessionId"].as_str(), models::SelectionUse::State)?;
                 Ok((
                     "settings",
-                    json!({"settings":models::settings(&config,&self.config.path,self.workspace_mode)}),
+                    json!({"settings":self.media_settings_view(&config,payload["sessionId"].as_str())?}),
                 ))
             }
             "setSetting" => {
@@ -973,19 +1150,37 @@ impl Kernel {
                 models::validate_setting(key, value)?;
                 let config = if let Some(id) = payload["sessionId"].as_str() {
                     let page = self.session_store()?.page(id, None, 1)?;
-                    let defaults = self.config.effective()?;
+                    let defaults = self.scoped_effective()?;
                     let mut snapshot = page
                         .metadata
                         .get("runtime_config")
                         .cloned()
                         .unwrap_or_else(|| models::capture(&defaults));
-                    models::assign_setting(
+                    if key == "api_proxy" {
+                        snapshot["settings"][key] =
+                            models::resolve_proxy(&defaults[key], &snapshot["settings"][key]);
+                    }
+                    let previous_proxy = snapshot["settings"]["api_proxy"].clone();
+                    models::assign_public_setting(
                         snapshot["settings"]
                             .as_object_mut()
                             .ok_or("Invalid conversation settings.")?,
                         key,
                         value,
+                        payload,
                     )?;
+                    if key == "api_proxy" && snapshot["settings"][key] != previous_proxy {
+                        let edited = &snapshot["settings"][key];
+                        let address = models::without_secrets(&json!({key:edited}))[key].clone();
+                        let configured =
+                            models::without_secrets(&json!({key:defaults[key]}))[key].clone();
+                        if address != *edited || address == configured {
+                            self.config
+                                .update(|fields| models::assign_setting(fields, key, edited))?;
+                        }
+                    }
+                    snapshot = models::without_secrets(&snapshot);
+                    let defaults = self.scoped_effective()?;
                     let config = models::resolve_selection(
                         &defaults,
                         &snapshot,
@@ -998,9 +1193,10 @@ impl Kernel {
                     )?;
                     config
                 } else {
-                    self.config
-                        .update(|fields| models::assign_setting(fields, key, value))?;
-                    self.config.effective()?
+                    self.config.update(|fields| {
+                        models::assign_public_setting(fields, key, value, payload)
+                    })?;
+                    self.scoped_effective()?
                 };
                 Ok((
                     "setting.updated",

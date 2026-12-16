@@ -1,7 +1,7 @@
 use super::*;
 use rusqlite::{Row, types::Type};
 
-fn task(row: &Row<'_>) -> rusqlite::Result<Value> {
+pub(super) fn task(row: &Row<'_>) -> rusqlite::Result<Value> {
     let parse = |index| {
         let text: String = row.get(index)?;
         serde_json::from_str::<Value>(&text).map_err(|error| {
@@ -15,6 +15,38 @@ fn task(row: &Row<'_>) -> rusqlite::Result<Value> {
         "revision":row.get::<_,i64>(6)?,"result":parse(7)?,"created_at":row.get::<_,String>(8)?,
         "updated_at":row.get::<_,String>(9)?,"request":parse(10)?}),
     )
+}
+
+pub(super) fn saved_configuration_revision(
+    db: &Connection,
+    id: &str,
+    configuration: &Value,
+    configuration_revision: i64,
+) -> Result<i64> {
+    let versions: Vec<(i64, String)> = db
+        .prepare("SELECT revision,payload FROM configuration_versions WHERE session_id=? AND revision<=? ORDER BY revision DESC")?
+        .query_map(params![id, configuration_revision], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (revision, payload) in versions {
+        if serde_json::from_str::<Value>(&payload)? == *configuration {
+            return Ok(revision);
+        }
+    }
+    let (revision, metadata): (i64, String) = db.query_row(
+        "SELECT revision,metadata FROM conversations WHERE id=? AND deleted=0",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if revision == configuration_revision
+        && serde_json::from_str::<Value>(&metadata)?["runtime_config"] == *configuration
+    {
+        db.execute(
+            "INSERT OR IGNORE INTO configuration_versions VALUES (?,?,?,?)",
+            params![id, revision, serde_json::to_string(configuration)?, now()],
+        )?;
+        return Ok(revision);
+    }
+    Err("Task configuration has no saved conversation version.".into())
 }
 
 impl SessionStore {
@@ -53,32 +85,7 @@ impl SessionStore {
         )? {
             return Err("Conversation not found.".into());
         }
-        let versions: Vec<(i64,String)> = tx.prepare("SELECT revision,payload FROM configuration_versions WHERE session_id=? AND revision<=? ORDER BY revision DESC")?
-            .query_map(params![id,configuration_revision], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        let mut saved = None;
-        for (revision, payload) in versions {
-            if serde_json::from_str::<Value>(&payload)? == *configuration {
-                saved = Some(revision);
-                break;
-            }
-        }
-        if saved.is_none() {
-            let (revision, metadata): (i64, String) = tx.query_row(
-                "SELECT revision,metadata FROM conversations WHERE id=? AND deleted=0",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if revision == configuration_revision
-                && serde_json::from_str::<Value>(&metadata)?["runtime_config"] == *configuration
-            {
-                tx.execute(
-                    "INSERT OR IGNORE INTO configuration_versions VALUES (?,?,?,?)",
-                    params![id, revision, serde_json::to_string(configuration)?, now()],
-                )?;
-                saved = Some(revision);
-            }
-        }
-        let saved = saved.ok_or("Task configuration has no saved conversation version.")?;
+        let saved = saved_configuration_revision(&tx, id, configuration, configuration_revision)?;
         let time = now();
         tx.execute(
             "INSERT INTO task_runs VALUES (?,?,?,?,?,'queued',1,'{}',?,?,?)",
@@ -138,9 +145,64 @@ impl SessionStore {
         {
             return Err("A finalized task cannot return to execution.".into());
         }
+        if let Some(queued) = queued_recovery::verify(&tx, &self.database_path, &existing)? {
+            if existing["request"]["_native_started"] != true {
+                if state == "running"
+                    || (state == "verifying"
+                        && (!queued.ready
+                            || existing["request"]["hostManaged"] != true
+                            || existing["request"]["acceptanceResumeFrom"]
+                                .as_str()
+                                .is_none_or(str::is_empty)
+                            || existing["request"].get("prompt").is_some()
+                            || existing["request"].get("message").is_some()))
+                {
+                    return Err(
+                        "Only Host start or the prepared acceptance wrapper may enter execution."
+                            .into(),
+                    );
+                }
+                if execution_root.is_some() && queued.root_identity.is_none() {
+                    return Err(
+                        "Deferred root preparation requires the queued native preparation path."
+                            .into(),
+                    );
+                }
+            }
+            if let Some(root) = execution_root
+                && Path::new(root).canonicalize()?
+                    != Path::new(
+                        existing["execution_root"]
+                            .as_str()
+                            .ok_or("Execution root is missing.")?,
+                    )
+                    .canonicalize()?
+            {
+                return Err(
+                    "A deferred recovery intent cannot change its original execution root.".into(),
+                );
+            }
+        }
+        if existing["request"]
+            .get("_native_recovery_checkpoint")
+            .is_some()
+            && let Some(root) = execution_root
+            && Path::new(root).canonicalize()?
+                != Path::new(
+                    existing["execution_root"]
+                        .as_str()
+                        .ok_or("Execution root is missing.")?,
+                )
+                .canonicalize()?
+        {
+            return Err("A tracked recovery run cannot change its original execution root.".into());
+        }
         tx.execute("UPDATE task_runs SET state=?,revision=revision+1,execution_root=?,result=?,updated_at=? WHERE id=? AND session_id=?",
             params![state,execution_root.unwrap_or(existing["execution_root"].as_str().ok_or("Execution root is missing.")?),
                 serde_json::to_string(result.unwrap_or(&existing["result"]))?,now(),run_id,id])?;
+        if existing["request"].get(queued_recovery::FIELD).is_some() {
+            queued_recovery::save_proof(&tx, id, run_id)?;
+        }
         if [
             "completed",
             "failed",
@@ -195,6 +257,76 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_projects_the_latest_durable_run_without_rewriting_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::open(dir.path(), dir.path()).unwrap();
+        let configuration = json!({"settings":{},"rules":""});
+        let metadata = Map::from_iter([
+            ("runtime_config".into(), configuration.clone()),
+            (
+                "prompt_run".into(),
+                json!({"state":"running","legacy":true}),
+            ),
+        ]);
+        let page = store.create(None, metadata.clone()).unwrap();
+        let other = store.create(None, Map::new()).unwrap();
+        assert_eq!(page.metadata["prompt_run"], metadata["prompt_run"]);
+        for (run_id, state) in [("question", "interrupted"), ("newest", "completed")] {
+            store
+                .register_run(
+                    &page.id,
+                    run_id,
+                    &configuration,
+                    page.revision,
+                    "project",
+                    &json!({"prompt":"ask first"}),
+                )
+                .unwrap();
+            store
+                .update_run(&page.id, run_id, state, 1, None, None)
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE task_runs SET created_at=? WHERE id=?",
+                    params![
+                        if run_id == "question" {
+                            "2026-01-01"
+                        } else {
+                            "2026-01-02"
+                        },
+                        run_id
+                    ],
+                )
+                .unwrap();
+            let projected = store.page(&page.id, None, 60).unwrap();
+            assert_eq!(projected.metadata["prompt_run"]["state"], state);
+            assert_eq!(projected.metadata["prompt_run"]["run_id"], run_id);
+            assert_eq!(projected.revision, page.revision);
+            assert!(
+                store
+                    .page(&other.id, None, 60)
+                    .unwrap()
+                    .metadata
+                    .get("prompt_run")
+                    .is_none()
+            );
+        }
+        let persisted: String = store
+            .db
+            .query_row(
+                "SELECT metadata FROM conversations WHERE id=?",
+                [&page.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&persisted).unwrap()["prompt_run"],
+            metadata["prompt_run"]
+        );
+    }
 
     #[test]
     fn restart_marks_lost_user_questions_interrupted_without_replaying_them() {

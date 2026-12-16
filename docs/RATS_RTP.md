@@ -1,5 +1,7 @@
 # Reverie RATS / RTP
 
+> 范围核对（2026-12-12）：本页保留 RATS/RTP 的产品定义、信任合同和 2026-10-05 的 Python 客户端行为。当前 Rust [action registry](../ReverieCli-rs/crates/core/src/lib.rs)没有 `rats*` 公共入口；Electron 保留声明不能证明完整原生迁移。独立 Reverie Engine 的研发不属于本仓库。当前缺口见[完整任务入口](../tasks/rust-3.0/README.md)。
+
 RATS is the Reverie ecosystem's multi-provider agentic-tool runtime and service
 layer. RTP (`reverie.rtp/1`) is its versioned tool protocol. Explicitly
 supported Reverie/Rilance applications can each be RATS providers; Reverie CLI
@@ -10,7 +12,7 @@ environment. Together they form the Reverie Agentic Developer Environment
 Last reconciled with the local worktree: **2026-10-05**. The built-in production
 registry contains one entry: `reverie.engine` (Reverie Engine). Users can also
 explicitly declare custom providers; these are validated into the effective
-registry and are not additional verified Reverie products. See
+registry and are not additional verified Reverie products.
 
 The Engine starts its loopback service with the editor, but Reverie CLI does not
 show it until a registered executable-local descriptor passes a live identity

@@ -133,15 +133,33 @@ fn observe_paths(
     watcher: &mut RecommendedWatcher,
     root: &Path,
     watched: &mut BTreeSet<PathBuf>,
+    metadata: &Mutex<Vec<PathBuf>>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let (desired, mode) = (BTreeSet::from([root.to_owned()]), RecursiveMode::Recursive);
-    #[cfg(not(target_os = "macos"))]
-    let (desired, mode) = (
-        scan::watch_directories(root, cancelled)?
+    let paths = scan::watch_paths(root, cancelled)?;
+    *metadata
+        .lock()
+        .map_err(|_| "Context Git metadata lock was poisoned.")? = paths.git_metadata;
+    // Windows child-directory handles prevent renaming their parent directories.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let (desired, mode) = {
+        let mut desired = BTreeSet::<PathBuf>::new();
+        let candidates = paths
+            .directories
             .into_iter()
-            .collect::<BTreeSet<_>>(),
+            .filter(|path| !path.starts_with(root))
+            .chain(std::iter::once(root.to_owned()))
+            .collect::<BTreeSet<_>>();
+        for path in candidates {
+            if !desired.iter().any(|parent| path.starts_with(parent)) {
+                desired.insert(path);
+            }
+        }
+        (desired, RecursiveMode::Recursive)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (desired, mode) = (
+        paths.directories.into_iter().collect::<BTreeSet<_>>(),
         RecursiveMode::NonRecursive,
     );
     for path in watched.difference(&desired) {
@@ -261,7 +279,15 @@ fn watch(
 ) -> Result<()> {
     let event_root = root.to_owned();
     let event_control = control.clone();
+    let metadata = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let event_metadata = metadata.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let relevant_path = |path: &Path| {
+            scan::watch_event_relevant(&event_root, path)
+                || event_metadata
+                    .lock()
+                    .is_ok_and(|files| files.iter().any(|file| file.starts_with(path)))
+        };
         let relevant = match event {
             Ok(event) => {
                 if event.need_rescan() {
@@ -271,7 +297,7 @@ fn watch(
                     && let Ok(mut paths) = event_control.changed_paths.lock()
                 {
                     for path in &event.paths {
-                        if scan::watch_event_relevant(&event_root, path) {
+                        if relevant_path(path) {
                             if paths.len() < 256 {
                                 paths.insert(path.clone());
                             } else {
@@ -281,11 +307,7 @@ fn watch(
                     }
                 }
                 !matches!(event.kind, EventKind::Access(_))
-                    && (event.need_rescan()
-                        || event
-                            .paths
-                            .iter()
-                            .any(|path| scan::watch_event_relevant(&event_root, path)))
+                    && (event.need_rescan() || event.paths.iter().any(|path| relevant_path(path)))
             }
             Err(error) => {
                 if let Ok(mut message) = event_control.watch_error.lock() {
@@ -299,7 +321,7 @@ fn watch(
         }
     })?;
     let mut watched = BTreeSet::new();
-    observe_paths(&mut watcher, root, &mut watched, &|| {
+    observe_paths(&mut watcher, root, &mut watched, &metadata, &|| {
         control.stopped.is_cancelled()
     })?;
     let mut pending = true;
@@ -357,7 +379,7 @@ fn watch(
                 total: 0,
             });
         }
-        let result = observe_paths(&mut watcher, root, &mut watched, &|| {
+        let result = observe_paths(&mut watcher, root, &mut watched, &metadata, &|| {
             control.stopped.is_cancelled() || cycle.is_cancelled()
         })
         .and_then(|_| update(engine, resources, control, sink, &cycle));
@@ -429,6 +451,237 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn native_watch_follows_external_gitfile_metadata_and_releases_old_roots() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("workspace");
+        let git = temporary.path().join("metadata");
+        let common = temporary.path().join("common");
+        let next = temporary.path().join("next");
+        for directory in [&root, &git, &common.join("info"), &next.join("info")] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let root = crate::config::canonical_project(&root).unwrap();
+        fs::write(root.join(".git"), "gitdir: ../metadata\n").unwrap();
+        fs::write(git.join("commondir"), "../common\n").unwrap();
+        fs::write(common.join("info/exclude"), "").unwrap();
+        fs::write(next.join("info/exclude"), "").unwrap();
+        fs::write(root.join("source.md"), "# ExternalGitMetadataEvidence\n").unwrap();
+        let engine = Arc::new(Mutex::new(
+            ContextEngine::open(&root, &temporary.path().join("application/context.sqlite3"))
+                .unwrap(),
+        ));
+        let cycles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = cycles.clone();
+        let monitor = ContextMonitor::start(
+            root.clone(),
+            engine.clone(),
+            Arc::new(SemanticResources::new(temporary.path().join("resources"))),
+            temporary.path().join("application/config.json"),
+            CancellationToken::new(),
+            Arc::new(move |event| {
+                if event["phase"] == "structure" {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > 0 && state["status"] == "watching"
+        });
+        let visible = || {
+            !engine
+                .lock()
+                .unwrap()
+                .query("ExternalGitMetadataEvidence", 10, 12000)
+                .unwrap()
+                .is_empty()
+        };
+        assert!(visible());
+        let mut revision = monitor.status()["revision"].as_i64().unwrap();
+        let advance = |revision| {
+            wait(&monitor, |state| {
+                state["revision"].as_i64().unwrap_or_default() > revision
+                    && state["status"] == "watching"
+            })
+        };
+        fs::write(common.join("info/exclude"), "/source.md\n").unwrap();
+        advance(revision);
+        assert!(!visible());
+        revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::rename(common.join("info"), common.join("info.previous")).unwrap();
+        advance(revision);
+        assert!(visible());
+        revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::create_dir(common.join("info")).unwrap();
+        fs::write(common.join("info/exclude"), "/source.md\n").unwrap();
+        advance(revision);
+        assert!(!visible());
+        revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::write(git.join("commondir"), "../next\n").unwrap();
+        advance(revision);
+        assert!(visible());
+        revision = monitor.status()["revision"].as_i64().unwrap();
+        thread::sleep(Duration::from_millis(600));
+        let quiet_cycles = cycles.load(Ordering::Relaxed);
+        fs::write(common.join("info/exclude"), "").unwrap();
+        fs::write(next.join("HEAD"), "ignored native event\n").unwrap();
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(monitor.status()["revision"], revision);
+        assert_eq!(cycles.load(Ordering::Relaxed), quiet_cycles);
+        fs::write(next.join("info/exclude"), "/source.md\n").unwrap();
+        advance(revision);
+        assert!(!visible());
+        monitor.stop();
+        drop(monitor);
+        fs::rename(next, temporary.path().join("released")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_watch_missing_gitdir_does_not_lock_workspace_parent() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("scope");
+        let root = parent.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let root = crate::config::canonical_project(&root).unwrap();
+        fs::write(root.join(".git"), "gitdir: ../missing\n").unwrap();
+        fs::write(root.join("source.md"), "# Missing metadata directory\n").unwrap();
+        let engine = Arc::new(Mutex::new(
+            ContextEngine::open(&root, &temporary.path().join("application/context.sqlite3"))
+                .unwrap(),
+        ));
+        let monitor = ContextMonitor::start(
+            root,
+            engine,
+            Arc::new(SemanticResources::new(temporary.path().join("resources"))),
+            temporary.path().join("application/config.json"),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > 0 && state["status"] == "watching"
+        });
+        let renamed = fs::rename(&parent, temporary.path().join("moved"));
+        monitor.stop();
+        drop(monitor);
+        renamed.unwrap();
+    }
+
+    #[test]
+    fn native_watch_updates_git_exclude_without_source_changes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("workspace");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        let root = crate::config::canonical_project(&root).unwrap();
+        fs::write(root.join("source.md"), "# GitExcludeEvidence\n").unwrap();
+        fs::write(root.join("stable.md"), "# Stable workspace file\n").unwrap();
+        fs::create_dir_all(root.join("nested/.git/info")).unwrap();
+        fs::write(root.join("nested/.git/info/exclude"), "").unwrap();
+        fs::write(root.join("nested/note.md"), "# NestedRepositoryEvidence\n").unwrap();
+        fs::write(root.join(".git/info/exclude"), "source.md\n").unwrap();
+        let engine = Arc::new(Mutex::new(
+            ContextEngine::open(&root, &temporary.path().join("application/context.sqlite3"))
+                .unwrap(),
+        ));
+        let monitor = ContextMonitor::start(
+            root.clone(),
+            engine.clone(),
+            Arc::new(SemanticResources::new(temporary.path().join("resources"))),
+            temporary.path().join("application/config.json"),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > 0 && state["status"] == "watching"
+        });
+        let revision = monitor.status()["revision"].as_i64().unwrap();
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .query("GitExcludeEvidence", 10, 12000)
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(root.join(".git/info/exclude"), "").unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > revision
+                && state["status"] == "watching"
+        });
+        assert_eq!(
+            engine
+                .lock()
+                .unwrap()
+                .query("GitExcludeEvidence", 10, 12000)
+                .unwrap()[0]
+                .file_path,
+            "source.md"
+        );
+        let revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::write(root.join(".git/info/exclude"), "source.md\n").unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > revision
+                && state["status"] == "watching"
+        });
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .query("GitExcludeEvidence", 10, 12000)
+                .unwrap()
+                .is_empty()
+        );
+        let revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::rename(root.join(".git"), root.join(".git.previous")).unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > revision
+                && state["status"] == "watching"
+        });
+        assert_eq!(
+            engine
+                .lock()
+                .unwrap()
+                .query("GitExcludeEvidence", 10, 12000)
+                .unwrap()[0]
+                .file_path,
+            "source.md"
+        );
+        let revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "source.md\n").unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > revision
+                && state["status"] == "watching"
+        });
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .query("GitExcludeEvidence", 10, 12000)
+                .unwrap()
+                .is_empty()
+        );
+        let revision = monitor.status()["revision"].as_i64().unwrap();
+        fs::rename(root.join("nested"), root.join("nested.previous")).unwrap();
+        wait(&monitor, |state| {
+            state["revision"].as_i64().unwrap_or_default() > revision
+                && state["status"] == "watching"
+        });
+        assert_eq!(
+            engine
+                .lock()
+                .unwrap()
+                .query("NestedRepositoryEvidence", 10, 12000)
+                .unwrap()[0]
+                .file_path,
+            "nested.previous/note.md"
+        );
+        monitor.stop();
     }
 
     #[test]

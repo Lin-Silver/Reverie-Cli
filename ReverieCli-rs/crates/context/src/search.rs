@@ -179,10 +179,25 @@ pub fn paths(db: &Connection, prefix: &str, limit: u32) -> rusqlite::Result<Vec<
 }
 
 pub fn literal(db: &Connection, input: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
-    db.prepare_cached("SELECT c.rowid,f.path,c.symbol,c.kind,c.start_line,c.end_line, CASE WHEN c.symbol=?1 COLLATE NOCASE THEN 3.0 ELSE 0.5 END FROM chunks c JOIN files f ON f.rowid=c.file_rowid WHERE instr(lower(c.body),lower(?1))>0 OR instr(lower(c.symbol),lower(?1))>0 OR instr(lower(f.path),lower(?1))>0 ORDER BY 7 DESC,f.path,c.start_line,c.rowid LIMIT ?2")?.query_map(params![input,limit.clamp(1,200) as i64],|row| {
-        let mut hit=Hit::from_row(row)?;
-        hit.score=row.get(6)?;
-        hit.terms=vec![input.into()];
-        Ok(hit)
-    })?.collect()
+    // Bundled SQLite lower() only folds ASCII letters. Without any in the needle,
+    // folding every chunk, symbol and path cannot change a literal match.
+    let predicate = if input.bytes().any(|b| b.is_ascii_alphabetic()) {
+        "instr(lower(c.body),lower(?1))>0 OR instr(lower(c.symbol),lower(?1))>0 OR instr(lower(f.path),lower(?1))>0"
+    } else {
+        "instr(c.body,?1)>0 OR instr(c.symbol,?1)>0 OR instr(f.path,?1)>0"
+    };
+    let sql = format!(
+        "SELECT c.rowid,f.path,c.symbol,c.kind,c.start_line,c.end_line, \
+         CASE WHEN c.symbol=?1 COLLATE NOCASE THEN 3.0 ELSE 0.5 END \
+         FROM chunks c JOIN files f ON f.rowid=c.file_rowid WHERE {predicate} \
+         ORDER BY 7 DESC,f.path,c.start_line,c.rowid LIMIT ?2"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![input, limit.clamp(1, 200) as i64], |row| {
+            let mut hit = Hit::from_row(row)?;
+            hit.score = row.get(6)?;
+            hit.terms = vec![input.into()];
+            Ok(hit)
+        })?
+        .collect()
 }

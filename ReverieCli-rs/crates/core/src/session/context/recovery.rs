@@ -111,9 +111,14 @@ impl SessionStore {
             kind: ProjectionKind::Restore,
             event_id: event_id.into(),
         };
+        let cycle = super::super::assistant_frequency::reset(
+            boundary_sequence,
+            super::super::assistant_frequency::snapshot_count(&saved)?,
+        );
         let boundary = json!({
             "role":"system", "content":"[Context restored from a saved checkpoint.]",
             "segment_boundary":true,
+            "original_assistant_cycle":cycle,
             "native_context": {
                 "event_id":event_id, "kind":"restore", "source":current.source,
                 "checkpoint":checkpoint, "restored_sequences":sequences,
@@ -126,6 +131,7 @@ impl SessionStore {
             &[boundary],
         )?;
         let mut metadata = current.metadata;
+        metadata.insert(super::super::assistant_frequency::CYCLE_KEY.into(), cycle);
         metadata.insert("active_context_start".into(), json!(boundary_sequence));
         metadata.insert(PROJECTION_KEY.into(), serde_json::to_value(&projection)?);
         tx.execute(
@@ -144,7 +150,9 @@ impl SessionStore {
     }
 }
 
-fn read_checkpoint(path: &Path) -> Result<(ContextCheckpoint, ContextSnapshot)> {
+pub(in crate::session) fn read_checkpoint(
+    path: &Path,
+) -> Result<(ContextCheckpoint, ContextSnapshot)> {
     let attributes = fs::symlink_metadata(path)?;
     if !attributes.is_file() || attributes.file_type().is_symlink() {
         return Err("Context checkpoint must be a managed regular file.".into());

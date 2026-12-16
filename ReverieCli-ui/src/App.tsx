@@ -3,6 +3,9 @@ import { FloatingMenu } from "./FloatingMenu";
 import { AiOPanel } from './AiOPanel';
 import { VirtualSessionList } from './VirtualSessionList';
 import { ApiKeyEnvironmentField } from "./ApiKeyEnvironmentField";
+import { MediaSettings } from "./MediaSettings";
+import { SkillReader, type SkillReaderOwner } from "./SkillReader";
+import { RequestHeadersEditor } from "./RequestHeadersEditor";
 import {ContextEngineView,DEFAULT_CONTEXT_DRAFT,type ContextResourceDraft} from './ContextEngineView';
 import {PageNavigation} from './PageNavigation';
 import {MarketsView} from './MarketsView';
@@ -11,6 +14,7 @@ import {ConnectorsView} from './ConnectorsView';
 import {useConnectors} from './connector-state';
 import {PluginsView} from './PluginsView';
 import {usePlugins} from './plugin-state';
+import {useRecovery, type RecoveryOwner} from './recovery-state';
 import {useDialogFocus} from './dialog-focus';
 import type { CoreContextUsage as ContextUsage } from './core-protocol';
 import { parseComputerResult } from "./computer-result";
@@ -38,6 +42,7 @@ import {
   Command,
   Copy,
   Database,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -104,6 +109,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { AnswerMarkdown as Markdown } from "./AnswerMarkdown";
+import { replyCommandOwner, type MarkdownCommandOwner } from "./markdown-command";
 import { Workbench } from "./Workbench";
 import { SessionWorkbench } from "./SessionWorkbench";
 import { ConversationDisplay, DisplayPresets } from "./ConversationDisplay";
@@ -197,6 +203,7 @@ import {
   type LiveTurnBatch,
 } from "./live-stream";
 import { isThinkTool, thinkToolText } from "./thinking-tool";
+import { ThinkingToolSummary, type ThinkingOutputStyle } from "./ThinkingToolSummary";
 import { isViewEventRecord, parseViewEvent, toViewSegment } from "./view-events";
 import {
   CUSTOM_SOURCE_ID,
@@ -227,7 +234,7 @@ import type { ApprovalDecision } from "./core-protocol";
 import type { GitWorkspaceStatus } from "../electron/git-workspace";
 
 type Toast = { id: number; kind: "success" | "error" | "info"; message: string };
-type ConversationRuntime = { live: LiveTurn | null; running: boolean; approval: Record<string, unknown> | null; question?: UserInputRequest | null; hostOwned?: boolean; runId?: string; operation?: "prompt" | "compaction"; controlStatus?: string; usage?: ContextUsage | null };
+type ConversationRuntime = { live: LiveTurn | null; running: boolean; approval: Record<string, unknown> | null; question?: UserInputRequest | null; hostOwned?: boolean; runId?: string; nativeHistoryBoundaryReceived?: boolean; operation?: "prompt" | "compaction"; controlStatus?: string; usage?: ContextUsage | null };
 
 
 const REVERIE_MARK_URL = new URL("reverie-mark.png", document.baseURI).href;
@@ -355,8 +362,7 @@ function eventLabel(event: Record<string, unknown>, includeDetail = false): { ti
   const eventType = String(event.event ?? type);
   const toolName = String(event.tool_name ?? event.name ?? "");
   const title = String(event.title ?? event.message ?? event.tool_name ?? event.name ?? eventType);
-  // For the Thinking Tool the payload the user wants to read is the reasoning the
-  // model wrote into the call, not the acknowledgement it got back.
+  // Public summary arguments are distinct from the tool's acknowledgement.
   const detail = !includeDetail ? "" : isThinkTool(toolName)
     ? thinkToolText(event.arguments) || eventText(event.detail ?? event.error ?? "")
     : eventText(event.detail ?? event.output ?? event.error ?? event.text ?? "");
@@ -407,7 +413,7 @@ function IconButton({
   );
 }
 
-const StreamingMarkdown = memo(function StreamingMarkdown({ children, running }: { children: string; running: boolean }) {
+const StreamingMarkdown = memo(function StreamingMarkdown({ children, running, commandOwner }: { children: string; running: boolean; commandOwner?: MarkdownCommandOwner }) {
   const latestText = useRef(children);
   const [sampledText, setSampledText] = useState(children);
   useLayoutEffect(() => { latestText.current = children; }, [children]);
@@ -417,7 +423,7 @@ const StreamingMarkdown = memo(function StreamingMarkdown({ children, running }:
     return () => window.clearInterval(timer);
   }, [running]);
   const deferredText = useDeferredValue(sampledText);
-  return <Markdown streaming={running}>{running ? deferredText : children}</Markdown>;
+  return <Markdown streaming={running} commands commandOwner={commandOwner}>{running ? deferredText : children}</Markdown>;
 });
 
 function BrandMark({ compact = false }: { compact?: boolean }) {
@@ -629,10 +635,11 @@ function Sidebar({
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [archiveMenuOpen, setArchiveMenuOpen] = useState(false);
   const [sessionMenuId, setSessionMenuId] = useState("");
+  const sessionMenuTrigger = useRef<HTMLButtonElement | null>(null);
   const [projectMenuRoot, setProjectMenuRoot] = useState("");
   const organization = useSidebarOrganization();
   const inputControls = useInputControls();
-  const sessionStatus = (id: string) => inputControls?.sessionStates[ownerKey(state.workspace.project_root, id)] || (id === inputControls?.sessionId && inputControls.running ? inputControls.approval ? "approval" : "running" : "");
+  const sessionStatus = (id: string) => inputControls?.sessionStates[ownerKey(state.workspace.project_root, id,inputControls.assistantId)] || (id === inputControls?.sessionId && inputControls.running ? inputControls.approval ? "approval" : "running" : "");
   const archivedIds = useMemo(
     () => new Set(state.sessions.items.filter(item=>state.sessions.archive_states?.[item.id] ?? (preferences.archivedSessions[state.workspace.project_root] ?? []).includes(item.id)).map(item=>item.id)),
     [preferences.archivedSessions, state.workspace.project_root, state.sessions],
@@ -656,6 +663,7 @@ function Sidebar({
       setArchiveMenuOpen(false);
     };
     const keyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") closeMenu();
     };
     window.addEventListener("pointerdown", closeMenu);
@@ -687,6 +695,7 @@ function Sidebar({
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
           event.stopPropagation();
+          sessionMenuTrigger.current = event.currentTarget;
           setSessionMenuId((current) => current === session.id ? "" : session.id);
         }}
       >
@@ -695,7 +704,7 @@ function Sidebar({
       {sessionMenuId === session.id && (
         <FloatingMenu className="session-menu" close={() => setSessionMenuId("")} side="bottom">
           <button type="button" onClick={() => { organization.pinSession(state.workspace.project_root, session.id); setSessionMenuId(""); }}>{t(organization.value.sessions.includes(ownerKey(state.workspace.project_root, session.id)) ? "取消置顶" : "置顶")}</button>
-          <button type="button" onClick={() => { setSessionMenuId(""); renameSession(session); }}>
+          <button type="button" onClick={() => { sessionMenuTrigger.current?.focus(); setSessionMenuId(""); renameSession(session); }}>
             <Pencil size={14} /><span>{t("重命名")}</span>
           </button>
           <button type="button" onClick={() => { setSessionMenuId(""); toggleArchive(session, archived); }}>
@@ -866,8 +875,8 @@ function ModelPicker({
 }: {
   state: DesktopState;
   onSelect: (source: ModelSource, model: ModelRecord, reasoning?: string) => Promise<void>;
-  refresh: () => void;
-  refreshing: boolean;
+  refresh: (source: string) => void;
+  refreshing: ReadonlySet<string>;
   close: () => void;
 }) {
   const { t } = useI18n();
@@ -892,6 +901,13 @@ function ModelPicker({
     const search = query.toLowerCase();
     return search ? catalog.filter(model => `${model.display_name} ${model.id}`.toLowerCase().includes(search)) : catalog;
   }, [source?.models, query]);
+  const openCodeRefreshed = useRef(false);
+  useEffect(() => {
+    if (!openCodeRefreshed.current && sources.some((item) => item.id === "opencode")) {
+      openCodeRefreshed.current = true;
+      refresh("opencode");
+    }
+  }, [sources, refresh]);
   const [firstModel, setFirstModel] = useState(0);
   const modelListRef = useRef<HTMLDivElement>(null);
   const virtualized = models.length > 80;
@@ -908,8 +924,8 @@ function ModelPicker({
       <div ref={dialogRef} className="model-picker" role="dialog" aria-modal="true" aria-label={t("模型来源")} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
         <div className="model-picker-sources">
           <div className="popover-title">{t("模型来源")}</div>
-          <button type="button" onClick={refresh} disabled={refreshing || selecting} aria-busy={refreshing}>
-            <RefreshCw size={14} className={refreshing ? "spin" : undefined} />
+          <button type="button" onClick={() => refresh(source.id)} disabled={refreshing.has(source.id) || selecting} aria-busy={refreshing.has(source.id)}>
+            <RefreshCw size={14} className={refreshing.has(source.id) ? "spin" : undefined} />
             <span>{t("刷新目录")}</span>
           </button>
           {sources.map((item) => (
@@ -946,7 +962,7 @@ function ModelPicker({
                     type="button"
                     key={option.id}
                     className={option.id === pendingReasoning.value ? "active" : ""}
-                    disabled={selecting || refreshing}
+                    disabled={selecting || refreshing.has(source.id)}
                     onClick={() => void commitSelection(pendingSelection.source, pendingSelection.model, option.id)}
                   >
                     <div className="model-option-icon"><Brain size={15} /></div>
@@ -980,7 +996,8 @@ function ModelPicker({
               <button
                 type="button"
                 key={model.profile_id || model.id}
-                disabled={selecting || refreshing}
+                disabled={selecting || refreshing.has(source.id) || model.selectable === false || source.catalog_stale === true}
+                title={model.unavailable_reason || (source.catalog_stale ? t("provider.opencodeStale") : undefined)}
                 className={source.active && isSelectedModel(source, model) ? "active" : ""}
                 style={virtualized ? { position: "absolute", top: (firstModel + index) * rowHeight + 10, left: 10, width: "calc(100% - 20px)", height: rowHeight } : undefined}
                 onClick={() => {
@@ -1013,7 +1030,7 @@ function ModelPicker({
   );
 }
 
-const COMMAND_VIEWS: Record<string, ViewId> = { "/mode": "settings", "/permission": "settings", "/model": "settings", "/settings": "settings", "/setting": "settings", "/tools": "tools", "/rats": "rats", "/tasks": "tasks", "/operations": "tasks", "/skill": "skills", "/skills": "skills", "/plugins": "plugins", "/market": "markets", "/markets": "markets", "/connectors": "connectors", "/mcp": "connectors", "/checkpoints": "recovery", "/rollback": "recovery" };
+const COMMAND_VIEWS: Record<string, ViewId> = { "/mode": "settings", "/permission": "settings", "/model": "settings", "/settings": "settings", "/setting": "settings", "/tools": "tools", "/rats": "rats", "/tasks": "tasks", "/operations": "tasks", "/skill": "skills", "/skills": "skills", "/plugins": "plugins", "/market": "markets", "/markets": "markets", "/mcp": "connectors", "/checkpoints": "recovery", "/rollback": "recovery" };
 
 function Topbar({
   state,
@@ -1051,9 +1068,10 @@ function Topbar({
   const reasoning = activeSource?.selected_reasoning;
   const reasoningOptions = reasoning?.options ?? [];
   const selectedReasoning = reasoningOptions.find((item) => item.id === reasoning?.value);
-  const viewLabels: Record<ViewId, string> = { chat: "对话", tools: "工具", subagents: "SubAgents", rats: "RATS", tasks: "RTP 任务", skills: "技能", plugins: "插件", recovery: "恢复", settings: "设置",context:'上下文引擎',markets:'扩展市场',connectors:'Connectors 与 MCP' };
+  const viewLabels: Record<ViewId, string> = { chat: "对话", tools: "工具", subagents: "SubAgents", rats: "RATS", tasks: "RTP 任务", skills: "技能", plugins: "插件", recovery: "恢复", settings: "设置",context:'上下文引擎',markets:'扩展市场',connectors:'MCP' };
   useEffect(() => {
     const closeMenus = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
       setReasoningOpen(false);
       setThemeOpen(false);
@@ -1242,18 +1260,22 @@ function activityCategory(event: Record<string, unknown>): "tool" | "model" | "a
   return "activity";
 }
 
-const ActivityGroup = memo(function ActivityGroup({ events, defaultExpanded = false }: { events: Array<Record<string, unknown>>; defaultExpanded?: boolean }) {
+const ActivityGroup = memo(function ActivityGroup({ events, defaultExpanded = false, showTechnical = true, thinkingStyle = "full", running = false }: {
+  events: Array<Record<string, unknown>>; defaultExpanded?: boolean; showTechnical?: boolean; thinkingStyle?: ThinkingOutputStyle; running?: boolean;
+}) {
   const groups = useMemo(() => {
-    const grouped: Array<{ category: ReturnType<typeof activityCategory>; events: Array<Record<string, unknown>> }> = [];
+    const grouped: Array<{ category: ReturnType<typeof activityCategory> | "summary"; events: Array<Record<string, unknown>> }> = [];
     for (const event of events) {
-      const category = activityCategory(event);
+      const category = isThinkTool(event.tool_name) ? "summary" : activityCategory(event);
       const last = grouped.at(-1);
       if (last?.category === category) last.events.push(event);
       else grouped.push({ category, events: [event] });
     }
     return grouped;
   }, [events]);
-  return <>{groups.map((group, index) => <ActivityCategoryGroup key={index} {...group} defaultExpanded={defaultExpanded} />)}</>;
+  return <>{groups.map((group, index) => group.category === "summary"
+    ? group.events.map((event, eventIndex) => <ThinkingToolSummary key={`summary-${index}-${String(event.tool_call_id || eventIndex)}`} event={event} style={thinkingStyle} running={running} />)
+    : showTechnical && <ActivityCategoryGroup key={index} category={group.category} events={group.events} defaultExpanded={defaultExpanded} />)}</>;
 });
 
 const ActivityCategoryGroup = memo(function ActivityCategoryGroup({ events, category, defaultExpanded }: {
@@ -1271,7 +1293,7 @@ const ActivityCategoryGroup = memo(function ActivityCategoryGroup({ events, cate
 
 function ToolGlyph({ name, size = 14 }: { name: string; size?: number }) {
   const normalized = name.toLowerCase();
-  // The Thinking Tool is reasoning wearing a tool's clothes, so it gets the reasoning icon.
+  // Public analysis/plan tools share a recognizable icon, not the reasoning channel.
   if (normalized.includes("think")) return <Brain size={size} />;
   if (normalized.includes("search") || normalized.includes("find") || normalized.includes("grep")) return <FileSearch size={size} />;
   if (normalized.includes("shell") || normalized.includes("terminal") || normalized.includes("command") || normalized.includes("exec")) return <Terminal size={size} />;
@@ -1334,15 +1356,14 @@ function ToolCallList({ message }: { message: SessionMessage }) {
   return (
     <div className="tool-call-list">
       {calls.map((call, index) => {
-        // The Thinking Tool carries prose, not parameters, so render the reasoning
-        // itself inside the ordinary tool-call card instead of raw JSON.
+        // Display public summary arguments, never its execution acknowledgement.
         const thinking = isThinkTool(call.name) ? thinkToolText(call.arguments) : "";
         const preview = thinking || call.arguments;
         return (
           <details className="tool-call-card" key={`${call.name}-${index}`}>
             <summary>
               <span className="trace-icon"><ToolGlyph name={call.name} /></span>
-              <span><strong>{call.name}</strong><small>{t(thinking ? "推理记录" : "模型调用")}</small></span>
+              <span><strong>{call.name}</strong><small>{t(thinking ? "分析与计划摘要" : "模型调用")}</small></span>
               {preview && <code>{preview.replace(/\s+/g, " ").slice(0, 90)}</code>}
               <ChevronDown size={13} />
             </summary>
@@ -1366,12 +1387,12 @@ function ToolCallList({ message }: { message: SessionMessage }) {
  */
 interface InlineLiveRow { turn: LiveTurn; running: boolean; first: number }
 
-const Message = memo(function Message({ message, preferences, live }: { message: SessionMessage; preferences: UiPreferences; live?: InlineLiveRow }) {
+const Message = memo(function Message({ message, preferences, thinkingStyle, live, commandOwner }: { message: SessionMessage; preferences: UiPreferences; thinkingStyle: ThinkingOutputStyle; live?: InlineLiveRow; commandOwner?: MarkdownCommandOwner }) {
   const { language, t } = useI18n();
   const text = messageText(message.content, language);
   const reasoning = messageReasoningText(message);
   const calls = toolCallRecords(message);
-  const visibleReasoning = preferences.showReasoning && Boolean(reasoning);
+  const visibleReasoning = preferences.showReasoning && thinkingStyle !== "hidden" && Boolean(reasoning);
   const visibleCalls = preferences.showToolCalls && calls.length > 0;
   // Older sessions can contain a model's provisional prose alongside a pure
   // deep_think call. It is not the final answer (the call asks the model to
@@ -1410,7 +1431,7 @@ const Message = memo(function Message({ message, preferences, live }: { message:
           }
           const value = messageText([part], language);
           return value ? <div key={index} className="user-text">{value}</div> : null;
-        }) : visibleText && (message.role === "assistant" ? <StreamingMarkdown key="answer" running={live?.running ?? false}>{visibleText}</StreamingMarkdown> : <div className="user-text">{visibleText}</div>)}
+        }) : visibleText && (message.role === "assistant" ? <StreamingMarkdown key="answer" running={live?.running ?? false} commandOwner={commandOwner}>{visibleText}</StreamingMarkdown> : <div className="user-text">{visibleText}</div>)}
         {live?.running && !user && <div className="typing"><span /><span /><span /></div>}
       </div>
     </article>
@@ -1462,7 +1483,7 @@ function InlineError({ detail }: { detail: string }) {
   );
 }
 
-const LiveMessage = memo(function LiveMessage({ turn, running, preferences }: { turn: LiveTurn; running: boolean; preferences: UiPreferences }) {
+const LiveMessage = memo(function LiveMessage({ turn, running, preferences, thinkingStyle, commandOwner }: { turn: LiveTurn; running: boolean; preferences: UiPreferences; thinkingStyle: ThinkingOutputStyle; commandOwner?: MarkdownCommandOwner }) {
   const { t } = useI18n();
   const userName = preferences.userDisplayName || t("你");
   const liveStatus = turn.error ? t("失败") : running ? t("正在处理") : turn.stopped ? t("已停止") : t("已完成");
@@ -1482,13 +1503,13 @@ const LiveMessage = memo(function LiveMessage({ turn, running, preferences }: { 
         <div className="message-heading"><div className="message-avatar"><img src={new URL("reverie-avatar.png", document.baseURI).href} alt="" /></div><strong>Reverie</strong><span className={`live-status ${liveStatusClass}`}>{liveStatus}</span></div>
         <div className="message-body">
           {(turn.segments ?? []).map((segment, index) => segment.kind === "activity"
-            ? preferences.showLiveActivity && <ActivityGroup key={index} events={segment.events} />
+            ? <ActivityGroup key={index} events={segment.events} showTechnical={preferences.showLiveActivity} thinkingStyle={thinkingStyle} running={running} />
             : segment.kind === "reasoning"
-              ? preferences.showReasoning && <HistoryReasoning key={index} text={segment.text} defaultExpanded={preferences.expandReasoning} active={running && index === (turn.segments?.length ?? 0) - 1} />
+              ? preferences.showReasoning && thinkingStyle !== "hidden" && <HistoryReasoning key={index} text={segment.text} defaultExpanded={preferences.expandReasoning} active={running && index === (turn.segments?.length ?? 0) - 1} />
               : segment.kind === "view"
                 ? <InteractiveView key={`view-${segment.view.viewId || index}`} segment={segment.view} />
-                : <StreamingMarkdown key={index} running={running}>{visibleOutput(segment.text)}</StreamingMarkdown>)}
-          {!turn.segments?.length && turn.assistantText && <StreamingMarkdown running={running}>{visibleOutput(turn.assistantText)}</StreamingMarkdown>}
+                : <StreamingMarkdown key={index} running={running} commandOwner={commandOwner}>{visibleOutput(segment.text)}</StreamingMarkdown>)}
+          {!turn.segments?.length && turn.assistantText && <StreamingMarkdown running={running} commandOwner={commandOwner}>{visibleOutput(turn.assistantText)}</StreamingMarkdown>}
           {running && <div className="typing"><span /><span /><span /></div>}
           {turn.error && <InlineError detail={turn.error} />}
         </div>
@@ -1652,6 +1673,7 @@ function ContextRing({ usage }: { usage: ContextUsage | null }) {
             ))}
           </ul>
           <div className="context-ring-foot">
+            {usage.compaction_policy?.mode === "assistant_messages" && <span>{t("context.usage.messageMode", { count: usage.compaction_policy.original_assistant_messages, threshold: usage.compaction_policy.threshold })}</span>}
             <span>{t("context.usage.remaining", { tokens: formatTokens(usage.remaining_tokens) })}</span>
             <span className="context-ring-approx" title={nativeEstimate ? t("context.usage.native_detail") : usage.tokenizer.detail}>{t(nativeEstimate ? usage.basis === "native_next_request_estimate" ? "context.usage.next_request" : "context.usage.native" : usage.usage_source === "api" ? "context.usage.api" : usage.usage_source === "mixed" ? "context.usage.mixed" : usage.tokenizer.exact ? "context.usage.local" : "context.usage.approx")}</span>
           </div>
@@ -1991,15 +2013,17 @@ function HistoryChunk({ children }: { children: ReactNode }) {
   return <div className="history-render-chunk is-static" ref={outer}><div className="history-chunk-content" ref={content}>{children}</div></div>;
 }
 
-const HistoryMessages = memo(function HistoryMessages({ messages, preferences, transcript, readingKey, sessionId, live, before, loadPage }: {
+const HistoryMessages = memo(function HistoryMessages({ messages, preferences, thinkingStyle, transcript, readingKey, sessionId, live, before, loadPage, commandOwner }: {
   messages: SessionMessage[];
   preferences: UiPreferences;
+  thinkingStyle: ThinkingOutputStyle;
   transcript: RefObject<HTMLDivElement | null>;
   readingKey: string;
   sessionId: string;
   live?: InlineLiveRow;
   before?: number | null;
   loadPage?: () => Promise<void>;
+  commandOwner?: MarkdownCommandOwner;
 }) {
   const { t } = useI18n();
   const [start, setStart] = useState(() => readingPositions.get(readingKey)?.first ?? Math.max(0, messages.length - HISTORY_PAGE_SIZE));
@@ -2068,10 +2092,10 @@ const HistoryMessages = memo(function HistoryMessages({ messages, preferences, t
     return () => container.removeEventListener("scroll", onScroll);
   }, [first, before, transcript, loadEarlier]);
   const renderRow = (row: typeof rows[number]) => row.kind === "activity"
-      ? (preferences.showToolCalls || preferences.showToolResults) && <ActivityGroup key={`activity-${offset + first + row.index}`} events={row.events.map(event => ({ ...event, ...(!preferences.showToolCalls ? { arguments: undefined } : {}), ...(!preferences.showToolResults ? { output: undefined } : {}) }))} defaultExpanded={preferences.expandToolResults} />
+      ? <ActivityGroup key={`activity-${offset + first + row.index}`} events={row.events.map(event => isThinkTool(event.tool_name) ? event : ({ ...event, ...(!preferences.showToolCalls ? { arguments: undefined } : {}), ...(!preferences.showToolResults ? { output: undefined } : {}) }))} showTechnical={preferences.showToolCalls || preferences.showToolResults} thinkingStyle={thinkingStyle} defaultExpanded={preferences.expandToolResults} />
       : row.kind === "view"
         ? <InteractiveView key={`view-${row.view.viewId || first + row.index}`} segment={row.view} />
-        : <Message key={`${row.message.role}-${offset + first + row.index}`} message={row.message} preferences={preferences} live={live && first + row.index >= live.first ? live : undefined} />;
+        : <Message key={`${row.message.role}-${offset + first + row.index}`} message={row.message} preferences={preferences} thinkingStyle={thinkingStyle} live={live && first + row.index >= live.first ? live : undefined} commandOwner={commandOwner} />;
   return <>
     {(first > 0 || before) ? <button type="button" className="history-load-earlier" disabled={earlierBusy} aria-busy={earlierBusy} onClick={() => void loadEarlier()}>{t("加载更早的消息")}</button> : null}
     {chunks.map(chunk => <HistoryChunk key={chunk.key}>
@@ -2091,6 +2115,7 @@ function ChatView({
   controls,
   session,
   liveTurn,
+  thinkingStyle,
   running,
   prompt,
   setPrompt,
@@ -2114,6 +2139,8 @@ function ChatView({
   renameSession,
   forkSession,
   rewindSession,
+  exportSession,
+  exporting,
   deleteSession,
   preferences,
   updatePreferences,
@@ -2128,6 +2155,7 @@ function ChatView({
   controls: InputControls | null;
   session: SessionState | null;
   liveTurn: LiveTurn | null;
+  thinkingStyle: ThinkingOutputStyle;
   running: boolean;
   prompt: string;
   setPrompt: (prompt: string) => void;
@@ -2151,13 +2179,15 @@ function ChatView({
   renameSession: () => void;
   forkSession: () => void;
   rewindSession: () => void;
+  exportSession: (format: "markdown" | "json") => void;
+  exporting: boolean;
   deleteSession: () => void;
   preferences: UiPreferences;
   updatePreferences: (patch: Partial<UiPreferences>) => void;
   approval: Record<string, unknown> | null;
   resolveApproval: (decision: ApprovalDecision, message?: string) => void;
   question: UserInputRequest | null;
-  resolveQuestion: (answer: string | undefined, cancelled: boolean) => Promise<void>;
+  resolveQuestion: (answer: string | undefined, cancelled: boolean, selectedOptionId?: string) => Promise<void>;
   questionDrafts: Map<string,UserQuestionDraft>;
   contextUsage: ContextUsage | null;
   loadHistoryPage?: () => Promise<void>;
@@ -2165,6 +2195,9 @@ function ChatView({
   const { t } = useI18n();
   const transcript = useRef<HTMLDivElement>(null);
   const transcriptContent = useRef<HTMLDivElement>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  useEffect(() => setExportOpen(false), [session?.id]);
+  const recordCount = useMemo(() => visibleSessionMessages(session?.messages ?? []).length, [session?.messages]);
   const visibleMessages = useMemo(
     () => resolveToolResultNames(visibleSessionMessages(liveTurn?.historyMessageCount === undefined ? session?.messages ?? [] : (session?.messages ?? []).slice(0, liveTurn.historyMessageCount))),
     [session?.messages, liveTurn?.historyMessageCount],
@@ -2176,8 +2209,10 @@ function ChatView({
   const taskListEvent = [...(liveTurn?.events ?? [])].reverse().find(event => Array.isArray(event.task_list));
   const tasks = taskListEntries(taskListEvent?.task_list ?? session?.metadata?.task_list);
   const runState = asRecord(session?.metadata?.prompt_run).state;
-  const resumable = runState === "running" || runState === "interrupted";
+  const resumable = runState === "running" || runState === "interrupted"
+    || session?.metadata?.assistant_id === "aio" && (runState === "queued" || runState === "paused");
   const inputOwner = controls;
+  const commandOwner = useMemo(() => sessionBusy ? undefined : replyCommandOwner(session, controls), [session, sessionBusy, controls?.projectRoot, controls?.sessionId, controls?.assistantId]);
   const readingKey=ownerKey(inputOwner?.projectRoot || "",session?.id || "new");
   const followOutput = useRef(true);
   const hasTranscriptContent = visibleMessages.length > 0 || Boolean(liveTurn);
@@ -2227,9 +2262,16 @@ function ChatView({
     <div className={`chat-view ${hasTranscriptContent ? "" : "is-empty"}`}>
       <div className="conversation-top">
           <div className="conversation-header">
-            <div><strong>{session?.name || t("新对话")}</strong>{hasTranscriptContent && <span>{t("chat.recordCount", { count: visibleMessages.length })}</span>}</div>
+            <div><strong>{session?.name || t("新对话")}</strong>{hasTranscriptContent && <span>{t("chat.recordCount", { count: recordCount })}</span>}</div>
             <div className="conversation-actions">
               <ConversationDisplay preferences={preferences} update={updatePreferences} />
+              <div className="conversation-export">
+                <IconButton label={t("导出会话")} onClick={() => setExportOpen(open => !open)} disabled={!session || sessionBusy || exporting}>{exporting ? <RefreshCw className="spin" size={14} /> : <Download size={14} />}</IconButton>
+                {exportOpen && <FloatingMenu label={t("导出会话")} className="small-popover" close={() => setExportOpen(false)}>
+                  <button type="button" onClick={() => { setExportOpen(false); exportSession("markdown"); }}>{t("导出 Markdown")}</button>
+                  <button type="button" onClick={() => { setExportOpen(false); exportSession("json"); }}>{t("导出 JSON")}</button>
+                </FloatingMenu>}
+              </div>
               <IconButton label={t("重命名会话")} onClick={renameSession} disabled={!session || running || sessionBusy}><Pencil size={14} /></IconButton>
               <IconButton label={t("分叉会话")} onClick={forkSession} disabled={!session || running || sessionBusy || visibleMessages.length === 0}><Copy size={14} /></IconButton>
               <IconButton label={t("回退上一轮")} onClick={rewindSession} disabled={!session || running || sessionBusy || !canRewind}><RotateCcw size={14} /></IconButton>
@@ -2243,8 +2285,8 @@ function ChatView({
           <WelcomeHeader workspace={projectNameFromPath(inputOwner?.projectRoot || "")} />
         ) : (
           <div className="message-column" ref={transcriptContent}>
-            <HistoryMessages key={`history:${readingKey}`} messages={renderedHistory} preferences={preferences} transcript={transcript} readingKey={readingKey} sessionId={session?.id ?? ""} live={inlineLive} before={session?.before} loadPage={loadHistoryPage} />
-            {liveTurn && !inlineMessages && <LiveMessage key={`live:${readingKey}`} turn={liveTurn} running={running} preferences={preferences} />}
+            <HistoryMessages key={`history:${readingKey}`} messages={renderedHistory} preferences={preferences} thinkingStyle={thinkingStyle} transcript={transcript} readingKey={readingKey} sessionId={session?.id ?? ""} live={inlineLive} before={session?.before} loadPage={loadHistoryPage} commandOwner={commandOwner} />
+            {liveTurn && !inlineMessages && <LiveMessage key={`live:${readingKey}`} turn={liveTurn} running={running} preferences={preferences} thinkingStyle={thinkingStyle} commandOwner={commandOwner} />}
           </div>
         )}
       </div>
@@ -2388,12 +2430,16 @@ function Toggle({ checked, onChange, disabled = false, label }: { checked: boole
 
 function SkillsView({
   skills,
+  readerOwner,
+  canRead,
   pinSkill,
   unpinSkill,
   clearPinned,
   refresh,
 }: {
   skills: SkillsState;
+  readerOwner: SkillReaderOwner;
+  canRead: boolean;
   pinSkill: (name: string) => void;
   unpinSkill: (name: string) => void;
   clearPinned: () => void;
@@ -2401,6 +2447,8 @@ function SkillsView({
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
+  const [reading, setReading] = useState<SkillRecord | null>(null);
+  useEffect(() => setReading(null), [skills.records]);
   const pinnedCount = skills.pinned.names.length + skills.pinned.unresolved.length;
   const full = pinnedCount >= skills.pinned.max;
   const visible = useMemo(() => {
@@ -2427,6 +2475,7 @@ function SkillsView({
   });
   return (
     <div className="page-scroll skills-page">
+      {reading && <SkillReader skill={reading} owner={readerOwner} close={() => setReading(null)} />}
       <PageHeader
         icon={<Sparkles size={20} />}
         title={t("技能")}
@@ -2489,6 +2538,7 @@ function SkillsView({
                 <details className="skill-description"><summary><span>{record.description}</span><ChevronDown size={13}/></summary><code>{record.path}</code></details>
               </div>
               <div className="plugin-toggles">
+                <button type="button" className="secondary-button" aria-label={`${t("查看正文")} ${record.name}`} disabled={!canRead || record.shadowed} title={record.shadowed ? shadowHint(record) : !canRead ? t("当前内核尚不支持读取技能正文。") : undefined} onClick={() => setReading(record)}>{t("查看正文")}</button>
                 {record.pinned ? (
                   <button type="button" className="secondary-button danger-ghost" onClick={() => unpinSkill(record.name)}><X size={13} />{t("取消固定")}</button>
                 ) : (
@@ -2512,13 +2562,21 @@ function SkillsView({
   );
 }
 
-function RecoveryView({ recovery, rollback }: { recovery: RecoveryState; rollback: (checkpointId: string) => void }) {
+function RecoveryView({ controller, rollback, busy }: { controller: ReturnType<typeof useRecovery>; rollback: (checkpointId: string) => void; busy: boolean }) {
   const { language, t } = useI18n();
+  const recovery: RecoveryState = controller.recovery ?? { summary: {}, checkpoints: [], operations: [] };
   const total = Number(recovery.summary.total_operations ?? recovery.operations.length);
   const files = (recovery.summary.modified_files as string[] | undefined) ?? [];
   return (
     <div className="page-scroll">
       <PageHeader icon={<ArchiveRestore size={20} />} title={t("恢复与历史")} description={t("检查操作记录和自动检查点，并在明确确认后恢复会话与文件。")} />
+      <div className="section-heading"><div><p>{t("磁盘恢复仅覆盖内核跟踪的文件创建与修改，不会撤销未跟踪的外部副作用。")}</p></div><button type="button" className="secondary-button" disabled={controller.loading || Boolean(controller.pending)} onClick={() => void controller.refresh()}>{t("刷新")}</button>{controller.pending && <button type="button" className="secondary-button" disabled={controller.pending.stopping} onClick={() => void controller.stop()}>{t("停止")}</button>}</div>
+      {controller.loading && <div role="status">{t("正在读取恢复状态")}</div>}
+      {controller.pending && <div role="status">{t(controller.pending.stopping ? "正在请求停止，等待原恢复操作结束" : "正在恢复检查点")} · {controller.pending.phase}</div>}
+      {controller.error && <div role="alert" className="persistent-error">{controller.error}</div>}
+      {controller.uncertain && <div role="status">{t(controller.inspected ? "上次恢复请求结果不确定。当前状态已刷新，重试需要重新明确确认。" : "恢复请求结果不确定。请先刷新状态，不会自动重试。")}</div>}
+      {recovery.diagnostic?.code && <div role="status">{recovery.diagnostic.code}</div>}
+      {controller.result && <details><summary>{t("恢复结果")} · {controller.result.status}</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(controller.result, null, 2)}</pre></details>}
       <div className="metric-grid">
         <div><Database size={16} /><span>{t("操作记录")}</span><strong>{total}</strong></div>
         <div><FileText size={16} /><span>{t("已修改文件")}</span><strong>{files.length}</strong></div>
@@ -2531,7 +2589,7 @@ function RecoveryView({ recovery, rollback }: { recovery: RecoveryState; rollbac
             <div className="recovery-item" key={checkpoint.id}>
               <div className="timeline-dot"><Clock3 size={13} /></div>
               <div><strong>{t(checkpoint.description)}</strong><span>{formatTime(checkpoint.created_at, language)} · {t("recovery.checkpointMeta", { messages: checkpoint.message_count, files: checkpoint.file_checkpoints.length })}</span></div>
-              <button type="button" className="secondary-button danger-ghost" onClick={() => rollback(checkpoint.id)}><RotateCcw size={13} />{t("恢复")}</button>
+              <button type="button" className="secondary-button danger-ghost" disabled={busy || !controller.canRestore || checkpoint.session_id !== controller.owner.sessionId} onClick={() => rollback(checkpoint.id)}><RotateCcw size={13} />{t("恢复")}</button>
             </div>
           ))}
           {recovery.checkpoints.length === 0 && <div className="empty-row">{t("当前工作区还没有检查点")}</div>}
@@ -2540,12 +2598,13 @@ function RecoveryView({ recovery, rollback }: { recovery: RecoveryState; rollbac
       <section className="page-section">
         <div className="section-heading"><div><h2>{t("最近操作")}</h2><p>{t("内核记录的提问、工具调用和文件操作。")}</p></div></div>
         <div className="operation-list">
-          {recovery.operations.slice().reverse().slice(0, 100).map((operation) => (
+          {recovery.operations.slice(0, 100).map((operation) => (
             <div key={operation.id}><span className="operation-type">{operation.operation_type.replaceAll("_", " ")}</span><strong>{t(operation.description)}</strong><time>{formatTime(operation.timestamp, language)}</time></div>
           ))}
           {recovery.operations.length === 0 && <div className="empty-row">{t("还没有操作历史")}</div>}
         </div>
       </section>
+      {Boolean(recovery.journals?.length) && <section className="page-section"><h2>{t("恢复日志")}</h2><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(recovery.journals, null, 2)}</pre></section>}
     </div>
   );
 }
@@ -2630,7 +2689,7 @@ function ProviderFieldControl({ field, value, configured, update, reveal }: { fi
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   if (field.kind === "bool") return <Toggle checked={Boolean(value)} onChange={(checked) => update(field.key, checked)} />;
-  if (field.kind === "choice") return <select value={String(value ?? "")} onChange={(event) => update(field.key, event.target.value)}>{(field.choices ?? []).map((choice) => <option key={choice} value={choice}>{choice}</option>)}</select>;
+  if (field.kind === "choice") return <select value={String(value ?? "")} onChange={(event) => update(field.key, event.target.value)}>{(field.choices ?? []).map((choice) => <option key={choice} value={choice}>{field.labels?.[choice] ?? choice}</option>)}</select>;
   const type = field.kind === "secret" && !visible ? "password" : field.kind === "int" || field.kind === "float" ? "number" : "text";
   const hasValue = String(value ?? "").length > 0;
   // Eye toggles visibility; for a configured secret with nothing yet loaded, it
@@ -2845,7 +2904,7 @@ function CustomProviderModal({
   provider: CustomProviderRecord | null;
   formats: CustomProviderFormat[];
   close: () => void;
-  save: (values: { name: string; base_url: string; api_key: string; api_key_env: string; format: string }, clearApiKey: boolean) => void;
+  save: (values: { name: string; base_url: string; api_key: string; api_key_env: string; format: string; custom_headers?: Record<string, string> }, clearApiKey: boolean) => void;
   reveal?: () => Promise<string>;
 }) {
   const { t } = useI18n();
@@ -2864,9 +2923,11 @@ function CustomProviderModal({
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [keyValid, setKeyValid] = useState(true);
+  const [headersValid, setHeadersValid] = useState(true);
+  const [headerPatch, setHeaderPatch] = useState<Record<string, string> | undefined>();
   const update = (key: keyof typeof values, value: string) => setValues((current) => ({ ...current, [key]: value }));
   // An existing provider already has a stored key, so only a new one must supply it.
-  const valid = keyValid && Boolean(values.name.trim() && values.base_url.trim() && (editing || values.api_key.trim() || values.api_key_env.trim()));
+  const valid = keyValid && headersValid && Boolean(values.name.trim() && values.base_url.trim() && (editing || values.api_key.trim() || values.api_key_env.trim()));
   // The stored key was pulled into the field and then emptied: an explicit clear.
   const clearApiKey = editing && configured && revealed && values.api_key.trim() === "";
   const activeFormat = formats.find((item) => item.id === values.format);
@@ -2894,7 +2955,7 @@ function CustomProviderModal({
         aria-labelledby="custom-provider-title"
         tabIndex={-1}
         onMouseDown={(event) => event.stopPropagation()}
-        onSubmit={(event) => { event.preventDefault(); if (valid) save(values, clearApiKey); }}
+        onSubmit={(event) => { event.preventDefault(); if (valid) save({ ...values, ...(headerPatch === undefined ? {} : { custom_headers: headerPatch }) }, clearApiKey); }}
       >
         <div className="form-modal-header">
           <div>
@@ -2934,6 +2995,7 @@ function CustomProviderModal({
             </select>
           </label>
         </div>
+        {editing && <RequestHeadersEditor change={(headers, valid) => { setHeaderPatch(headers); setHeadersValid(valid); }} />}
         {activeFormat && <p className="form-modal-hint">{t(activeFormat.description)}</p>}
         <div className="form-modal-footer">
           <button type="button" className="secondary-button" onClick={close}>{t("取消")}</button>
@@ -3034,6 +3096,8 @@ function ProviderSettings({
   editStandard,
   deleteStandard,
   customProviders,
+  refreshModels,
+  refreshing,
 }: {
   state: DesktopState;
   selectModel: (source: ModelSource, model: ModelRecord) => void;
@@ -3043,6 +3107,8 @@ function ProviderSettings({
   editStandard: (index: number, model: ModelRecord) => void;
   deleteStandard: (index: number, profileId?: string) => void;
   customProviders: CustomProviderControls;
+  refreshModels: (source: string) => Promise<void>;
+  refreshing: ReadonlySet<string>;
 }) {
   const { t } = useI18n();
   const [sourceId, setSourceId] = useState(state.models.active_source);
@@ -3052,15 +3118,25 @@ function ProviderSettings({
   const source = sources.find((item) => item.id === sourceId) ?? sources[0];
   const [patch, setPatch] = useState<Record<string, unknown>>({});
   const [keyValid, setKeyValid] = useState(true);
-  useEffect(() => { setPatch({}); setKeyValid(true); }, [source?.id]);
+  const [headersValid, setHeadersValid] = useState(true);
+  useEffect(() => { setPatch({}); setKeyValid(true); setHeadersValid(true); }, [source?.id]);
+  const openCodeRefreshed = useRef(false);
+  useEffect(() => {
+    if (!openCodeRefreshed.current && sources.some((item) => item.id === "opencode")) {
+      openCodeRefreshed.current = true;
+      void refreshModels("opencode");
+    }
+  }, [sources, refreshModels]);
   if (!source) return null;
+  const configFields = source.config_fields ?? [];
+  const supportsRequestHeaders = source.id === "opencode" || source.id === "codex";
   const valueFor = (field: ConfigField) => field.key in patch ? patch[field.key] : source.config?.values[field.key];
   const sourceDescription = source.id === "standard"
     ? t("管理任意 OpenAI、Anthropic、Responses 或请求兼容模型。")
     : source.id === "agnes" && source.modalities
       ? t("provider.liveCatalog", { llm: source.modalities.llm, tti: source.modalities.tti, ttv: source.modalities.ttv, catalog: t(source.modalities.live ? "官方实时目录" : "内置回退目录") })
       : source.id === "opencode"
-        ? t(source.catalog_live ? "provider.opencodeLive" : "provider.opencodeBuiltin", { count: source.models.length })
+        ? t(source.catalog_live ? "provider.opencodeLive" : source.catalog_stale ? "provider.opencodeStale" : "provider.opencodeUnavailable", { count: source.models.length })
         : t("provider.modelCount", { count: source.models.length });
   return (
     <div className="provider-settings">
@@ -3074,15 +3150,17 @@ function ProviderSettings({
         <div className="section-heading">
           <div><h2>{source.display_name}</h2><p>{sourceDescription}</p></div>
           {source.id === "standard" && <button type="button" className="primary-button small" onClick={addStandard}><Plus size={14} />{t("添加模型")}</button>}
+          {source.id === "opencode" && <button type="button" className="primary-button small" disabled={refreshing.has(source.id)} onClick={() => void refreshModels(source.id)}><RefreshCw size={14} />{t("刷新目录")}</button>}
         </div>
         <div className="settings-model-grid">
           {source.models.map((model, index) => (
             <div className={`settings-model-card ${source.active && isSelectedModel(source, model) ? "active" : ""}`} key={model.profile_id || model.id}>
-              <button type="button" className="model-card-main" onClick={() => selectModel(source, model)}>
+              <button type="button" className="model-card-main" disabled={refreshing.has(source.id) || model.selectable === false || source.catalog_stale === true} onClick={() => selectModel(source, model)}>
                 <div><strong>{model.display_name}</strong><span title={model.id}>{model.id}</span></div>
                 {source.active && isSelectedModel(source, model) ? <CheckCircle2 size={16} /> : <Circle size={14} />}
               </button>
               <p>{t(model.description)}</p>
+              {model.unavailable_reason && <p>{model.unavailable_reason}</p>}
               <div className="tag-row"><span>{formatTokens(model.context_length)} {t("上下文")}</span>{model.vision && <span>{t("视觉")}</span>}{model.tool_calling && <span>{t("工具")}</span>}{model.reasoning.control !== "none" && <span>{t(model.reasoning.control)}</span>}</div>
               {source.id === "standard" && (
                 <div className="model-card-actions">
@@ -3101,19 +3179,19 @@ function ProviderSettings({
             </div>
           )}
         </div>
-        {source.config_fields.length > 0 && (
+        {(configFields.length > 0 || supportsRequestHeaders) && (
           <div className="provider-config">
-            <div className="section-heading"><div><h2>{t("连接配置")}</h2><p>{t("点击眼睛可查看已保存的密钥；清空并保存即可移除。")}</p></div><button type="button" className="primary-button small" onClick={() => {
+            <div className="section-heading"><div><h2>{t("连接配置")}</h2><p>{t(configFields.length ? "点击眼睛可查看已保存的密钥；清空并保存即可移除。" : "headers.replaceHint")}</p></div><button type="button" className="primary-button small" onClick={() => {
               // A configured secret explicitly emptied in the patch is a clear
               // request; the backend skips blank secrets otherwise, so translate
               // it into an explicit clearFields entry.
-              const clearFields = source.config_fields
+              const clearFields = configFields
                 .filter((field) => field.kind === "secret" && Boolean(source.config?.configured_secrets[field.key]) && field.key in patch && String(patch[field.key] ?? "") === "")
                 .map((field) => field.key);
               saveProvider(source, patch, clearFields);
-            }} disabled={!keyValid || !Object.keys(patch).length}>{t("保存")}</button></div>
+            }} disabled={!keyValid || !headersValid || !Object.keys(patch).length}>{t("保存")}</button></div>
             <div className="form-grid">
-              {source.config_fields.filter((field) => field.key !== "api_key_env").map((field) => {
+              {configFields.filter((field) => field.key !== "api_key_env").map((field) => {
                 const FieldContainer = field.key === "api_key" ? "div" : "label";
                 return (
                 <FieldContainer key={field.key} className={field.key === "api_key" ? "api-key-label" : undefined}><span>{t(field.label)}{field.optional && <small>{t("可选")}</small>}</span>{field.key === "api_key" ? (
@@ -3123,6 +3201,9 @@ function ProviderSettings({
                 ) : <ProviderFieldControl field={field} value={valueFor(field)} configured={Boolean(source.config?.configured_secrets[field.key])} update={(key, value) => setPatch((current) => ({ ...current, [key]: value }))} reveal={field.kind === "secret" ? () => revealSecret({ kind: "provider", source: source.id, field: field.key }) : undefined} />}</FieldContainer>
               ); })}
             </div>
+            {supportsRequestHeaders && <RequestHeadersEditor key={source.id} change={(headers, valid) => {
+              setHeadersValid(valid); setPatch(current => { const next = { ...current }; if (headers === undefined) delete next.custom_headers; else next.custom_headers = headers; return next; });
+            }} />}
           </div>
         )}
       </div>
@@ -3132,11 +3213,13 @@ function ProviderSettings({
 }
 
 function ImageProviderSettings({
+  error,
   imageModels,
   selectImageModel,
   refresh,
 }: {
   imageModels: ImageModelSourcesState | null;
+  error: string;
   selectImageModel: (source: string, model: ImageModelRecord) => void;
   refresh: () => void;
 }) {
@@ -3147,7 +3230,7 @@ function ImageProviderSettings({
   // Follow the active source once the catalog arrives, until the user picks a tab.
   useEffect(() => { if (!sourceId && imageModels) setSourceId(imageModels.active_source); }, [imageModels, sourceId]);
   if (!imageModels) {
-    return <div className="empty-panel compact"><Image size={22} /><strong>{t("正在加载生图模型…")}</strong></div>;
+    return <div className="empty-panel compact"><Image size={22} />{error ? <><strong>{t("生图模型")}</strong><p role="alert">{error}</p><button type="button" className="secondary-button" onClick={refresh}>{t("刷新目录")}</button></> : <strong>{t("正在加载生图模型…")}</strong>}</div>;
   }
   const sources = imageModels.sources;
   const source = sources.find((item) => item.id === sourceId) ?? sources[0];
@@ -3155,6 +3238,7 @@ function ImageProviderSettings({
   const needsKey = source.requires_api_key && !source.api_key_available;
   return (
     <div className="provider-settings">
+      {error && <p role="alert" className="persistent-error">{error}</p>}
       <div className="provider-tabs">
         {sources.map((item) => <button type="button" key={item.id} className={item.id === source.id ? "active" : ""} onClick={() => setSourceId(item.id)}>{item.display_name}{item.active && <span />}</button>)}
       </div>
@@ -3205,6 +3289,9 @@ function ImageProviderSettings({
 
 function SettingsView({
   state,
+  settingsTarget,
+  setSettingsTarget,
+  openAiO,
   updateSetting,
   selectModel,
   saveProvider,
@@ -3213,6 +3300,8 @@ function SettingsView({
   editStandard,
   deleteStandard,
   customProviders,
+  refreshModels,
+  refreshingModels,
   paths,
   selectCoreData,
   theme,
@@ -3223,9 +3312,13 @@ function SettingsView({
   clearBackground,
   imageModels,
   refreshImageModels,
+  imageModelsError,
   selectImageModel,
 }: {
   state: DesktopState;
+  settingsTarget: 'conversation' | 'workspace';
+  setSettingsTarget: (target: 'conversation' | 'workspace') => void;
+  openAiO: (id: string, workspace?: string) => void;
   updateSetting: (key: string, value: unknown) => void;
   selectModel: (source: ModelSource, model: ModelRecord) => void;
   saveProvider: (source: ModelSource, patch: Record<string, unknown>, clearFields?: string[]) => void;
@@ -3234,6 +3327,8 @@ function SettingsView({
   editStandard: (index: number, model: ModelRecord) => void;
   deleteStandard: (index: number, profileId?: string) => void;
   customProviders: CustomProviderControls;
+  refreshModels: (source: string) => Promise<void>;
+  refreshingModels: ReadonlySet<string>;
   paths: DesktopPaths | null;
   selectCoreData: () => void;
   theme: ThemePreference;
@@ -3244,6 +3339,7 @@ function SettingsView({
   clearBackground: () => void;
   imageModels: ImageModelSourcesState | null;
   refreshImageModels: () => void;
+  imageModelsError: string;
   selectImageModel: (source: string, model: ImageModelRecord) => void;
 }) {
   const { t } = useI18n();
@@ -3263,11 +3359,15 @@ function SettingsView({
         <button type="button" className={tab === "appearance" ? "active" : ""} onClick={() => setTab("appearance")}><Palette size={15} />{t("外观")}</button>
         <button type="button" className={tab === "conversation" ? "active" : ""} onClick={() => setTab("conversation")}><MessageSquare size={15} />{t("对话显示")}</button>
         <button type="button" className={tab === "models" ? "active" : ""} onClick={() => setTab("models")}><Brain size={15} />{t("模型与提供商")}</button>
-        <button type="button" className={tab === "images" ? "active" : ""} onClick={() => setTab("images")}><Image size={15} />{t("生图模型")}</button>
+        <button type="button" className={tab === "images" ? "active" : ""} onClick={() => setTab("images")}><Image size={15} />{t(state.settings.media ? "图像与视频" : "生图模型")}</button>
         <button type="button" className={tab === "statistics" ? "active" : ""} onClick={() => setTab("statistics")}><Activity size={15} />{t("统计")}</button>
         <button type="button" className={tab === "about" ? "active" : ""} onClick={() => setTab("about")}><Info size={15} />{t("关于")}</button>
       </div>
       <div className="settings-content">
+        {(!state.capabilities || state.capabilities.actions.includes("aioState")) && <AiOPanel open={openAiO} />}
+        <section className="preference-section settings-scope">
+          <label className="setting-row"><strong>配置范围</strong><select aria-label="配置范围" value={settingsTarget} onChange={event => setSettingsTarget(event.target.value as 'conversation' | 'workspace')}><option value="conversation">当前对话配置</option><option value="workspace">工作区默认配置（用于新对话）</option></select></label>
+        </section>
         {tab === "general" && (
           <>
             <PageHeader icon={<SlidersHorizontal size={20} />} title={t("通用设置")} description={t("这些设置由 CLI 内核持久化，TUI 和 GUI 会同步使用。")} />
@@ -3449,13 +3549,13 @@ function SettingsView({
         {tab === "models" && (
           <>
             <PageHeader icon={<Brain size={20} />} title={t("模型与提供商")} description={t("选择模型、配置凭据，并检查模型级思考与多模态能力。")} />
-            <ProviderSettings state={state} selectModel={selectModel} saveProvider={saveProvider} revealSecret={revealSecret} addStandard={addStandard} editStandard={editStandard} deleteStandard={deleteStandard} customProviders={customProviders} />
+            <ProviderSettings state={state} selectModel={selectModel} saveProvider={saveProvider} revealSecret={revealSecret} addStandard={addStandard} editStandard={editStandard} deleteStandard={deleteStandard} customProviders={customProviders} refreshModels={refreshModels} refreshing={refreshingModels} />
           </>
         )}
         {tab === "images" && (
           <>
-            <PageHeader icon={<Image size={20} />} title={t("生图模型")} description={t("选择用于文生图和图片编辑的模型；所选模型会用于内置图片生成工具。")} />
-            <ImageProviderSettings imageModels={imageModels} refresh={refreshImageModels} selectImageModel={selectImageModel} />
+            <PageHeader icon={<Image size={20} />} title={t(state.settings.media ? "图像与视频" : "生图模型")} description={t(state.settings.media ? "分别管理图片与视频连接、默认模型和配置兼容性。" : "选择用于文生图和图片编辑的模型；所选模型会用于内置图片生成工具。")} />
+            {state.settings.media ? <MediaSettings key={state.workspace.project_root} projectRoot={state.workspace.project_root} /> : <ImageProviderSettings error={imageModelsError} imageModels={imageModels} refresh={refreshImageModels} selectImageModel={selectImageModel} />}
           </>
         )}
         {tab === "statistics" && <TokenStatistics key={state.workspace.project_root} projectRoot={state.workspace.project_root} />}
@@ -3587,8 +3687,7 @@ function standardModelDraft(model?: ModelRecord | null): Record<string, unknown>
     endpoint: model.endpoint ?? "",
     max_context_tokens: Number(model.context_length ?? 0) || 128000,
     supports_vision: Boolean(model.vision),
-    // Carried through untouched: the form has no header editor, and dropping
-    // the key here would silently erase headers on every edit.
+    // Keep existing headers unless the user explicitly replaces or clears them.
     ...(model.custom_headers && { custom_headers: { ...model.custom_headers } }),
     api_key_env: model.api_key_source === "config" ? "" : model.api_key_env ?? "",
   };
@@ -3611,11 +3710,13 @@ function StandardModelModal({
   const editing = target !== null;
   const [model, setModel] = useState<Record<string, unknown>>(() => standardModelDraft(target?.model));
   const [keyValid, setKeyValid] = useState(true);
+  const [headerPatch, setHeaderPatch] = useState<Record<string, string>>();
+  const [headersValid, setHeadersValid] = useState(true);
   const [visible, setVisible] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
   const update = (key: string, value: unknown) => setModel((current) => ({ ...current, [key]: value }));
-  const valid = keyValid && Boolean(model.model && model.model_display_name && model.base_url);
+  const valid = keyValid && headersValid && Boolean(model.model && model.model_display_name && model.base_url);
   const keyStored = Boolean(target?.model.api_key_configured);
   // The stored key was pulled into the field and then emptied: an explicit clear.
   const clearApiKey = editing && keyStored && revealed && String(model.api_key ?? "").trim() === "";
@@ -3648,10 +3749,11 @@ function StandardModelModal({
   if (!providerOptions.some(([id]) => id === providerId)) providerOptions.push([providerId, providerId]);
   return (
     <div className="modal-backdrop" onMouseDown={close}>
-      <form ref={dialogRef} className="form-modal" role="dialog" aria-modal="true" aria-labelledby="standard-model-title" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); if (valid) save(model, clearApiKey); }}>
+      <form ref={dialogRef} className="form-modal" role="dialog" aria-modal="true" aria-labelledby="standard-model-title" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); if (valid) save({ ...model, ...(headerPatch === undefined ? {} : { custom_headers: headerPatch }) }, clearApiKey); }}>
         <div className="form-modal-header"><div><h2 id="standard-model-title">{editing ? t("编辑标准模型") : t("添加标准模型")}</h2><p>{t("该模型会同时出现在 TUI、命令行和 GUI 中。")}</p></div><IconButton label={t("关闭")} onClick={close}><X size={16} /></IconButton></div>
          <div className="form-grid single"><label><span>{t("模型 ID")}</span><input autoFocus value={String(model.model ?? "")} onChange={(event) => update("model", event.target.value)} placeholder={t("例如 gpt-5.4")} /></label><label><span>{t("显示名称")}</span><input value={String(model.model_display_name ?? "")} onChange={(event) => update("model_display_name", event.target.value)} placeholder={t("例如 GPT-5.4")} /></label><label><span>{t("提供者")}</span><select value={providerId} onChange={(event) => update("provider", event.target.value)}>{providerOptions.map(([id, label]) => <option key={id} value={id}>{t(label)}</option>)}</select></label><label><span>{t("基础 URL")}</span><input value={String(model.base_url ?? "")} onChange={(event) => update("base_url", event.target.value)} placeholder="https://api.example.com/v1" /></label><label><span>{t("请求路径")}<small>{t("可选")}</small></span><input value={String(model.endpoint ?? "")} onChange={(event) => update("endpoint", event.target.value)} placeholder="/chat/completions" /></label><div className="api-key-label"><span>{t("API 密钥")}{keyStored && !model.api_key_env && <small>{t("点击眼睛查看，清空并保存即可移除")}</small>}</span><ApiKeyEnvironmentField envName={String(model.api_key_env ?? "")} stored={target?.model.api_key_source === "config"} validity={setKeyValid} update={(name) => setModel((current) => ({ ...current, api_key: "", api_key_env: name }))}><div className="field-input-wrap"><input aria-label={t("API 密钥")} type={visible ? "text" : "password"} value={String(model.api_key ?? "")} onChange={(event) => update("api_key", event.target.value)} placeholder={keyStored ? "••••••••" : ""} />{keyStored && <button type="button" aria-label={t("查看/隐藏密钥")} onClick={() => void onEye()} disabled={busy}>{visible ? <EyeOff size={14} /> : <Eye size={14} />}</button>}</div></ApiKeyEnvironmentField></div><label><span>{t("上下文长度")}</span><input type="number" value={Number(model.max_context_tokens)} onChange={(event) => update("max_context_tokens", Number(event.target.value))} /></label><label className="inline-toggle"><span>{t("支持视觉")}</span><Toggle checked={Boolean(model.supports_vision)} onChange={(value) => update("supports_vision", value)} /></label></div>
-        {editing && headerCount > 0 && <p className="form-modal-note">{t("standardModel.headersKept", { count: headerCount })}</p>}
+        <RequestHeadersEditor change={(headers, valid) => { setHeaderPatch(headers); setHeadersValid(valid); }} />
+        {editing && headerCount > 0 && headerPatch === undefined && <p className="form-modal-note">{t("standardModel.headersKept", { count: headerCount })}</p>}
         <div className="form-modal-footer"><button type="button" className="secondary-button" onClick={close}>{t("取消")}</button><button type="submit" className="primary-button" disabled={!valid}>{editing ? t("保存") : t("添加模型")}</button></div>
       </form>
     </div>
@@ -4225,15 +4327,15 @@ function subagentStatusLabel(status: string, t: (key: string) => string): string
 }
 
 function subagentModelName(agent: SubagentSpecRecord): string {
-  return String(agent.model_ref.display_name ?? agent.model_ref.model ?? agent.model_ref.source ?? "—");
+  return String(agent.model_ref.display_name || agent.model_ref.model || agent.model_ref.source || "—");
 }
 
-function SubagentsView() {
+function SubagentsView({ projectRoot }: { projectRoot: string }) {
   const { language, t } = useI18n();
   const [snapshot, setSnapshot] = useState<SubagentsState | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState("all");
   const [selectedRunId, setSelectedRunId] = useState("");
-  const [runLog, setRunLog] = useState<SubagentRunLog | null>(null);
+  const [loadedRunLog, setLoadedRunLog] = useState<SubagentRunLog | null>(null);
   const [runFilter, setRunFilter] = useState("");
   const [detailTab, setDetailTab] = useState<"timeline" | "output">("timeline");
   const [loading, setLoading] = useState(true);
@@ -4247,7 +4349,7 @@ function SubagentsView() {
     loadInFlight.current = true;
     if (foreground) setLoading(true);
     try {
-      const response = await window.reverie.request("getSubagents", {});
+      const response = await window.reverie.request("getSubagents", { projectRoot });
       setSnapshot(response.subagents);
       setError("");
     } catch (loadError) {
@@ -4256,7 +4358,7 @@ function SubagentsView() {
       setLoading(false);
       loadInFlight.current = false;
     }
-  }, []);
+  }, [projectRoot]);
 
   useEffect(() => { void load(true); }, [load]);
 
@@ -4285,21 +4387,22 @@ function SubagentsView() {
   useEffect(() => {
     const sequence = ++logSequence.current;
     if (!selectedRunId) {
-      setRunLog(null);
+      setLoadedRunLog(null);
+      setLogLoading(false);
       return;
     }
     setLogLoading(true);
-    void window.reverie.request("getSubagentRunLog", { runId: selectedRunId }).then((response) => {
-      if (sequence === logSequence.current) setRunLog(response.log);
+    void window.reverie.request("getSubagentRunLog", { projectRoot, runId: selectedRunId }).then((response) => {
+      if (sequence === logSequence.current) setLoadedRunLog(response.log);
     }).catch((logError) => {
       if (sequence === logSequence.current) {
-        setRunLog(null);
+        setLoadedRunLog(null);
         setError(logError instanceof Error ? logError.message : String(logError));
       }
     }).finally(() => {
       if (sequence === logSequence.current) setLogLoading(false);
     });
-  }, [selectedRunId, selectedRun?.ended_at, selectedRun?.status]);
+  }, [projectRoot, selectedRunId, selectedRun?.ended_at, selectedRun?.status]);
 
   const agents = snapshot?.agents ?? [];
   const runs = snapshot?.runs ?? [];
@@ -4308,10 +4411,11 @@ function SubagentsView() {
   const failedCount = runs.filter((run) => run.status.toLowerCase() === "failed").length;
   const selectedAgent = agents.find((agent) => agent.id === selectedRun?.subagent_id);
   const runStatus = selectedRun?.status.toLowerCase() ?? "";
+  const runLog = loadedRunLog?.run.run_id === selectedRunId ? loadedRunLog : null;
   const runOutput = selectedRun?.error || selectedRun?.summary || runLog?.run.error || runLog?.run.summary || "";
 
   return (
-    <div className="page-scroll subagents-page">
+    <div className="page-scroll subagents-page" aria-busy={loading}>
       <PageHeader
         icon={<Bot size={20} />}
         title={t("SubAgents")}
@@ -4319,13 +4423,13 @@ function SubagentsView() {
         action={<button type="button" className="secondary-button" onClick={() => void load(true)} disabled={loading}><RefreshCw className={loading ? "spin" : ""} size={14} />{t("刷新")}</button>}
       />
       <div className="tool-overview subagent-overview">
-        <div><Bot size={17} /><span>{t("已配置代理")}<strong>{agents.length}</strong></span></div>
-        <div><Activity size={17} /><span>{t("正在执行")}<strong>{activeCount}</strong></span></div>
-        <div><CheckCircle2 size={17} /><span>{t("已完成运行")}<strong>{completedCount}</strong></span></div>
-        <div><AlertCircle size={17} /><span>{t("失败运行")}<strong>{failedCount}</strong></span></div>
+        <div><Bot size={17} /><span>{t("已配置代理")}<strong>{snapshot?.available ? agents.length : "—"}</strong></span></div>
+        <div><Activity size={17} /><span>{t("正在执行")}<strong>{snapshot?.available ? activeCount : "—"}</strong></span></div>
+        <div><CheckCircle2 size={17} /><span>{t("已完成运行")}<strong>{snapshot?.available ? completedCount : "—"}</strong></span></div>
+        <div><AlertCircle size={17} /><span>{t("失败运行")}<strong>{snapshot?.available ? failedCount : "—"}</strong></span></div>
       </div>
       {error && <div className="page-loading error"><AlertCircle size={18} />{error}</div>}
-      {snapshot && !snapshot.available ? (
+      {snapshot && (!snapshot.available ? (
         <div className="empty-panel subagent-empty"><Bot size={30} /><strong>{t("当前模式不支持 SubAgents")}</strong><span>{t("请切换到 Reverie 或 Computer 模式后再查看。")}</span></div>
       ) : (
         <div className="subagent-dashboard">
@@ -4407,7 +4511,7 @@ function SubagentsView() {
             )}
           </section>
         </div>
-      )}
+      ))}
     </div>
   );
 }
@@ -4828,13 +4932,13 @@ function RtpTasksView({ preferences, updatePreferences }: {
     const key = taskKey(selectedTask);
     setBusy(key);
     try {
-      await window.reverie.request("ratsTaskCancel", {
+      const response = await window.reverie.request("ratsTaskCancel", {
         providerId: selectedTask.provider_id,
         serviceId: selectedTask.service_id,
         taskId: selectedTask.task_id,
         deadlineMs: 5_000,
       });
-      cancelledTasks.current.add(key);
+      if (response.result.cancelled === true) cancelledTasks.current.add(key);
       await load(true);
     } catch (cancelError) {
       setError(cancelError instanceof Error ? cancelError.message : String(cancelError));
@@ -5030,6 +5134,8 @@ export default function App() {
   const [settingsTarget,setSettingsTarget]=useState<'conversation'|'workspace'>('conversation');
   const [session, setSession] = useState<SessionState | null>(null);
   const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionExportBusy, setSessionExportBusy] = useState(false);
+  const sessionExportPending = useRef(false);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [running, setRunning] = useState(false);
@@ -5068,7 +5174,8 @@ export default function App() {
   const [paneWidthDraft, setPaneWidthDraft] = useState<{ sidebar?: number; inspector?: number }>({});
   const paneResizing = paneWidthDraft.sidebar !== undefined || paneWidthDraft.inspector !== undefined;
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [modelCatalogRefreshing, setModelCatalogRefreshing] = useState(false);
+  const [modelCatalogRefreshing, setModelCatalogRefreshing] = useState<ReadonlySet<string>>(() => new Set());
+  const modelCatalogRequests = useRef(new Set<string>());
   const [commandOpen, setCommandOpen] = useState(false);
   useEffect(() => {
     const open = () => setCommandOpen(true);
@@ -5086,6 +5193,7 @@ export default function App() {
   // Image-generation catalog is fetched lazily (its own bridge action), so it is
   // not part of DesktopState and lives here until the settings tab asks for it.
   const [imageModels, setImageModels] = useState<ImageModelSourcesState | null>(null);
+  const [imageModelsError, setImageModelsError] = useState("");
   const [renameSessionTarget, setRenameSessionTarget] = useState<{ id: string; name: string; projectRoot?:string; assistantId?:'aio' } | null>(null);
   const [approval, setApproval] = useState<Record<string, unknown> | null>(null);
   const [question, setQuestion] = useState<UserInputRequest | null>(null);
@@ -5160,8 +5268,12 @@ export default function App() {
     if(settings)conversationViews.current.delete(ownerKey(root,draftOwner.current.id,draftOwner.current.assistantId));
     setState(current=>current&&current.workspace.project_root===root?{...current,plugins,...(settings?{settings}:{})}:current);
   },[]);
-  const connectors=useConnectors(view==='connectors',projectRoot);
-  const pluginManager=usePlugins(view==='plugins',projectRoot,acceptPlugins);
+  const connectors=useConnectors(view==='connectors',projectRoot,true);
+  const pluginManager=usePlugins(view==='plugins',projectRoot,acceptPlugins,desktopPaths?.pluginStartupEvents);
+  const acceptRecovery=useCallback((recovery:RecoveryState,owner:RecoveryOwner)=>{
+    setState(current=>current&&current.workspace.project_root===owner.projectRoot&&draftOwner.current.root===owner.projectRoot&&draftOwner.current.id===owner.sessionId&&draftOwner.current.assistantId===owner.assistantId?{...current,recovery}:current);
+  },[]);
+  const recoveryManager=useRecovery(view==='recovery',{projectRoot,sessionId:session?.id||'',...(assistantId?{assistantId}:{})},state?.capabilities?.actions.includes('getRecovery')===true,acceptRecovery);
   const editingWstyle=/^\/wstyle(?:\s|$)/i.test(prompt);
   useEffect(()=>{
     if (!projectRoot || state?.workspace.mode!=='writer' || !editingWstyle || wstyleBusy) return;
@@ -5202,7 +5314,7 @@ export default function App() {
       }
     });
     return () => { cancelled = true; };
-  }, [projectRoot,session?.id,view==='settings' && settingsTarget==='workspace',standardInventoryRevision]);
+  }, [projectRoot,session?.id,view==='settings' && settingsTarget==='workspace',standardInventoryRevision,assistantId]);
   useEffect(() => {
     setQueue(loadQueue(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID,assistantId));
     setQueuePaused(!authorizedQueues.current.has(ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID,assistantId)));
@@ -5341,7 +5453,13 @@ export default function App() {
       setUiPreferences(normalizeUiPreferences(preferences));
     }).catch((error) => {
       if (requestSequence !== uiPreferenceRequestSequence.current) return;
-      void window.reverie.uiPreferences().then((preferences) => setUiPreferences(normalizeUiPreferences(preferences)));
+      void window.reverie.uiPreferences().then((preferences) => {
+        if (requestSequence !== uiPreferenceRequestSequence.current) return;
+        setUiPreferences(normalizeUiPreferences(preferences));
+      }).catch((readError) => {
+        if (requestSequence !== uiPreferenceRequestSequence.current) return;
+        toast(readError instanceof Error ? readError.message : String(readError), "error");
+      });
       toast(error instanceof Error ? error.message : String(error), "error");
     });
   }, [toast, uiPreferences.uiVariant]);
@@ -5568,8 +5686,12 @@ export default function App() {
       }
       if (type === "approval.request" && event.view_id && runtime) runtime.approval = event;
       if (type === "run.started" && typeof event.history_message_count === "number") {
-        if (runtime?.live) runtime.live = { ...runtime.live, historyMessageCount: event.history_message_count };
-        if (eventOwner === currentOwner) setLiveTurn(current => current ? { ...current, historyMessageCount: event.history_message_count as number } : current);
+        if (runtime?.live && !runtime.nativeHistoryBoundaryReceived) {
+          runtime.nativeHistoryBoundaryReceived = true;
+          const historyMessageCount = event.history_message_count - (event.prompt_already_saved === true ? 1 : 0);
+          runtime.live = { ...runtime.live, historyMessageCount };
+          if (eventOwner === currentOwner) setLiveTurn(current => current ? { ...current, historyMessageCount } : current);
+        }
         return;
       }
       if (type === "context.usage") {
@@ -5641,22 +5763,8 @@ export default function App() {
       }
       else if (type === "ui.event") {
         const inner = asRecord(event.event);
-        // The Thinking Tool's deliberation arrives as a tool call's arguments, not
-        // as reasoning deltas. Show it as reasoning -- which is what it is -- so it
-        // does not sit unread in the activity feed. The terminal likewise keeps
-        // think calls out of its running-tools footer.
-        //
-        // `encode_stream_event` stores the kind under `event`; the activity feed's
-        // own events use `type`, so accept either.
-        const innerType = String(inner.event ?? inner.type ?? "").trim().toLowerCase();
-        const thinking = innerType === "tool_start" && isThinkTool(inner.tool_name)
-          ? thinkToolText(inner.arguments)
-          : "";
-        if (thinking) {
-          batch.reasoningText += `${batch.reasoningText ? "\n\n" : ""}${thinking}`;
-          batch.ordered?.push({ kind: "reasoning", text: thinking });
-        }
-        else if (isViewEventRecord(inner)) {
+        // Only provider reasoning.delta events enter the native reasoning channel.
+        if (isViewEventRecord(inner)) {
           // A kernel-minted view announcement becomes its own timeline segment,
           // never an activity row. The event carries only an opaque handle; the
           // bytes are fetched later through getView, so a well-formed forgery in
@@ -5692,6 +5800,7 @@ export default function App() {
 
   useEffect(() => {
     const shortcuts = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       const modifier = event.ctrlKey || event.metaKey;
       if (modifier && event.key.toLowerCase() === "k") { event.preventDefault(); setCommandOpen(true); }
       if (modifier && event.key.toLowerCase() === "n") { event.preventDefault(); void createSession(); }
@@ -5725,7 +5834,7 @@ export default function App() {
     const source = sources?.sources.find(item => item.id === sources.active_source);
     const provider = source?.custom_providers?.find(item => item.active);
     const selected = source && (provider?.models ?? source.models).find(item => isSelectedModel(source, item));
-    return JSON.stringify([sources?.active_source, sources?.active_model, provider?.id, selected?.context_length, source?.selected_reasoning.value]);
+    return JSON.stringify([sources?.active_source, sources?.active_model, provider?.id, selected?.context_length, source?.selected_reasoning?.value]);
   }, [state?.models]);
   useEffect(() => {
     contextRevision.current += 1;
@@ -5779,15 +5888,15 @@ export default function App() {
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [workspaceReady, contextOwner, sessionBusy, running, contextModel, modelPickerOpen, state?.capabilities]);
 
-  const openSession = useCallback(async (id: string,ownerAssistantId?:'aio') => {
+  const openSession = useCallback(async (id: string,ownerAssistantId?:'aio',reload=false) => {
     // Re-selecting the conversation already in view is just a jump back to its
     // chat content, so honour it even mid-run: without this, clicking (or
     // double-clicking) the active conversation while parked on Settings or any
     // other view did nothing. Switching to a different session still waits for
     // the current turn, whose live output belongs to the session on screen.
-    if ((id === session?.id && ownerAssistantId===assistantId && !pendingSessionId.current) || id === pendingSessionId.current) {
+    if (!reload && ((id === session?.id && ownerAssistantId===assistantId && !pendingSessionId.current) || id === pendingSessionId.current)) {
       setView("chat");
-      return;
+      return true;
     }
     pendingSessionId.current = id;
     resetLiveBatch();
@@ -5797,7 +5906,7 @@ export default function App() {
     // window changed it, so paint it now and let the core reconcile behind us.
     // Without this the chat area shows a spinner on every switch, including the
     // trip back to a session the user just left.
-    const cached = sessionCache.current.get(id, projectRoot,ownerAssistantId);
+    const cached = reload ? undefined : sessionCache.current.get(id, projectRoot,ownerAssistantId);
     if (cached) {
       // `activeSessionId` prefers the rendered session, so this alone moves the
       // sidebar highlight -- patching `state.sessions` too would re-render every
@@ -5815,11 +5924,11 @@ export default function App() {
     }
     try {
       const response = await window.reverie.request("getSession", { sessionId: id, projectRoot,...(ownerAssistantId==='aio'?{assistantId:'aio' as const}:{}) });
-      if (requestSequence !== sessionRequestSequence.current) return;
+      if (requestSequence !== sessionRequestSequence.current) return false;
       const nextSession = cached?.revision && cached.revision === response.session.revision
         ? cached
         : await refreshSessionWindow(cached,response.session,async before=>(await window.reverie.request('getSession',{projectRoot,sessionId:id,before,select:false,...(ownerAssistantId==='aio'?{assistantId:'aio' as const}:{})})).session);
-      if (requestSequence !== sessionRequestSequence.current) return;
+      if (requestSequence !== sessionRequestSequence.current) return false;
       setSession(nextSession);
       setState((current) => current ? { ...current, sessions: response.sessions, skills: response.skills ?? current.skills } : current);
       setView("chat");
@@ -5832,8 +5941,10 @@ export default function App() {
         setAttachments(restoredDraft.attachments);
         setMentionOpen(false);
       }
+      return true;
     } catch (error) {
       if (requestSequence === sessionRequestSequence.current) toast(error instanceof Error ? error.message : String(error), "error");
+      return false;
     } finally {
       if (requestSequence === sessionRequestSequence.current) {
         pendingSessionId.current = "";
@@ -5899,7 +6010,7 @@ export default function App() {
     if (runtime?.usage) setContextUsage(runtime.usage);
     setComposerError("");
     if (session) setSessionStates(current => ({ ...current, [ownerKey(projectRoot, session.id,assistantId)]: runtime?.running ? current[ownerKey(projectRoot,session.id,assistantId)] || "running" : "" }));
-  }, [projectRoot, session?.id]);
+  }, [projectRoot, session?.id, assistantId]);
 
   const compactContext = useCallback(async (focus = "") => {
     if (running || sessionBusy || !state) return;
@@ -6104,7 +6215,7 @@ export default function App() {
         ...(runType === "review" ? { runType } : {}),
       });
       const result = response.result;
-      const stopped = isStoppedPrompt(result.error);
+      const stopped = result.state ? result.state === "cancelled" : isStoppedPrompt(result.error);
       const outputText = result.output_text === result.error ? "" : result.output_text;
       const assistantText = (streamed: string) => outputText || (result.error && streamed.endsWith(result.error) ? streamed.slice(0, -result.error.length).trimEnd() : streamed);
       onResult?.(result.output_text || "");
@@ -6194,12 +6305,13 @@ export default function App() {
   }, [runPromptText, session?.id, running, sessionBusy, t, toast]);
 
   const sendPrompt = useCallback(async (behaviorOverride?: "queue" | "steer") => {
-    const text = prompt.trim();
-    if ((!text && !attachments.length) || sessionBusy || wstyleBusy || streamSettingPending.current || !state) return;
+    const text = prompt;
+    const commandText = text.trim();
+    if ((!commandText && !attachments.length) || sessionBusy || wstyleBusy || streamSettingPending.current || !state) return;
     if (runtimeViews.current.get(ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId))?.operation === "compaction") { setComposerError(t("请等待上下文压缩完成后发送；草稿会保留。")); return; }
-    const targetView = COMMAND_VIEWS[text.toLowerCase()];
-    if (targetView && !/^\/skills?$/i.test(text)) { setView(targetView); setPrompt(""); return; }
-    const command = desktopCommand(text);
+    const targetView = COMMAND_VIEWS[commandText.toLowerCase()];
+    if (targetView && !/^\/skills?$/i.test(commandText)) { setView(targetView); setPrompt(""); return; }
+    const command = desktopCommand(commandText);
     if (command?.kind === "wstyle") {
       if (running) { setComposerError(t("请先停止当前任务再修改运行设置")); return; }
       const owner=ownerKey(projectRoot,session?.id ?? NEW_SESSION_DRAFT_ID,assistantId);
@@ -6208,7 +6320,7 @@ export default function App() {
         const response=await window.reverie.request("wstyleCommand",{args:command.args,projectRoot,sessionId:session?.id,...(assistantId==='aio'?{assistantId:'aio' as const}:{})});
         if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==owner) return;
         setWstyleResult({owner,output:response.success?response.output:response.error});
-        if (response.success) {setPrompt(current=>current.trim()===text?"":current);setMentionItems([]);setMentionOpen(false);}
+        if (response.success) {setPrompt(current=>current.trim()===commandText?"":current);setMentionItems([]);setMentionOpen(false);}
       } catch(error) {
         if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===owner) setWstyleResult({owner,output:String(error)});
       } finally {setWstyleBusy(false);}
@@ -6225,7 +6337,7 @@ export default function App() {
     if (attachments.length > 20 || attachments.reduce((sum, item) => sum + item.size, 0) > 200 * 1024 * 1024) { setComposerError(t("附件超过数量或总量限制")); return; }
     // `/skill …` is a composer control, not a turn: Enter converts the typed text
     // into a pinned-skill chip instead of sending anything to the model.
-    const skillMatch = /^\/skill(?:s)?(?:\s+([\s\S]*))?$/i.exec(text);
+    const skillMatch = /^\/skill(?:s)?(?:\s+([\s\S]*))?$/i.exec(commandText);
     if (skillMatch) {
       const argument = (skillMatch[1] || "").trim();
       const lowered = argument.toLowerCase();
@@ -6248,7 +6360,7 @@ export default function App() {
       await pinSkill(argument.replace(/^(?:pin|add|use)\s+/i, "").trim().replace(/^\$/, ""));
       return;
     }
-    const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text);
+    const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(commandText);
     if (compactMatch) {
       // /compact talks to the core; running it mid-turn would collide with the
       // in-flight request, so ignore it while a turn is streaming.
@@ -6259,7 +6371,7 @@ export default function App() {
       await compactContext((compactMatch[1] || "").trim());
       return;
     }
-    if (/^\/[a-z][\w-]*(?:\s|$)/i.test(text)) { setComposerError(t("此终端指令不能在桌面输入框执行，请使用对应页面或 Reverie TUI。")); return; }
+    if (/^\/[a-z][\w-]*(?:\s|$)/i.test(commandText)) { setComposerError(t("此终端指令不能在桌面输入框执行，请使用对应页面或 Reverie TUI。")); return; }
     if (running) {
       if (!session) return;
       if ((behaviorOverride ?? sendBehavior) === "steer") {
@@ -6325,7 +6437,13 @@ export default function App() {
     try {
       await window.reverie.request("stopPrompt", { projectRoot, sessionId: session.id, ...(runtime?.runId ? { runId: runtime.runId } : {}), ...(assistantId==='aio'?{assistantId:'aio' as const}:{}) });
     } catch (error) {
-      if (ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === runtimeKey && runtimeViews.current.get(runtimeKey) === runtime) setComposerError(error instanceof Error ? error.message : String(error));
+      if (ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === runtimeKey && runtimeViews.current.get(runtimeKey) === runtime) {
+        if (runtime?.running) {
+          setControlStatus(runtime.controlStatus ?? "");
+          setApproval(runtime.approval);
+        }
+        setComposerError(error instanceof Error ? error.message : String(error));
+      }
     }
   }, [projectRoot, running, session, t]);
 
@@ -6358,6 +6476,22 @@ export default function App() {
       toast(t(archived ? "会话已移出归档" : "会话已归档"), "success");
     }catch(error){toast(error instanceof Error?error.message:String(error),'error');}
   }, [state, t, toast, assistantId]);
+
+  const exportActiveSession = useCallback(async (format: "markdown" | "json") => {
+    if (!session || sessionBusy || sessionExportPending.current) return;
+    const owner = { projectRoot, sessionId: session.id, format, ...(assistantId === "aio" ? { assistantId: "aio" as const } : {}) };
+    sessionExportPending.current = true;
+    setSessionExportBusy(true);
+    try {
+      const result = await window.reverie.exportSession(owner);
+      if (result) toast(t("session.exported", { path: result.directory }), "success");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      sessionExportPending.current = false;
+      setSessionExportBusy(false);
+    }
+  }, [session, sessionBusy, projectRoot, assistantId, t, toast]);
 
   const forkActiveSession = useCallback(async () => {
     if (!session || running || sessionBusy) return;
@@ -6528,37 +6662,43 @@ export default function App() {
     }
   }, [approval, projectRoot, session?.id, t, toast]);
 
-  const resolveQuestion = useCallback(async (answer: string | undefined, cancelled: boolean) => {
+  const resolveQuestion = useCallback(async (answer: string | undefined, cancelled: boolean, selectedOptionId?: string) => {
     if (!question) return;
-    await window.reverie.request("resolveUserInput", { questionId: question.question_id, projectRoot: question.project_root, sessionId: question.session_id, ...(cancelled ? {cancelled:true} : {answer}) });
-    const runtime = runtimeViews.current.get(ownerKey(question.project_root,question.session_id));
+    const questionAssistantId = question.assistant_id === "aio" ? "aio" : undefined;
+    const key = ownerKey(question.project_root,question.session_id,questionAssistantId);
+    await window.reverie.request("resolveUserInput", { questionId: question.question_id, projectRoot: question.project_root, sessionId: question.session_id, runId: question.run_id, ...(questionAssistantId ? {assistantId:questionAssistantId} : {}), ...(cancelled ? {cancelled:true} : {answer,...(selectedOptionId ? {selectedOptionId} : {})}) });
+    const runtime = runtimeViews.current.get(key);
     if (runtime?.question?.question_id === question.question_id) runtime.question = null;
     setQuestion(current => current?.question_id === question.question_id ? null : current);
-    setSessionStates(current => ({...current,[ownerKey(question.project_root,question.session_id)]:"running"}));
+    setSessionStates(current => ({...current,[key]:"running"}));
   }, [question]);
 
   const openModelPicker = useCallback(() => {
     setModelPickerOpen(true);
   }, []);
 
-  const refreshModelCatalog = useCallback(async () => {
+  const refreshModelCatalog = useCallback(async (source: string) => {
+    if (modelCatalogRequests.current.has(source)) return;
+    modelCatalogRequests.current.add(source);
+    setModelCatalogRefreshing(new Set(modelCatalogRequests.current));
     const owner = ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId);
-    const sequence = configurationRequestSequence.current;
-    setModelCatalogRefreshing(true);
+    const sequence = ++configurationRequestSequence.current;
     try {
-      const response = await window.reverie.request("refreshModelSources", {
+      const response = await window.reverie.request(source === 'standard' ? 'getModelSources' : 'refreshModelSources', {
         projectRoot, sessionId: configurationSessionId,
+        ...(["nvidia", "modelscope", "opencode"].includes(source) ? { source } : {}),
         ...(configurationSessionId && assistantId === "aio" ? { assistantId } : {}),
       });
-      conversationViews.current.clear();
       if (sequence !== configurationRequestSequence.current ||
           ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) !== owner) return;
+      conversationViews.current.clear();
       setState((current) => current ? { ...current, models: response.models } : current);
-      if (response.catalog_error) toast(response.catalog_error, "error");
+      if ('catalog_error' in response && typeof response.catalog_error === 'string' && response.catalog_error) toast(response.catalog_error, "error");
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
     } finally {
-      setModelCatalogRefreshing(false);
+      modelCatalogRequests.current.delete(source);
+      setModelCatalogRefreshing(new Set(modelCatalogRequests.current));
     }
   }, [projectRoot, session?.id, assistantId, configurationSessionId, toast]);
 
@@ -6604,10 +6744,12 @@ export default function App() {
       });
       setState((current) => current ? { ...current, models: response.models, workspace: response.workspace } : current);
       toast(t("provider.saved", { name: source.display_name }), "success");
+      if (source.id === "opencode") await refreshModelCatalog("opencode");
     } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [t, toast, projectRoot, configurationSessionId, session?.metadata.assistant_id]);
+  }, [t, toast, projectRoot, configurationSessionId, session?.metadata.assistant_id, refreshModelCatalog]);
 
   const standardInventoryChanged = useCallback((response: Pick<DesktopState, "models" | "workspace">) => {
+    configurationRequestSequence.current++;
     conversationViews.current.clear();
     setState(current => current ? { ...current, models: response.models, workspace: response.workspace } : current);
     setStandardInventoryRevision(revision => revision + 1);
@@ -6637,7 +6779,7 @@ export default function App() {
     setConfirmation({ title: t("删除标准模型？"), message: t("这会从 Reverie 内核配置中移除该模型，但不会删除任何远端数据。"), label: t("删除模型"), danger: true, action: () => { void (async () => { try { const response = await window.reverie.request("deleteStandardModel", { index, profileId }); standardInventoryChanged(response); toast(t("模型已删除"), "success"); } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); } })(); } });
   }, [standardInventoryChanged, t, toast]);
 
-  const saveCustomProvider = useCallback(async (values: { name: string; base_url: string; api_key: string; api_key_env: string; format: string }, clearApiKey = false) => {
+  const saveCustomProvider = useCallback(async (values: { name: string; base_url: string; api_key: string; api_key_env: string; format: string; custom_headers?: Record<string, string> }, clearApiKey = false) => {
     const editing = providerModal?.provider ?? null;
     try {
       const response = editing
@@ -6764,11 +6906,12 @@ export default function App() {
   }, [customProviderById, selectCustomProviderModel, t, toast,projectRoot,session?.id,configurationSessionId]);
 
   const refreshImageModels = useCallback(async () => {
+    setImageModelsError("");
     try {
       const response = await window.reverie.request("refreshImageModelSources", {});
       setImageModels(response.imageModels);
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [toast]);
+    } catch (error) { setImageModelsError(error instanceof Error ? error.message : String(error)); }
+  }, []);
 
   const selectImageModel = useCallback(async (source: string, model: ImageModelRecord) => {
     try {
@@ -6856,8 +6999,12 @@ export default function App() {
   }, [t, toast]);
 
   const rollback = useCallback((checkpointId: string) => {
-    setConfirmation({ title: t("恢复到这个检查点？"), message: t("Reverie 将恢复会话消息，并回退该检查点之后被操作历史跟踪的文件。建议先提交当前改动。"), label: t("确认恢复"), danger: true, action: () => { void (async () => { try { const response = await window.reverie.request("rollbackCheckpoint", { checkpointId, confirmed: true }); setState((current) => current ? { ...current, recovery: response.recovery } : current); if (session) await openSession(session.id); toast(t("检查点恢复完成"), "success"); } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); } })(); } });
-  }, [openSession, session, t, toast]);
+    const reviewed=recoveryManager.review(checkpointId);if(!reviewed)return;
+    const message=[t("Reverie 将恢复会话消息，并回退该检查点之后被操作历史跟踪的文件。建议先提交当前改动。"),t("磁盘恢复仅覆盖内核跟踪的文件创建与修改，不会撤销未跟踪的外部副作用。"),reviewed.owner.projectRoot,reviewed.owner.sessionId,reviewed.owner.assistantId||'reverie',`${reviewed.checkpoint.description} · revision ${reviewed.revision}`,...reviewed.paths].join('\n');
+    setConfirmation({title:t("恢复到这个检查点？"),message,label:t("确认恢复"),danger:true,action:()=>{void(async()=>{
+      if(await recoveryManager.restore(reviewed)&&recoveryManager.isCurrent(reviewed.owner)){if(await openSession(reviewed.owner.sessionId,reviewed.owner.assistantId,true)&&recoveryManager.isCurrent(reviewed.owner))toast(t("检查点恢复完成"),"success");}
+    })();}});
+  }, [openSession,recoveryManager.review,recoveryManager.restore,recoveryManager.isCurrent,t,toast]);
 
   const attachmentValidationKey = attachments.map(item=>`${item.id}:${item.relativePath}:${item.status || "ready"}`).join("|");
   useEffect(()=>{
@@ -7148,7 +7295,7 @@ export default function App() {
   // Only the sidebar and input controls consume this context. Keeping it out
   // of the transcript avoids propagating every keystroke through rich history.
   const inputControls: InputControls | null = state ? {
-      projectRoot, sessionId: session?.id ?? "", behavior: sendBehavior, setBehavior: setSendBehavior,
+      projectRoot, sessionId: session?.id ?? "", assistantId, behavior: sendBehavior, setBehavior: setSendBehavior,
       streaming, streamReady: Boolean(streamSetting), streamSettingBusy, streamRequired, toggleStreaming: () => void updateSetting("stream_responses", !streaming),
       paste: () => void pasteImage(), retryAttachment: (item, copy) => void retryAttachment(item, copy),
       commands: state.commands.items, skills: state.skills, pinSkill, mentionError,
@@ -7171,19 +7318,19 @@ export default function App() {
     if (view === "tools") return <ToolsView mode={state.workspace.mode} />;
     if (view === "rats") return <RatsView />;
     if (view === "tasks") return <RtpTasksView preferences={uiPreferences} updatePreferences={updateUiPreferences} />;
-    if (view === "subagents") return <SubagentsView />;
+    if (view === "subagents") return <SubagentsView key={state.workspace.project_root} projectRoot={state.workspace.project_root} />;
     if(view==='context')return <ContextEngineView key={state.workspace.project_root} projectRoot={state.workspace.project_root} engine={state.workspace.context_engine} draft={contextDrafts[state.workspace.project_root]??DEFAULT_CONTEXT_DRAFT} updateDraft={draft=>setContextDrafts(current=>({...current,[state.workspace.project_root]:draft}))} updateEngine={engine=>setState(current=>current?.workspace.project_root===state.workspace.project_root?{...current,workspace:{...current.workspace,context_engine:engine,index_ready:engine.ready}}:current)}/>;
-    if(view==='connectors')return <ConnectorsView controller={connectors} onOpenPlugin={id=>{pluginManager.patch({pluginId:id});setView('plugins');}}/>;
+    if(view==='connectors')return <ConnectorsView mcpOnly controller={connectors} onOpenPlugin={id=>{pluginManager.patch({pluginId:id});setView('plugins');}}/>;
     if(view==='markets')return <MarketsView controller={markets} pluginBusy={Boolean(pluginManager.pending)||pluginManager.loading} preparePlugin={(entry,endpoint)=>{setView('plugins');void pluginManager.prepare({kind:'market',entry_id:entry.id,...(endpoint?{location:endpoint}:{})},entry.name);}}/>;
-    const requiredAction = {skills:"listSkills",plugins:"listPlugins",recovery:"rollbackCheckpoint"}[view as "skills"|"plugins"|"recovery"];
+    const requiredAction = {skills:"listSkills",plugins:"listPlugins",recovery:"getRecovery"}[view as "skills"|"plugins"|"recovery"];
     if (requiredAction && state.capabilities && !state.capabilities.actions.includes(requiredAction)) return <div className="empty-row" role="status">{t("这个功能正在迁移到 Rust 内核，完成后会在这里启用。")}</div>;
-    if (view === "skills") return <SkillsView skills={state.skills} pinSkill={(name) => void pinSkill(name)} unpinSkill={(name) => void unpinSkill(name)} clearPinned={() => void clearPinnedSkills()} refresh={() => void refreshSkills()} />;
+    if (view === "skills") return <SkillsView key={ownerKey(state.workspace.project_root, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId)} readerOwner={{projectRoot:state.workspace.project_root,...(session?.id?{sessionId:session.id}:{}),...(assistantId==='aio'?{assistantId:'aio' as const}:{})}} canRead={state.capabilities?.actions.includes("lookupSkill") ?? true} skills={state.skills} pinSkill={(name) => void pinSkill(name)} unpinSkill={(name) => void unpinSkill(name)} clearPinned={() => void clearPinnedSkills()} refresh={() => void refreshSkills()} />;
     if (view === "plugins") return <PluginsView controller={pluginManager} actions={state.capabilities?.actions}/>;
-    if (view === "recovery") return <RecoveryView recovery={state.recovery} rollback={rollback} />;
-    if (view === "settings") return <>{(!state.capabilities || state.capabilities.actions.includes("aioState")) && <AiOPanel open={(id,root)=>void (root?navigateToSession(root,id,'aio'):openSession(id,'aio'))}/>}<label className="settings-card">配置范围 <select aria-label="配置范围" value={settingsTarget} onChange={event=>setSettingsTarget(event.target.value as 'conversation'|'workspace')}><option value="conversation">当前对话配置</option><option value="workspace">工作区默认配置（用于新对话）</option></select></label><SettingsView state={state} updateSetting={updateSetting} selectModel={selectModel} saveProvider={saveProvider} revealSecret={revealSecret} addStandard={() => setStandardModelForm({ target: null })} editStandard={(index, model) => setStandardModelForm({ target: { index, model } })} deleteStandard={deleteStandard} customProviders={customProviderControls} paths={desktopPaths} selectCoreData={() => void selectCoreData()} theme={theme} setTheme={changeTheme} preferences={uiPreferences} updatePreferences={updateUiPreferences} selectBackground={() => void selectBackground()} clearBackground={() => void clearBackground()} imageModels={imageModels} refreshImageModels={() => void refreshImageModels()} selectImageModel={(source, model) => void selectImageModel(source, model)} /></>;
-    return <ChatView controls={inputControls} session={session} liveTurn={liveTurn} running={running} prompt={prompt} setPrompt={setPrompt} send={() => void sendPrompt()} cancel={() => void cancelPrompt()} resume={() => void runPromptText("", true)} mentionItems={mentionItems} mentionOpen={mentionOpen} mentionLoading={mentionLoading} requestMentions={(query) => void requestMentions(query)} chooseMention={chooseStructuredMention} attachments={attachments} selectAttachment={() => void selectAttachment()} importDroppedFiles={(files) => void importDroppedFiles(files)} removeAttachment={removeAttachment} pinnedSkills={pinnedSkills} unresolvedSkills={unresolvedSkills} unpinSkill={(name) => void unpinSkill(name)} modelName={state.models.active_model?.display_name ?? "Reverie"} sessionBusy={sessionBusy} renameSession={() => { if (session) setRenameSessionTarget({ id: session.id, name: session.name, projectRoot, assistantId }); }} forkSession={() => void forkActiveSession()} rewindSession={rewindActiveSession} deleteSession={() => { if (session) deleteSession(session); }} preferences={uiPreferences}
+    if (view === "recovery") return <RecoveryView controller={recoveryManager} rollback={rollback} busy={running || sessionBusy} />;
+    if (view === "settings") return <SettingsView state={state} refreshModels={refreshModelCatalog} refreshingModels={modelCatalogRefreshing} settingsTarget={settingsTarget} setSettingsTarget={setSettingsTarget} openAiO={(id,root)=>void (root?navigateToSession(root,id,'aio'):openSession(id,'aio'))} updateSetting={updateSetting} selectModel={selectModel} saveProvider={saveProvider} revealSecret={revealSecret} addStandard={() => setStandardModelForm({ target: null })} editStandard={(index, model) => setStandardModelForm({ target: { index, model } })} deleteStandard={deleteStandard} customProviders={customProviderControls} paths={desktopPaths} selectCoreData={() => void selectCoreData()} theme={theme} setTheme={changeTheme} preferences={uiPreferences} updatePreferences={updateUiPreferences} selectBackground={() => void selectBackground()} clearBackground={() => void clearBackground()} imageModels={imageModels} imageModelsError={imageModelsError} refreshImageModels={refreshImageModels} selectImageModel={(source, model) => void selectImageModel(source, model)} />;
+    return <ChatView thinkingStyle={state.settings.items.find(item => item.key === "thinking_output_style")?.value === "hidden" ? "hidden" : state.settings.items.find(item => item.key === "thinking_output_style")?.value === "compact" ? "compact" : "full"} controls={inputControls} session={session} liveTurn={liveTurn} running={running} prompt={prompt} setPrompt={setPrompt} send={() => void sendPrompt()} cancel={() => void cancelPrompt()} resume={() => void runPromptText("", true)} mentionItems={mentionItems} mentionOpen={mentionOpen} mentionLoading={mentionLoading} requestMentions={(query) => void requestMentions(query)} chooseMention={chooseStructuredMention} attachments={attachments} selectAttachment={() => void selectAttachment()} importDroppedFiles={(files) => void importDroppedFiles(files)} removeAttachment={removeAttachment} pinnedSkills={pinnedSkills} unresolvedSkills={unresolvedSkills} unpinSkill={(name) => void unpinSkill(name)} modelName={state.models.active_model?.display_name ?? "Reverie"} sessionBusy={sessionBusy} renameSession={() => { if (session) setRenameSessionTarget({ id: session.id, name: session.name, projectRoot, assistantId }); }} forkSession={() => void forkActiveSession()} rewindSession={rewindActiveSession} exportSession={format => void exportActiveSession(format)} exporting={sessionExportBusy} deleteSession={() => { if (session) deleteSession(session); }} preferences={uiPreferences}
         updatePreferences={updateUiPreferences} approval={approval} resolveApproval={resolveApproval} question={question} resolveQuestion={resolveQuestion} questionDrafts={questionDrafts.current} contextUsage={contextUsage} loadHistoryPage={loadHistoryPage} />;
-  }, [connectors, markets, pluginManager, contextDrafts, inputControls, state, view, settingsTarget, rollback, updateSetting, selectModel, saveProvider, revealSecret, deleteStandard, customProviderControls, desktopPaths, selectCoreData, theme, changeTheme, uiPreferences, updateUiPreferences, selectBackground, clearBackground, imageModels, refreshImageModels, selectImageModel, session, liveTurn, running, prompt, mentionItems, mentionOpen, mentionLoading, attachments, selectAttachment, importDroppedFiles, removeAttachment, pinnedSkills, unresolvedSkills, pinSkill, unpinSkill, clearPinnedSkills, refreshSkills, sendPrompt, cancelPrompt, runPromptText, requestMentions, chooseStructuredMention, sessionBusy, forkActiveSession, rewindActiveSession, deleteSession, approval, resolveApproval, question, resolveQuestion, contextUsage, t]);
+  }, [connectors, markets, pluginManager, recoveryManager, contextDrafts, inputControls, state, view, settingsTarget, rollback, updateSetting, selectModel, saveProvider, revealSecret, deleteStandard, customProviderControls, desktopPaths, selectCoreData, theme, changeTheme, uiPreferences, updateUiPreferences, selectBackground, clearBackground, imageModels, imageModelsError, refreshImageModels, selectImageModel, session, liveTurn, running, prompt, mentionItems, mentionOpen, mentionLoading, attachments, selectAttachment, importDroppedFiles, removeAttachment, pinnedSkills, unresolvedSkills, pinSkill, unpinSkill, clearPinnedSkills, refreshSkills, sendPrompt, cancelPrompt, runPromptText, requestMentions, chooseStructuredMention, sessionBusy, sessionExportBusy, exportActiveSession, forkActiveSession, rewindActiveSession, deleteSession, approval, resolveApproval, question, resolveQuestion, contextUsage, t]);
 
   if (bootError) return <I18nProvider language={uiPreferences.language}><ErrorScreen error={bootError} retry={() => void retryInitialization()} /></I18nProvider>;
   if (!state) return <I18nProvider language={uiPreferences.language}><LoadingScreen /></I18nProvider>;
@@ -7206,13 +7353,13 @@ export default function App() {
         <div className="content-area">{page}</div>
         {gitStatus && <GitBranchPicker status={gitStatus} busy={running || sessionBusy || gitBusy} refresh={() => void refreshGitStatus()} switchBranch={(name, remote) => void switchBranch(name, remote)} createBranch={(name) => void createBranch(name)} />}
       </main>
-      <Workbench root={projectRoot} sessionId={activeSessionId} running={running} open={uiPreferences.inspectorOpen} onOpenChange={setWorkbenchOpen}
+      <Workbench root={projectRoot} sessionId={activeSessionId} assistantId={assistantId} running={running} open={uiPreferences.inspectorOpen} onOpenChange={setWorkbenchOpen}
         onDraft={value => { setPrompt(current => current ? `${current}\n\n${value}` : value); setView("chat"); }}
         onReview={async text => { let output = ""; const success = await runPromptText(text, false, [], "review", undefined, value => { output = value; }); if (!success) throw new Error(t("审查未完成，请检查运行记录")); return output; }}
         changesPanel={<FileChanges sessionId={activeSessionId} running={running} revision={state.recovery} />}
         contextPanel={<InspectorContent state={state} liveTurn={liveTurn} indexWorkspace={() => void indexWorkspace()} compactContext={() => void compactContext()} compactDisabled={running || sessionBusy} tab="context" />}
         activityPanel={<InspectorContent state={state} liveTurn={liveTurn} indexWorkspace={() => void indexWorkspace()} compactContext={() => void compactContext()} compactDisabled={running || sessionBusy} tab="activity" />}>
-        <SessionWorkbench root={projectRoot} sessionId={activeSessionId} running={running} state={state} onDraft={value => setPrompt(current => current ? `${current}\n\n${value}` : value)} onNavigate={(root, id,ownerAssistantId) => void navigateToSession(root, id,ownerAssistantId).catch(error => toast(String(error), "error"))} />
+        <SessionWorkbench root={projectRoot} sessionId={activeSessionId} assistantId={assistantId} running={running} state={state} onDraft={value => setPrompt(current => current ? `${current}\n\n${value}` : value)} onNavigate={(root, id,ownerAssistantId) => void navigateToSession(root, id,ownerAssistantId).catch(error => toast(String(error), "error"))} />
       </Workbench>
       {/* Handles live on the shell, not inside the panes: both panes clip their
           overflow, so a child handle could not straddle the seam it drags. */}
@@ -7243,7 +7390,7 @@ export default function App() {
         preview={previewInspectorWidth}
         commit={commitInspectorWidth}
       />
-      {modelPickerOpen && <ModelPicker state={state} onSelect={selectModel} refresh={() => void refreshModelCatalog()} refreshing={modelCatalogRefreshing} close={() => setModelPickerOpen(false)} />}
+      {modelPickerOpen && <ModelPicker state={state} onSelect={selectModel} refresh={(source) => void refreshModelCatalog(source)} refreshing={modelCatalogRefreshing} close={() => setModelPickerOpen(false)} />}
       {commandOpen && <CommandPalette commands={state.commands.items} close={() => setCommandOpen(false)} choose={chooseCommand} />}
       {sessionSearchOpen && <SessionSearch close={() => setSessionSearchOpen(false)} openSession={(id) => void openOwnedSession(id)} />}
       {renameSessionTarget && <RenameSessionModal session={renameSessionTarget} close={() => setRenameSessionTarget(null)} save={(name) => void renameSession(name)} />}

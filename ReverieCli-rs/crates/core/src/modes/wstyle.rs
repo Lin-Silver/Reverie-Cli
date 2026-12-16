@@ -2,7 +2,7 @@ use super::*;
 use std::collections::{BTreeMap, HashSet};
 mod models;
 pub(super) use models::latest_review;
-pub(crate) use models::{failure, model_request, model_result};
+pub(crate) use models::{failure, model_limits, model_request, model_result};
 
 const SCHEMA: &str = "reverie.writer.wstyle.v1";
 const LAYERS: &[&str] = &["prose", "narrative", "character", "relationship", "genre"];
@@ -732,6 +732,57 @@ pub(crate) struct ModelRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editorial_requests_reject_total_input_and_model_context_overflow() {
+        let app = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        writer::execute(&json!({"action":"bootstrap","novel_id":"book","title":"Book","brief":"An original short story","target_chars":1000,"chapter_target_chars":1000}), p, &json!({})).unwrap();
+        let project = p.join("novels/book");
+        let source = project.join("chapters/chapter-0001.md");
+        write_bytes(
+            &source,
+            "# Chapter 1: Start\n\n她检查桌上的钥匙。\n".as_bytes(),
+        )
+        .unwrap();
+        write_json(
+            &project.join("control-cards/chapter-0001.json"),
+            &json!({"chapter":1,"outline":"原".repeat(61000)}),
+        )
+        .unwrap();
+        let before = fs::read(&source).unwrap();
+        let mut selected = Some(json!({"novel_id":"book","project_dir":"novels/book"}));
+        let error = model_request(
+            app.path(),
+            p,
+            &json!({"max_context_tokens":128000}),
+            &mut selected,
+            &command("review --chapter 1").unwrap(),
+        )
+        .err()
+        .expect("The complete serialized editorial input must be bounded.");
+        assert!(error.to_string().contains("60,000"));
+        assert_eq!(fs::read(&source).unwrap(), before);
+        fs::write(
+            p.join("sample.txt"),
+            "明确指定的原创样本，仅用于提取有限的叙事机制。😀",
+        )
+        .unwrap();
+        let config = json!({"max_context_tokens":128000,"models":[{"max_context_tokens":2048}],"active_model_index":0,"active_model_source":"standard"});
+        let error = model_request(
+            app.path(),
+            p,
+            &config,
+            &mut selected,
+            &command("extract bounded --sample sample.txt").unwrap(),
+        )
+        .err()
+        .expect("The real model capacity includes the reserved output.");
+        assert!(error.to_string().contains("context"));
+        assert!(!repository(app.path()).unwrap().join("bounded.md").exists());
+    }
+
     #[test]
     fn bundled_bytes_yaml_limits_and_unicode_identity() {
         let app = tempfile::tempdir().unwrap();

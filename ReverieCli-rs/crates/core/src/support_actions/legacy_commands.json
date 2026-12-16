@@ -1,0 +1,289 @@
+{
+  "sections": [
+    "Core",
+    "Models & Modes",
+    "Providers",
+    "Tools & Context",
+    "Sessions & Recovery",
+    "Project & Rules",
+    "Writer",
+    "Game"
+  ],
+  "items": [
+    {
+      "id": "help",
+      "command": "/help",
+      "section": "Core"
+    },
+    {
+      "id": "status",
+      "command": "/status",
+      "section": "Core"
+    },
+    {
+      "id": "doctor",
+      "command": "/doctor",
+      "section": "Core"
+    },
+    {
+      "id": "clear",
+      "command": "/clear",
+      "section": "Core"
+    },
+    {
+      "id": "clean",
+      "command": "/clean",
+      "section": "Core"
+    },
+    {
+      "id": "exit",
+      "command": "/exit",
+      "section": "Core"
+    },
+    {
+      "id": "model",
+      "command": "/model",
+      "section": "Models & Modes"
+    },
+    {
+      "id": "subagent",
+      "command": "/subagent",
+      "section": "Models & Modes"
+    },
+    {
+      "id": "mode",
+      "command": "/mode",
+      "section": "Models & Modes"
+    },
+    {
+      "id": "wstyle",
+      "command": "/wstyle",
+      "section": "Writer"
+    },
+    {
+      "id": "codex",
+      "command": "/codex",
+      "section": "Providers"
+    },
+    {
+      "id": "total",
+      "command": "/total",
+      "section": "Core"
+    },
+    {
+      "id": "export",
+      "command": "/export",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "copy-last",
+      "command": "/copy-last",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "rewind",
+      "command": "/rewind",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "fork",
+      "command": "/fork",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "session-search",
+      "command": "/session-search",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "opencode",
+      "command": "/opencode",
+      "section": "Providers"
+    },
+    {
+      "id": "aihubmix",
+      "command": "/aihubmix",
+      "section": "Providers"
+    },
+    {
+      "id": "agnes",
+      "command": "/agnes",
+      "section": "Providers"
+    },
+    {
+      "id": "sensenova",
+      "command": "/sensenova",
+      "section": "Providers"
+    },
+    {
+      "id": "gemini",
+      "command": "/gemini",
+      "section": "Providers"
+    },
+    {
+      "id": "nvidia",
+      "command": "/nvidia",
+      "section": "Providers"
+    },
+    {
+      "id": "modelscope",
+      "command": "/modelscope",
+      "section": "Providers"
+    },
+    {
+      "id": "provider",
+      "command": "/provider",
+      "section": "Providers"
+    },
+    {
+      "id": "tools",
+      "command": "/tools",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "browser",
+      "command": "/browser",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "skills",
+      "command": "/skills",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "skill",
+      "command": "/skill",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "plugins",
+      "command": "/plugins",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "mcp",
+      "command": "/mcp",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "search",
+      "command": "/search",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "index",
+      "command": "/index",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "compact",
+      "command": "/compact",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "ce",
+      "command": "/CE",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "tti",
+      "command": "/tti",
+      "section": "Tools & Context"
+    },
+    {
+      "id": "setting",
+      "command": "/setting",
+      "section": "Project & Rules"
+    },
+    {
+      "id": "permission",
+      "command": "/permission",
+      "section": "Project & Rules"
+    },
+    {
+      "id": "rules",
+      "command": "/rules",
+      "section": "Project & Rules"
+    },
+    {
+      "id": "workspace",
+      "command": "/workspace",
+      "section": "Project & Rules"
+    },
+    {
+      "id": "sessions",
+      "command": "/sessions",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "history",
+      "command": "/history",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "rollback",
+      "command": "/rollback",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "undo",
+      "command": "/undo",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "redo",
+      "command": "/redo",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "checkpoints",
+      "command": "/checkpoints",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "operations",
+      "command": "/operations",
+      "section": "Sessions & Recovery"
+    },
+    {
+      "id": "gdd",
+      "command": "/gdd",
+      "section": "Game"
+    },
+    {
+      "id": "assets",
+      "command": "/assets",
+      "section": "Game"
+    },
+    {
+      "id": "blueprint",
+      "command": "/blueprint",
+      "section": "Game"
+    },
+    {
+      "id": "scaffold",
+      "command": "/scaffold",
+      "section": "Game"
+    },
+    {
+      "id": "engine",
+      "command": "/engine",
+      "section": "Game"
+    },
+    {
+      "id": "modeling",
+      "command": "/modeling",
+      "section": "Game"
+    },
+    {
+      "id": "blender",
+      "command": "/blender",
+      "section": "Game"
+    },
+    {
+      "id": "playtest",
+      "command": "/playtest",
+      "section": "Game"
+    }
+  ]
+}

@@ -1,0 +1,199 @@
+{
+  "native": {
+    "id": 4,
+    "type": "memory.management",
+    "memory": {
+      "native_available": true,
+      "project_root": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\sdk02\\memory-native-read\\project",
+      "snapshot": {
+        "legacy": {
+          "diagnostic": {
+            "database_path": "\\\\?\\G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\sdk02\\memory-native-read\\app\\.reverie\\projects\\G_Reverie_Reverie-Cli_.runtime_kst-1205_continuation08-shared_sdk02_memory-native-read_project\\memory\\memory.sqlite3",
+            "issues": [],
+            "json_path": "\\\\?\\G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\sdk02\\memory-native-read\\app\\.reverie\\projects\\G_Reverie_Reverie-Cli_.runtime_kst-1205_continuation08-shared_sdk02_memory-native-read_project\\memory\\memory_items.json",
+            "owner_evidence": [],
+            "ownership": "absent",
+            "present": false,
+            "record_count": 0,
+            "revision": null,
+            "schema_version": null,
+            "source_digest": ""
+          },
+          "records": []
+        },
+        "linked_events": {
+          "evt_cfc1fe4f1375474faac35c34ffa55210": {
+            "actor": "agent",
+            "event_type": "memory_remembered",
+            "id": "evt_cfc1fe4f1375474faac35c34ffa55210",
+            "payload": {
+              "content": "native-management-90823467-12c0-44fa-a62b-dcc9157d7ac7",
+              "memory_type": "fact",
+              "scope": "project",
+              "topic": ""
+            },
+            "session_id": "42caac9bd6a94a2cb9bac1ed27399be2",
+            "tags": [],
+            "timestamp": "2026-12-07T00:00:07.222071Z",
+            "workspace_id": "ad6a79f36d8a1564"
+          }
+        },
+        "native_items": [
+          {
+            "access_count": 1,
+            "confidence": 0.8,
+            "content": "native-management-90823467-12c0-44fa-a62b-dcc9157d7ac7",
+            "created_at": "2026-12-07T00:00:07.221986Z",
+            "decay": 0.02,
+            "evidence": [
+              {
+                "event_id": "evt_cfc1fe4f1375474faac35c34ffa55210",
+                "event_type": "memory_remembered",
+                "timestamp": "2026-12-07T00:00:07.222071Z"
+              }
+            ],
+            "id": "mem_f952d9fe6a2a453a939e167bb5fa42d7",
+            "last_accessed_at": "2026-12-07T00:00:07.417109Z",
+            "metadata": {
+              "session_id": "42caac9bd6a94a2cb9bac1ed27399be2",
+              "workspace_id": "ad6a79f36d8a1564"
+            },
+            "provenance": "explicit_statement",
+            "scope": "project",
+            "source": "agent",
+            "source_event_ids": [
+              "evt_cfc1fe4f1375474faac35c34ffa55210"
+            ],
+            "status": "active",
+            "superseded_by": "",
+            "supersedes": [],
+            "tags": [],
+            "type": "fact",
+            "updated_at": "2026-12-07T00:00:07.223946Z",
+            "valid_from": "2026-12-07T00:00:07.221987Z",
+            "valid_to": "",
+            "version": 1
+          }
+        ],
+        "native_model_projection_applied": false,
+        "native_payloads_returned_as_stored": true,
+        "native_revision": 1,
+        "retained_event_links": []
+      }
+    },
+    "operation_id": "native-raw-read",
+    "events": []
+  },
+  "legacy": {
+    "id": 3,
+    "type": "memory.management",
+    "memory": {
+      "native_available": false,
+      "project_root": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\project",
+      "snapshot": {
+        "legacy": {
+          "diagnostic": {
+            "database_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\app\\.reverie\\projects\\G_Reverie_Reverie-Cli_.runtime_kst-1205_continuation08-shared_pipeline01_memory-read_project\\memory/memory.sqlite3",
+            "issues": [],
+            "json_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\app\\.reverie\\projects\\G_Reverie_Reverie-Cli_.runtime_kst-1205_continuation08-shared_pipeline01_memory-read_project\\memory/memory_items.json",
+            "owner_evidence": [
+              {
+                "source": "memory.payload.metadata.workspace_id",
+                "workspace_id": "af2b5621cdfb0394"
+              },
+              {
+                "project_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\project",
+                "source": "project_metadata.json",
+                "workspace_id": "af2b5621cdfb0394"
+              }
+            ],
+            "ownership": "verified",
+            "present": true,
+            "record_count": 1,
+            "revision": null,
+            "schema_version": null,
+            "source_digest": "dd024129e4d487b27db9a52d28af8d36ab0d2b47ecd0ed44259a42929be5e26a"
+          },
+          "records": [
+            {
+              "access_count": 0,
+              "confidence": 0.9,
+              "content": "  legacy user record\r\n😀  ",
+              "created_at": "2026-12-06T23:58:41.571Z",
+              "decay": 0.02,
+              "evidence": [
+                {
+                  "original": "  unchanged evidence\r\n"
+                }
+              ],
+              "id": "mem_d84c97180aa54d20abbcf692689e30cd",
+              "last_accessed_at": "",
+              "metadata": {
+                "private_evidence": "USER_MANAGEMENT_ONLY",
+                "workspace_id": "af2b5621cdfb0394"
+              },
+              "provenance": "inferred_from_event",
+              "scope": "project",
+              "source": "user",
+              "source_event_ids": [
+                "source-original"
+              ],
+              "status": "active",
+              "superseded_by": "",
+              "supersedes": [],
+              "tags": [
+                "original"
+              ],
+              "type": "fact",
+              "updated_at": "2026-12-06T23:58:41.571Z",
+              "valid_from": "2026-12-06T23:58:41.571Z",
+              "valid_to": "",
+              "version": 1
+            }
+          ]
+        },
+        "linked_events": {},
+        "native_items": [],
+        "native_model_projection_applied": false,
+        "native_payloads_returned_as_stored": true,
+        "native_revision": 0,
+        "retained_event_links": []
+      }
+    },
+    "operation_id": "c952ce66-e7e1-4dd5-8d8a-e6355da2d7c0",
+    "events": []
+  },
+  "absent": {
+    "id": 2,
+    "type": "memory.management",
+    "memory": {
+      "native_available": false,
+      "project_root": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\project",
+      "snapshot": {
+        "legacy": {
+          "diagnostic": {
+            "database_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\app\\.reverie\\projects\\G_Reverie_Reverie-Cli_.runtime_kst-1205_continuation08-shared_pipeline01_memory-read_project\\memory/memory.sqlite3",
+            "issues": [],
+            "json_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation08-shared\\pipeline01\\memory-read\\app\\.reverie\\projects\\G_Reverie_Reverie-Cli_.runtime_kst-1205_continuation08-shared_pipeline01_memory-read_project\\memory/memory_items.json",
+            "owner_evidence": [],
+            "ownership": "absent",
+            "present": false,
+            "record_count": 0,
+            "revision": null,
+            "schema_version": null,
+            "source_digest": ""
+          },
+          "records": []
+        },
+        "linked_events": {},
+        "native_items": [],
+        "native_model_projection_applied": false,
+        "native_payloads_returned_as_stored": true,
+        "native_revision": 0,
+        "retained_event_links": []
+      }
+    },
+    "operation_id": "20b39cec-762f-48f1-b57d-c36a998127d9",
+    "events": []
+  }
+}

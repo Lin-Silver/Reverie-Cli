@@ -83,17 +83,44 @@ pub fn workspace_metadata(project: &Path) -> Value {
 }
 
 pub fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
+    atomic_json_cancellable(path, value, &|| false)
+}
+
+pub(crate) fn atomic_json_cancellable(
+    path: &Path,
+    value: &Value,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Configuration path has no parent."))?;
     fs::create_dir_all(parent)?;
+    // tempfile persists through Win32 calls that require verbatim paths beyond MAX_PATH.
+    #[cfg(windows)]
+    let absolute_path = fs::canonicalize(parent)?.join(
+        path.file_name()
+            .ok_or_else(|| io::Error::other("Configuration path has no filename."))?,
+    );
+    #[cfg(windows)]
+    let (parent, path) = (absolute_path.parent().unwrap(), absolute_path.as_path());
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(&mut file, value)?;
     file.write_all(b"\n")?;
     file.as_file().sync_all()?;
+    let check_cancelled = || {
+        if cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled before configuration commit.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
     // A Windows reader that omitted FILE_SHARE_DELETE temporarily prevents replacement.
     #[cfg(windows)]
     for ms in [10, 20, 40, 80, 160] {
+        check_cancelled()?;
         match file.persist(path) {
             Ok(_) => return Ok(()),
             Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) => {
@@ -103,6 +130,7 @@ pub fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
             Err(error) => return Err(error.error),
         }
     }
+    check_cancelled()?;
     file.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
@@ -158,7 +186,7 @@ impl ConfigStore {
                 Ok(value)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(
-                json!({"models":[], "active_model_index":0, "active_model_source":"standard", "mode":"reverie", "auto_index":true, "stream_responses":true, "max_context_tokens":128000}),
+                json!({"models":[], "active_model_index":0, "active_model_source":"standard", "mode":"reverie", "auto_index":true, "stream_responses":true, "max_context_tokens":128000, "thinking_tool":false, "api_compatibility":false, "thinking_output_style":"full"}),
             ),
             Err(error) => Err(error),
         }
@@ -178,6 +206,14 @@ impl ConfigStore {
         &self,
         edit: impl FnOnce(&mut Map<String, Value>) -> io::Result<bool>,
     ) -> io::Result<Value> {
+        self.update_if_cancellable(&|| false, edit)
+    }
+
+    pub(crate) fn update_if_cancellable(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        edit: impl FnOnce(&mut Map<String, Value>) -> io::Result<bool>,
+    ) -> io::Result<Value> {
         let parent = self
             .path
             .parent()
@@ -189,7 +225,21 @@ impl ConfigStore {
             .read(true)
             .write(true)
             .open(parent.join("config.lock"))?;
-        lock.lock()?;
+        loop {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Configuration write cancelled while waiting for its lock.",
+                ));
+            }
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let mut value = self.load()?;
         if !edit(
             value
@@ -199,7 +249,7 @@ impl ConfigStore {
             return Ok(value);
         }
         self.backup_original()?;
-        atomic_json(&self.path, &value)?;
+        atomic_json_cancellable(&self.path, &value, cancelled)?;
         Ok(value)
     }
 
@@ -237,11 +287,23 @@ impl ConfigStore {
         Ok(self.path.parent().unwrap().join("Providers").join(filename))
     }
 
-    pub(crate) fn update_modelscope(
+    pub(crate) fn update_provider(
         &self,
+        source: &str,
         activate: bool,
         edit: impl FnOnce(&mut Value) -> io::Result<()>,
     ) -> io::Result<Value> {
+        let name = match source {
+            "modelscope" => "ModelScope",
+            "nvidia" => "NVIDIA",
+            "opencode" => "OpenCode",
+            "codex" => "Codex",
+            "aihubmix" => "AIhubMix",
+            "agnes" => "Agnes",
+            "sensenova" => "SenseNova",
+            "gemini" => "Gemini",
+            _ => return Err(io::Error::other("Unsupported provider configuration.")),
+        };
         let mut selected = Value::Null;
         self.update_if(|root| {
             let apply = |section: &mut Value| {
@@ -249,7 +311,7 @@ impl ConfigStore {
                     *section = json!({});
                 }
                 if !section.is_object() {
-                    return Err(io::Error::other("Invalid ModelScope configuration."));
+                    return Err(io::Error::other(format!("Invalid {name} configuration.")));
                 }
                 let previous = section.clone();
                 edit(section)?;
@@ -258,56 +320,68 @@ impl ConfigStore {
             };
             let changed = if let Some(file) = root
                 .get("provider_files")
-                .and_then(|files| files.get("modelscope"))
+                .and_then(|files| files.get(source))
             {
                 Self::at(self.provider_path(file)?).update_if(|profile| {
-                    if profile.get("provider_id").and_then(Value::as_str) != Some("modelscope") {
+                    if profile.get("provider_id").and_then(Value::as_str) != Some(source) {
                         return Err(io::Error::other("Provider profile identity mismatch."));
                     }
                     apply(profile.entry("chat").or_insert_with(|| json!({})))
                 })?;
                 false
             } else {
-                apply(root.entry("modelscope").or_insert_with(|| json!({})))?
+                apply(root.entry(source).or_insert_with(|| json!({})))?
             };
-            let switched = activate
-                && root.get("active_model_source").and_then(Value::as_str) != Some("modelscope");
+            let switched =
+                activate && root.get("active_model_source").and_then(Value::as_str) != Some(source);
             if switched {
-                root.insert("active_model_source".into(), json!("modelscope"));
+                root.insert("active_model_source".into(), json!(source));
             }
             Ok(changed || switched)
         })?;
         Ok(selected)
     }
 
-    pub(crate) fn activate_modelscope(
+    pub(crate) fn activate_provider(
         &self,
+        source: &str,
         edit: impl FnOnce(&mut Value) -> io::Result<()>,
         prepare: impl FnOnce(&Value) -> io::Result<usize>,
     ) -> io::Result<Value> {
+        let name = match source {
+            "modelscope" => "ModelScope",
+            "nvidia" => "NVIDIA",
+            "opencode" => "OpenCode",
+            "codex" => "Codex",
+            "aihubmix" => "AIhubMix",
+            "agnes" => "Agnes",
+            "sensenova" => "SenseNova",
+            "gemini" => "Gemini",
+            _ => return Err(io::Error::other("Unsupported provider configuration.")),
+        };
         let mut selected = Value::Null;
         let mut frozen = None;
         let result = self.update_if(|root| {
             let provider = root
                 .get("provider_files")
-                .and_then(|files| files.get("modelscope"))
+                .and_then(|files| files.get(source))
                 .map(|file| self.provider_path(file).map(Self::at))
                 .transpose()?;
             let previous = if let Some(store) = &provider {
                 let profile = store.load()?;
-                if profile["provider_id"] != "modelscope" {
+                if profile["provider_id"] != source {
                     return Err(io::Error::other("Provider profile identity mismatch."));
                 }
                 profile.get("chat").cloned().unwrap_or_else(|| json!({}))
             } else {
-                root.get("modelscope").cloned().unwrap_or_else(|| json!({}))
+                root.get(source).cloned().unwrap_or_else(|| json!({}))
             };
             selected = previous.clone();
             if selected.is_null() {
                 selected = json!({});
             }
             if !selected.is_object() {
-                return Err(io::Error::other("Invalid ModelScope configuration."));
+                return Err(io::Error::other(format!("Invalid {name} configuration.")));
             }
             // Validate the requested target before backing up or importing any session.
             edit(&mut selected)?;
@@ -317,12 +391,12 @@ impl ConfigStore {
             let changed = if let Some(store) = &provider {
                 store
                     .update_if(|profile| {
-                        if profile.get("provider_id").and_then(Value::as_str) != Some("modelscope")
+                        if profile.get("provider_id").and_then(Value::as_str) != Some(source)
                             || profile.get("chat").cloned().unwrap_or_else(|| json!({})) != previous
                         {
-                            return Err(io::Error::other(
-                                "ModelScope configuration changed during activation; retry.",
-                            ));
+                            return Err(io::Error::other(format!(
+                                "{name} configuration changed during activation; retry."
+                            )));
                         }
                         if previous == selected {
                             return Ok(false);
@@ -334,29 +408,28 @@ impl ConfigStore {
                         io::Error::new(
                             error.kind(),
                             format!(
-                                "Could not update ModelScope provider at {}: {error}",
+                                "Could not update {name} provider at {}: {error}",
                                 store.path.display()
                             ),
                         )
                     })?;
                 false
             } else if previous != selected {
-                root.insert("modelscope".into(), selected.clone());
+                root.insert(source.into(), selected.clone());
                 true
             } else {
                 false
             };
-            let switched =
-                root.get("active_model_source").and_then(Value::as_str) != Some("modelscope");
+            let switched = root.get("active_model_source").and_then(Value::as_str) != Some(source);
             if switched {
-                root.insert("active_model_source".into(), json!("modelscope"));
+                root.insert("active_model_source".into(), json!(source));
             }
             Ok(changed || switched)
         });
         if let Err(error) = result {
             return Err(if let Some(count) = frozen {
                 io::Error::other(format!(
-                    "ModelScope activation failed after freezing {count} conversations; configuration write did not complete at {}: {error}. Already frozen conversations remain saved; retry is safe.",
+                    "{name} activation failed after freezing {count} conversations; configuration write did not complete at {}: {error}. Already frozen conversations remain saved; retry is safe.",
                     self.path.display()
                 ))
             } else {
@@ -419,7 +492,34 @@ impl ConfigStore {
         self.effective_from_value(self.load()?)
     }
 
+    pub(crate) fn effective_with_custom(&self, legacy_root: &Path) -> io::Result<Value> {
+        let custom = crate::custom_providers::storage::snapshot(&self.path, legacy_root)?
+            .effective
+            .get("custom_providers")
+            .cloned();
+        let mut effective = self.effective()?;
+        if let Some(custom) = custom {
+            effective["custom_providers"] = custom;
+        } else if let Some(root) = effective.as_object_mut() {
+            root.remove("custom_providers");
+            root.remove("customProviders");
+        }
+        Ok(effective)
+    }
+
     fn effective_from_value(&self, mut value: Value) -> io::Result<Value> {
+        let fields = value
+            .as_object_mut()
+            .expect("load validates the configuration object");
+        fields
+            .entry("thinking_tool")
+            .or_insert_with(|| json!(false));
+        fields
+            .entry("api_compatibility")
+            .or_insert_with(|| json!(false));
+        fields
+            .entry("thinking_output_style")
+            .or_insert_with(|| json!("full"));
         let files = value
             .get("provider_files")
             .and_then(Value::as_object)
@@ -451,16 +551,49 @@ impl ConfigStore {
         if let Some(items) = value["models"].as_array_mut() {
             crate::models::fill_profile_ids(items);
         }
-        if !value["modelscope"].is_null() && !value["modelscope"].is_object() {
-            return Err(io::Error::other("Invalid ModelScope configuration."));
+        for source in ["modelscope", "nvidia", "opencode"] {
+            if !value[source].is_null() && !value[source].is_object() {
+                return Err(io::Error::other(format!("Invalid {source} configuration.")));
+            }
         }
         Ok(value)
     }
 }
 
+include!("config_custom.rs");
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experimental_settings_start_disabled_with_full_public_summary_style() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(directory.path());
+        let defaults = store.load().unwrap();
+        assert_eq!(defaults["thinking_tool"], false);
+        assert_eq!(defaults["api_compatibility"], false);
+        assert_eq!(defaults["thinking_output_style"], "full");
+        assert!(
+            !store.path.exists(),
+            "Reading defaults must not create configuration"
+        );
+    }
+
+    #[test]
+    fn legacy_effective_experimental_defaults_do_not_rewrite_stored_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(directory.path());
+        let legacy = json!({"models":[],"mode":"reverie","preserved":"  原文😀\r\n  "});
+        atomic_json(&store.path, &legacy).unwrap();
+        let bytes = fs::read(&store.path).unwrap();
+        let effective = store.effective().unwrap();
+        assert_eq!(effective["thinking_tool"], false);
+        assert_eq!(effective["api_compatibility"], false);
+        assert_eq!(effective["thinking_output_style"], "full");
+        assert_eq!(store.load().unwrap(), legacy);
+        assert_eq!(fs::read(&store.path).unwrap(), bytes);
+    }
 
     #[test]
     fn modelscope_freeze_activation_validates_before_preparing_and_uses_locked_defaults() {
@@ -471,7 +604,8 @@ mod tests {
         atomic_json(&store.path, &root).unwrap();
         assert!(
             store
-                .activate_modelscope(
+                .activate_provider(
+                    "modelscope",
                     |_| Err(io::Error::other("invalid target")),
                     |_| panic!("must not prepare invalid selection")
                 )
@@ -480,7 +614,8 @@ mod tests {
         assert!(!store.path.parent().unwrap().join("backups").exists());
         let before = fs::read(&store.path).unwrap();
         store
-            .activate_modelscope(
+            .activate_provider(
+                "modelscope",
                 |section| {
                     section["selected_model_id"] = json!("new");
                     Ok(())
@@ -522,7 +657,8 @@ mod tests {
             atomic_json(&store.path, &root).unwrap();
             let original = fs::read(&store.path).unwrap();
             let original_profile = split.then(|| fs::read(&profile).unwrap());
-            let result = store.activate_modelscope(
+            let result = store.activate_provider(
+                "modelscope",
                 |section| {
                     section["selected_model_id"] = json!("after");
                     Ok(())
@@ -554,7 +690,8 @@ mod tests {
         .unwrap();
         assert!(
             store
-                .activate_modelscope(
+                .activate_provider(
+                    "modelscope",
                     |section| {
                         section["selected_model_id"] = json!("new");
                         Ok(())
@@ -591,7 +728,8 @@ mod tests {
         let original_profile = fs::read(&profile).unwrap();
         fs::write(profile.parent().unwrap().join("backups"), b"block backup").unwrap();
         let error = store
-            .activate_modelscope(
+            .activate_provider(
+                "modelscope",
                 |section| {
                     section["selected_model_id"] = json!("after");
                     Ok(())
@@ -666,6 +804,27 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&store.path).unwrap(), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replacement_handles_a_long_windows_configuration_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = canonical_project(dir.path())
+            .unwrap()
+            .join("project".repeat(15))
+            .join("storage".repeat(15))
+            .join("Providers");
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("modelscope.json");
+        assert!(path.as_os_str().len() > 260);
+        atomic_json(&path, &json!({"revision":1})).unwrap();
+        atomic_json(&path, &json!({"revision":2,"private":"保留 😀"})).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            json!({"revision":2,"private":"保留 😀"})
+        );
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
     }
 
     #[cfg(windows)]

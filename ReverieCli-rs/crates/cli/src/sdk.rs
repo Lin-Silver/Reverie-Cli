@@ -43,6 +43,31 @@ pub fn run() -> io::Result<()> {
             ]),
         ),
     )?;
+    let startup_output = output.clone();
+    let startup_failure = failure.clone();
+    let startup_host = Arc::downgrade(&host);
+    let startup_sink: EventSink = Arc::new(move |event| {
+        let reply = Reply::new(
+            None,
+            "prompt.event",
+            Map::from_iter([("event".into(), event)]),
+        );
+        if let Err(error) = write(&startup_output, &reply) {
+            if let Ok(mut failure) = startup_failure.lock() {
+                *failure = Some(error.to_string());
+            }
+            if let Some(host) = startup_host.upgrade() {
+                host.cancel_all();
+            }
+        }
+    });
+    match runtime.block_on(async { host.start_plugin_updates(startup_sink.clone()) }) {
+        Ok(Some(task)) => tasks.push(task),
+        Ok(None) => {}
+        Err(error) => startup_sink(
+            json!({"type":"plugin.startup_check","automatic":true,"error":error.to_string()}),
+        ),
+    }
     for line in io::stdin().lock().lines() {
         let mut index = 0;
         while index < tasks.len() {
@@ -82,6 +107,16 @@ pub fn run() -> io::Result<()> {
                 continue;
             }
         };
+        if KernelHost::is_deferred_connector_action(&request.action) {
+            write(
+                &output,
+                &Reply::error(
+                    request.id,
+                    "Connector integration is deferred until after 3.0.",
+                ),
+            )?;
+            continue;
+        }
         let event_output = output.clone();
         let event_id = request.id.clone();
         let event_host = Arc::downgrade(&host);
@@ -122,6 +157,94 @@ pub fn run() -> io::Result<()> {
             let task_failure = failure.clone();
             tasks.push(runtime.spawn(async move {
                 let reply = task_host.complete_prompt(request.id, pending, sink).await;
+                if let Err(error) = write(&task_output, &reply) {
+                    if let Ok(mut failure) = task_failure.lock() {
+                        *failure = Some(error.to_string());
+                    }
+                    task_host.cancel_all();
+                }
+            }));
+        } else if matches!(
+            request.action.as_str(),
+            "forkSession" | "rewindSession" | "deleteSession" | "deleteSessions"
+        ) {
+            let pending = match host.begin_session_views(&request.action, &request.payload) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    write(&output, &Reply::error(request.id, error))?;
+                    continue;
+                }
+            };
+            let task_host = host.clone();
+            let task_output = output.clone();
+            let task_failure = failure.clone();
+            tasks.push(runtime.spawn(async move {
+                let reply = task_host.complete_session_views(request.id, pending).await;
+                if let Err(error) = write(&task_output, &reply) {
+                    if let Ok(mut failure) = task_failure.lock() {
+                        *failure = Some(error.to_string());
+                    }
+                    task_host.cancel_all();
+                }
+            }));
+        } else if matches!(
+            request.action.as_str(),
+            "getView" | "setViewState" | "updateViewModelContext"
+        ) {
+            let pending = match host.begin_view_state(&request.action, &request.payload) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    write(&output, &Reply::error(request.id, error))?;
+                    continue;
+                }
+            };
+            let task_host = host.clone();
+            let task_output = output.clone();
+            let task_failure = failure.clone();
+            tasks.push(runtime.spawn(async move {
+                let reply = task_host.complete_view_state(request.id, pending).await;
+                if let Err(error) = write(&task_output, &reply) {
+                    if let Ok(mut failure) = task_failure.lock() {
+                        *failure = Some(error.to_string());
+                    }
+                    task_host.cancel_all();
+                }
+            }));
+        } else if request.action == "callViewTool" {
+            let pending = match host.begin_view_call(&request.payload) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    write(&output, &Reply::error(request.id, error))?;
+                    continue;
+                }
+            };
+            let task_host = host.clone();
+            let task_output = output.clone();
+            let task_failure = failure.clone();
+            tasks.push(runtime.spawn(async move {
+                let reply = task_host
+                    .complete_view_call(request.id, pending, sink)
+                    .await;
+                if let Err(error) = write(&task_output, &reply) {
+                    if let Ok(mut failure) = task_failure.lock() {
+                        *failure = Some(error.to_string());
+                    }
+                    task_host.cancel_all();
+                }
+            }));
+        } else if KernelHost::is_custom_action(&request.action) {
+            let pending = match host.begin_custom_operation(&request.action, &request.payload) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    write(&output, &Reply::error(request.id, error))?;
+                    continue;
+                }
+            };
+            let task_host = host.clone();
+            let task_output = output.clone();
+            let task_failure = failure.clone();
+            tasks.push(runtime.spawn(async move {
+                let reply = pending.complete(request.id).await;
                 if let Err(error) = write(&task_output, &reply) {
                     if let Ok(mut failure) = task_failure.lock() {
                         *failure = Some(error.to_string());
@@ -215,6 +338,29 @@ pub fn run() -> io::Result<()> {
                     task_host.cancel_all();
                 }
             }));
+        } else if matches!(
+            request.action.as_str(),
+            "refreshImageModelSources" | "refreshVideoModelSources"
+        ) {
+            let pending = match host.begin_media_refresh(&request.action, &request.payload) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    write(&output, &Reply::error(request.id, error))?;
+                    continue;
+                }
+            };
+            let task_output = output.clone();
+            let task_failure = failure.clone();
+            let task_host = host.clone();
+            tasks.push(runtime.spawn(async move {
+                let reply = pending.complete(request.id).await;
+                if let Err(error) = write(&task_output, &reply) {
+                    if let Ok(mut failure) = task_failure.lock() {
+                        *failure = Some(error.to_string());
+                    }
+                    task_host.cancel_all();
+                }
+            }));
         } else if request.action == "refreshModelSources" {
             let pending = match host.begin_model_refresh(&request.payload) {
                 Ok(p) => p,
@@ -235,7 +381,16 @@ pub fn run() -> io::Result<()> {
                     task_host.cancel_all();
                 }
             }));
-        } else if KernelHost::is_mode_async_action(&request.action) {
+        } else if matches!(
+            request.action.as_str(),
+            "rollbackCheckpoint"
+                | "getMemoryManagement"
+                | "correctMemory"
+                | "deleteMemory"
+                | "previewLegacyMemoryImport"
+                | "importLegacyMemory"
+        ) || KernelHost::is_mode_async_action(&request.action)
+        {
             let task_host = host.clone();
             let task_output = output.clone();
             let task_failure = failure.clone();
@@ -272,8 +427,9 @@ pub fn run() -> io::Result<()> {
             }));
         } else {
             let shutdown = request.action == "shutdown";
+            let initialize = request.action == "initialize";
             if shutdown {
-                host.cancel_all();
+                host.shutdown();
                 runtime.block_on(async {
                     for task in tasks.drain(..) {
                         task.await.map_err(io::Error::other)?;
@@ -281,8 +437,17 @@ pub fn run() -> io::Result<()> {
                     Ok::<_, io::Error>(())
                 })?;
             }
-            let reply = runtime.block_on(host.dispatch(request, sink));
+            let reply = runtime.block_on(host.dispatch(request, sink.clone()));
             write(&output, &reply)?;
+            if initialize && reply.kind == "state" {
+                match runtime.block_on(async { host.start_plugin_updates(sink.clone()) }) {
+                    Ok(Some(task)) => tasks.push(task),
+                    Ok(None) => {}
+                    Err(error) => sink(
+                        json!({"type":"plugin.startup_check","automatic":true,"error":error.to_string()}),
+                    ),
+                }
+            }
             if shutdown {
                 break;
             }

@@ -1,27 +1,53 @@
 /**
  * Shared vocabulary for the experimental Thinking Tool.
  *
- * Mirrors `reverie/thinking_tool.py` so the desktop transcript and the terminal
- * agree on which calls are reasoning and on what text they show.
+ * Recognizes public analysis/plan summaries separately from native provider
+ * reasoning. Display tolerance here does not relax executor validation.
  */
 
 /** Every accepted spelling of the tool, lowercased. */
 export const THINK_TOOL_NAMES = new Set(["deep_think", "think", "think_tool", "deep_thinking"]);
 
-/** Whether a tool name refers to the Thinking Tool scratchpad. */
+/** Whether a tool name refers to a public analysis/plan summary. */
 export function isThinkTool(name: unknown): boolean {
   return THINK_TOOL_NAMES.has(String(name ?? "").trim().toLowerCase());
+}
+
+export interface ThinkingToolResult {
+  success: boolean;
+  error: string;
+  arguments?: { thought: string; topic: string; next_step: string };
+}
+
+/** Read the native ToolResult envelope without interpreting its acknowledgement as summary text. */
+export function thinkToolResult(value: unknown): ThinkingToolResult | null {
+  let parsed = value;
+  if (typeof parsed === "string") {
+    try { parsed = JSON.parse(parsed); } catch { return null; }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const result = parsed as Record<string, unknown>;
+  if (typeof result.success !== "boolean") return null;
+  const summary: ThinkingToolResult = { success: result.success, error: typeof result.error === "string" ? result.error : "" };
+  const data = result.data as Record<string, unknown> | null;
+  if (data && data.tag === "think_tool" && typeof data.thought === "string"
+    && (data.topic === undefined || typeof data.topic === "string")
+    && (data.next_step === undefined || typeof data.next_step === "string")) {
+    summary.arguments = { thought: data.thought, topic: data.topic ?? "", next_step: data.next_step ?? "" };
+  }
+  return summary;
 }
 
 function clean(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (Array.isArray(value)) {
     return value
-      .map((item) => String(item ?? "").trim())
+      .map((item) => clean(item))
       .filter(Boolean)
       .join("\n")
       .trim();
   }
+  if (typeof value === "object") return JSON.stringify(value);
   return String(value).trim();
 }
 

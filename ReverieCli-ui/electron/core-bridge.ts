@@ -5,6 +5,7 @@ import readline from "node:readline";
 import { coreRequestTimeoutMs } from "./core-timeouts";
 import { requestCoreShutdown } from "./core-shutdown";
 import type { JsonRecord } from "./core-actions";
+import {PluginStartupEvents} from './plugin-startup-events';
 
 type EventHandler = (message: JsonRecord) => void;
 type BridgeEnvironment = {
@@ -20,6 +21,7 @@ export class CoreBridge {
   private sequence = 0;
   private actions: Set<string> | null = null;
   private closed = false;
+  private readonly pluginStartupEvents=new PluginStartupEvents();
   browserProtocol?: string;
   browserActions?: string[];
   onBrowserEvent?: (event: JsonRecord) => void;
@@ -46,6 +48,7 @@ export class CoreBridge {
   setCoreAppRoot(coreAppRoot: string): void { this.coreAppRoot = path.resolve(coreAppRoot); }
   getCoreAppRoot(): string { return this.coreAppRoot; }
   getPid(): number | undefined { return this.child?.pid; }
+  getPluginStartupEvents():JsonRecord[]{return this.pluginStartupEvents.forProject(this.projectRoot);}
   supports(action: string): boolean { return this.actions === null || this.actions.has(action); }
   hasActivePrompt(): boolean {
     return [...this.pending.values()].some(item => ["runPrompt", "resumePrompt", "callViewTool"].includes(item.action));
@@ -63,6 +66,7 @@ export class CoreBridge {
     if (this.starting) return this.starting;
     if (this.child && this.child.exitCode === null && this.child.signalCode === null) return;
     this.actions = null;
+    this.pluginStartupEvents.clear();
     this.starting = new Promise<void>((resolve, reject) => {
       if (!existsSync(this.executablePath)) {
         reject(new Error(`Reverie core not found: ${this.executablePath}`));
@@ -109,6 +113,7 @@ export class CoreBridge {
         }
         const request = this.pending.get(String(message.id ?? ""));
         if (message.type === "prompt.event") {
+          this.pluginStartupEvents.record(message);
           const event = message.event as JsonRecord | undefined;
           if (typeof event?.type === "string" && event.type.startsWith("browser.")) {
             this.onBrowserEvent?.(event);

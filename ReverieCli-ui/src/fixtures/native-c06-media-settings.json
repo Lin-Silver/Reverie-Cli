@@ -1,0 +1,440 @@
+{
+  "executable_sha256": "7c9d4f5966c80d40b441172207e8113bee1d20e3085396ec1d7f3e07c5f9f6ae",
+  "source_report_sha256": "cd59e7c72406714353227387b8b57d321bedddd0ede7b49d607c24a06fdc3fbf",
+  "settings": {
+    "id": 2,
+    "type": "settings",
+    "settings": {
+      "config_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\kst-1205\\continuation06-media-settings-runtime01\\app\\.reverie/config.json",
+      "items": [
+        {
+          "choices": [
+            "reverie",
+            "atlas",
+            "writer",
+            "aio",
+            "gamer"
+          ],
+          "description": "",
+          "key": "mode",
+          "kind": "choice",
+          "name": "mode",
+          "value": null
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "stream_responses",
+          "kind": "choice",
+          "name": "stream_responses",
+          "value": null
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "auto_index",
+          "kind": "bool",
+          "name": "auto_index",
+          "value": false
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "max_context_tokens",
+          "kind": "choice",
+          "name": "max_context_tokens",
+          "value": null
+        },
+        {
+          "choices": [
+            "hidden",
+            "compact",
+            "full"
+          ],
+          "description": "",
+          "key": "thinking_output_style",
+          "kind": "choice",
+          "name": "thinking_output_style",
+          "value": null
+        },
+        {
+          "choices": [
+            "minimal",
+            "compact",
+            "condensed",
+            "full"
+          ],
+          "description": "",
+          "key": "tool_output_style",
+          "kind": "choice",
+          "name": "tool_output_style",
+          "value": null
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_timeout",
+          "kind": "int",
+          "name": "api_timeout",
+          "value": 60
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_max_retries",
+          "kind": "int",
+          "name": "api_max_retries",
+          "value": 5
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_initial_backoff",
+          "kind": "float",
+          "name": "api_initial_backoff",
+          "value": 1
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_proxy",
+          "kind": "text",
+          "name": "api_proxy",
+          "value": ""
+        },
+        {
+          "description": "按原始 assistant 消息数触发常规压缩；保留 82% handoff 和硬容量保护。",
+          "key": "compaction_message_mode",
+          "kind": "bool",
+          "name": "计次模式",
+          "value": false
+        },
+        {
+          "description": "自上次成功压缩以来的原始 assistant 消息数；工具、重试和流分块不单独计次。",
+          "key": "compaction_message_threshold",
+          "kind": "int",
+          "min": 1,
+          "name": "计次模式阈值",
+          "value": 95
+        },
+        {
+          "choices": [
+            "persistent",
+            "ephemeral"
+          ],
+          "description": "Storage for Chrome in Reverie.",
+          "key": "browser_profile",
+          "kind": "choice",
+          "labels": {
+            "ephemeral": "Temporary run profile",
+            "persistent": "Dedicated persistent profile"
+          },
+          "name": "Browser profile",
+          "value": "persistent"
+        },
+        {
+          "choices": [
+            "strict",
+            "normal",
+            "auto",
+            "full_access"
+          ],
+          "description": "Approval policy for model tool calls.",
+          "key": "permission_mode",
+          "kind": "choice",
+          "labels": {
+            "auto": "Auto",
+            "full_access": "Full Access",
+            "normal": "Normal",
+            "strict": "Strict"
+          },
+          "name": "Permission mode",
+          "value": "normal"
+        },
+        {
+          "choices": [
+            "wait",
+            "deny"
+          ],
+          "description": "Wait for human approval or deny the call while independent work continues.",
+          "key": "auto_review_fallback",
+          "kind": "choice",
+          "labels": {
+            "deny": "Deny and continue",
+            "wait": "Wait for a human"
+          },
+          "name": "Auto review fallback",
+          "value": "wait"
+        }
+      ],
+      "media": {
+        "diagnostics": [],
+        "migration": {
+          "config_digest": "f915cd58bd896849aa850226228efacd092013e8bd0bc130760bf568585afbb0",
+          "required": false
+        },
+        "text_to_image": {
+          "api_format": "openai",
+          "api_key_env": "",
+          "base_url": "https://fixture.invalid/v1",
+          "default_model": "image-fixture",
+          "enabled": true,
+          "has_api_key": true
+        },
+        "text_to_video": {
+          "api_format": "openai",
+          "api_key_env": "",
+          "base_url": "",
+          "default_model": "",
+          "enabled": false,
+          "has_api_key": false
+        }
+      },
+      "workspace_mode": false
+    },
+    "events": []
+  },
+  "images": {
+    "id": 1,
+    "type": "image-models",
+    "imageModels": {
+      "active_model": {
+        "display_name": "image-fixture",
+        "id": "image-fixture",
+        "source": "openai",
+        "supports_edit": false
+      },
+      "active_source": "openai",
+      "diagnostics": [],
+      "sources": [
+        {
+          "active": true,
+          "api_key_available": true,
+          "catalog_current": false,
+          "configured_count": 1,
+          "display_name": "OpenAI compatible",
+          "enabled": true,
+          "id": "openai",
+          "models": [
+            {
+              "capability_verified": false,
+              "default_size": "",
+              "description": "",
+              "display_name": "image-fixture",
+              "exists": false,
+              "id": "image-fixture",
+              "input_modalities": [
+                "text"
+              ],
+              "metadata_source": "configured_default",
+              "output_modalities": [],
+              "supported_sizes": [],
+              "supports_edit": false
+            }
+          ],
+          "requires_api_key": true,
+          "selected_model_id": "image-fixture"
+        }
+      ]
+    },
+    "events": []
+  },
+  "incompatible": {
+    "id": 1,
+    "type": "settings",
+    "settings": {
+      "config_path": "G:\\Reverie\\Reverie-Cli\\.runtime\\gui-tui-polish-20261205T115046Z\\continuation-02\\media-ui-fixtures-c06\\app\\.reverie/config.json",
+      "items": [
+        {
+          "choices": [
+            "reverie",
+            "atlas",
+            "writer",
+            "aio",
+            "gamer"
+          ],
+          "description": "",
+          "key": "mode",
+          "kind": "choice",
+          "name": "mode",
+          "value": null
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "stream_responses",
+          "kind": "choice",
+          "name": "stream_responses",
+          "value": null
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "auto_index",
+          "kind": "bool",
+          "name": "auto_index",
+          "value": false
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "max_context_tokens",
+          "kind": "choice",
+          "name": "max_context_tokens",
+          "value": null
+        },
+        {
+          "choices": [
+            "hidden",
+            "compact",
+            "full"
+          ],
+          "description": "",
+          "key": "thinking_output_style",
+          "kind": "choice",
+          "name": "thinking_output_style",
+          "value": null
+        },
+        {
+          "choices": [
+            "minimal",
+            "compact",
+            "condensed",
+            "full"
+          ],
+          "description": "",
+          "key": "tool_output_style",
+          "kind": "choice",
+          "name": "tool_output_style",
+          "value": null
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_timeout",
+          "kind": "int",
+          "name": "api_timeout",
+          "value": 60
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_max_retries",
+          "kind": "int",
+          "name": "api_max_retries",
+          "value": 5
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_initial_backoff",
+          "kind": "float",
+          "name": "api_initial_backoff",
+          "value": 1
+        },
+        {
+          "choices": null,
+          "description": "",
+          "key": "api_proxy",
+          "kind": "text",
+          "name": "api_proxy",
+          "value": ""
+        },
+        {
+          "description": "按原始 assistant 消息数触发常规压缩；保留 82% handoff 和硬容量保护。",
+          "key": "compaction_message_mode",
+          "kind": "bool",
+          "name": "计次模式",
+          "value": false
+        },
+        {
+          "description": "自上次成功压缩以来的原始 assistant 消息数；工具、重试和流分块不单独计次。",
+          "key": "compaction_message_threshold",
+          "kind": "int",
+          "min": 1,
+          "name": "计次模式阈值",
+          "value": 95
+        },
+        {
+          "choices": [
+            "persistent",
+            "ephemeral"
+          ],
+          "description": "Storage for Chrome in Reverie.",
+          "key": "browser_profile",
+          "kind": "choice",
+          "labels": {
+            "ephemeral": "Temporary run profile",
+            "persistent": "Dedicated persistent profile"
+          },
+          "name": "Browser profile",
+          "value": "persistent"
+        },
+        {
+          "choices": [
+            "strict",
+            "normal",
+            "auto",
+            "full_access"
+          ],
+          "description": "Approval policy for model tool calls.",
+          "key": "permission_mode",
+          "kind": "choice",
+          "labels": {
+            "auto": "Auto",
+            "full_access": "Full Access",
+            "normal": "Normal",
+            "strict": "Strict"
+          },
+          "name": "Permission mode",
+          "value": "normal"
+        },
+        {
+          "choices": [
+            "wait",
+            "deny"
+          ],
+          "description": "Wait for human approval or deny the call while independent work continues.",
+          "key": "auto_review_fallback",
+          "kind": "choice",
+          "labels": {
+            "deny": "Deny and continue",
+            "wait": "Wait for a human"
+          },
+          "name": "Auto review fallback",
+          "value": "wait"
+        }
+      ],
+      "media": {
+        "diagnostics": [
+          {
+            "code": "legacy_local_unsupported",
+            "field": "text_to_image"
+          }
+        ],
+        "migration": {
+          "config_digest": "c252f746f7c98f1261addabeb8882d91c7ddf1da5c73abfe677843e7745cd798",
+          "required": false
+        },
+        "text_to_image": {
+          "api_format": "openai",
+          "api_key_env": "",
+          "base_url": "",
+          "default_model": "",
+          "enabled": false,
+          "has_api_key": false
+        },
+        "text_to_video": {
+          "api_format": "openai",
+          "api_key_env": "",
+          "base_url": "",
+          "default_model": "",
+          "enabled": false,
+          "has_api_key": false
+        }
+      },
+      "workspace_mode": false
+    },
+    "events": []
+  }
+}

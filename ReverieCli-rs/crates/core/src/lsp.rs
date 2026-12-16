@@ -1,13 +1,15 @@
 //! Project-bound, read-only language services. Trust is supplied by the host.
+mod authorization;
 mod config;
 mod evidence;
 mod protocol;
 mod runtime;
 
+pub use authorization::Authorizations;
 pub use config::{ServerConfig, builtin_definitions, load_manual};
 pub use evidence::Position;
 pub use protocol::{Delivery, Failure, FailureKind};
-pub use runtime::LspRuntime;
+pub use runtime::{LspRuntime, Verify};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,4 +54,8 @@ impl Default for Query {
 }
 
 #[cfg(test)]
+mod authorization_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verification_tests;

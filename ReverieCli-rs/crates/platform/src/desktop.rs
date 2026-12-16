@@ -6,8 +6,11 @@ pub use occupation::occupy;
 
 use serde::Serialize;
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{CloseHandle, HWND, POINT, RECT},
     Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    },
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -24,6 +27,118 @@ pub struct Bounds {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+}
+
+#[derive(Serialize)]
+pub struct ForegroundWindow {
+    pub name: String,
+    pub pid: u32,
+    pub window_title: String,
+    pub window_handle: usize,
+    pub window_bounds: Bounds,
+    pub status: &'static str,
+}
+
+pub struct ForegroundObservation {
+    pub foreground: Option<ForegroundWindow>,
+}
+
+fn excluded_foreground(name: &str, pid: u32, excluded: &[u32]) -> bool {
+    excluded.contains(&pid) || name.to_ascii_lowercase().starts_with("reverie")
+}
+
+fn process_name(pid: u32) -> String {
+    // Query only the executable name; no process memory or application content is read.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return pid.to_string();
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut length = buffer.len() as u32;
+        let read = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+        CloseHandle(handle);
+        if read != 0 {
+            let path = String::from_utf16_lossy(&buffer[..length as usize]);
+            if let Some(name) = std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|v| v.to_str())
+            {
+                return name.to_owned();
+            }
+        }
+    }
+    pid.to_string()
+}
+
+fn foreground_window() -> Option<ForegroundWindow> {
+    let mut pid = 0;
+    let mut bounds = RECT::default();
+    // These queries copy foreground metadata only. They never activate or capture a window.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null()
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid == 0
+            || IsWindowVisible(hwnd) == 0
+            || GetWindowRect(hwnd, &mut bounds) == 0
+        {
+            return None;
+        }
+        let length = GetWindowTextLengthW(hwnd);
+        if !(1..32768).contains(&length) {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        if copied <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buffer[..copied as usize])
+            .trim()
+            .to_owned();
+        let frame = Bounds {
+            x: bounds.left,
+            y: bounds.top,
+            width: bounds.right.checked_sub(bounds.left)?,
+            height: bounds.bottom.checked_sub(bounds.top)?,
+        };
+        if title.is_empty() || frame.width <= 0 || frame.height <= 0 {
+            return None;
+        }
+        let name = process_name(pid);
+        let mut final_pid = 0;
+        if GetForegroundWindow() != hwnd
+            || GetWindowThreadProcessId(hwnd, &mut final_pid) == 0
+            || final_pid != pid
+        {
+            return None;
+        }
+        Some(ForegroundWindow {
+            name,
+            pid,
+            window_title: title,
+            window_handle: hwnd as usize,
+            window_bounds: frame,
+            status: if IsIconic(hwnd) != 0 {
+                "minimized"
+            } else {
+                "running"
+            },
+        })
+    }
+}
+
+pub fn observe_foreground(exclude_pids: &[u32]) -> Option<ForegroundObservation> {
+    let foreground = physical(foreground_window);
+    if foreground
+        .as_ref()
+        .is_some_and(|window| excluded_foreground(&window.name, window.pid, exclude_pids))
+    {
+        None
+    } else {
+        Some(ForegroundObservation { foreground })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,6 +530,15 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreground_excludes_only_reverie_processes_and_requested_pids() {
+        assert!(excluded_foreground("ReVeRiE-Cli", 123, &[]));
+        assert!(excluded_foreground("reverie", 123, &[]));
+        assert!(excluded_foreground("Fixture", 123, &[123, 456]));
+        assert!(!excluded_foreground("Fixture", 123, &[456]));
+        assert!(!excluded_foreground("My Reverie Notes", 123, &[]));
+    }
+
     #[test]
     fn normalized_pixels_round_trip_across_virtual_displays() {
         for size in [1, 1920, 3840, 5760, 48000, 65536] {

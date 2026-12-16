@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createRequire} from 'node:module';
+import {setTimeout as delay} from 'node:timers/promises';
+import {DatabaseSync} from 'node:sqlite';
+import {callbackFixture,sampledText,formContent} from './rust-mcp-callback-fixture.mjs';
+import {startBridge} from './rust-bridge-client.mjs';
+import {observeTerminal} from './rust-connectors-tui-output.mjs';
+import {fileSha} from './rust-plugin-update-fixture.mjs';
+
+const [binary,destination,...selected]=process.argv.slice(2);assert(binary&&destination);
+const executable=path.resolve(binary),fixture=await callbackFixture(destination,executable),require=createRequire(import.meta.url),checks=[],processes=[];
+const scenarios=selected.length?selected:['sampling-success','sampling-text','sampling-decline','sampling-cancel','sampling-response-decline','sampling-response-stop','sampling-stop','sampling-timeout','elicitation-success','elicitation-text','elicitation-decline','elicitation-cancel','elicitation-invalid','elicitation-response-stop','elicitation-stop','elicitation-timeout'];
+const pty=require(path.resolve('ReverieCli-ui/node_modules/node-pty')),{Terminal}=require(path.resolve('ReverieCli-ui/node_modules/@xterm/headless'));
+let bridge,terminal,display,rendered,replies,exit,databasePath,output='';
+const save=(name,value)=>fs.writeFileSync(path.join(fixture.root,name),JSON.stringify(value,null,2)+'\n');
+async function wait(predicate,label){const deadline=Date.now()+20000;while(Date.now()<deadline){fixture.assertHealthy();if(await predicate())return;await delay(25);}throw Error(`Timed out: ${label}; exit=${JSON.stringify(exit)}`);}
+async function command(text,expected){await wait(rendered.settled,'Rendered terminal input');terminal.write('\x15');await delay(50);const before=rendered.checkpoint();terminal.write(text+'\r');if(expected)await wait(()=>rendered.freshText(before).includes(expected),expected);return before;}
+function rows(){const db=new DatabaseSync(path.toNamespacedPath(databasePath),{readOnly:true});try{return db.prepare('SELECT id,session_id,state,request,result FROM task_runs ORDER BY created_at,id').all().map(row=>({...row,request:JSON.parse(row.request),result:row.result?JSON.parse(row.result):null}));}finally{db.close();}}
+async function launch(){exit=undefined;output='';display=new Terminal({allowProposedApi:true,cols:110,rows:30,scrollback:20000});rendered=observeTerminal(display);replies=display.onData(bytes=>terminal?.write(bytes));terminal=pty.spawn(executable,['--project',fixture.projectRoot,'--no-index'],{cwd:fixture.projectRoot,name:'xterm-256color',cols:110,rows:30,useConptyDll:true,env:{...process.env,...fixture.environment,REVERIE_APP_ROOT:fixture.appRoot}});const record={pid:terminal.pid,started_at:new Date().toISOString()};processes.push(record);terminal.onData(bytes=>{output+=bytes;rendered.write(bytes);});terminal.onExit(value=>{exit=value;Object.assign(record,{exit,ended_at:new Date().toISOString()});});await wait(()=>rendered.screen().includes('Use /help for commands'),'Actual TUI startup');}
+async function close(name){await command('/quit');await wait(()=>exit,'Natural TUI exit');assert.equal(exit.exitCode,0);save(name+'-screen.json',{screen:rendered.screen(),viewport:rendered.viewport()});fs.writeFileSync(path.join(fixture.root,name+'-terminal.txt'),output);replies.dispose();display.dispose();terminal=undefined;}
+const choose=index=>terminal.write('\x1b[A'.repeat(3-index)+'\r');
+async function first(name){fixture.select(name);const before=await command('LOCAL_HISTORY_MUST_STAY_LOCAL '+name,'Approve mcp_host_callbacks_request_callback?');assert.equal(fixture.snapshot().parentCalls,0);assert(/›\s*1\s*Allow once/.test(rendered.viewport()),'Actual ordinary parent approval defaults to Allow once');terminal.write('\r');const title=name.startsWith('sampling')?'Allow this MCP sampling request':'requests form data:';await wait(()=>rendered.freshText(before).includes(title),'Actual native callback question');assert.equal(fixture.snapshot().inference,0);return before;}
+try{
+ bridge=startBridge(executable,fixture.projectRoot,fixture.appRoot,fixture.environment);await bridge.ready;const initialized=await bridge.request('initialize');assert.equal(initialized.type,'state');databasePath=path.join(initialized.state.workspace.project_data_dir,'conversations.sqlite3');await bridge.request('shutdown');bridge.child.stdin.end();assert.equal((await bridge.closed).code,0);bridge=undefined;
+ await launch();
+ for(const name of scenarios){
+  const before=await first(name),sampling=name.startsWith('sampling');await wait(rendered.settled,'Question render');const initial=rendered.freshText(before);if(sampling){assert(initial.includes('"server_request_id"'));assert(initial.includes('callback-'+name));assert(initial.includes('EXACT_SAMPLING_INPUT'));assert(/›\s*4\s*Write a custom answer/.test(rendered.viewport()));terminal.write('\r');await wait(()=>rendered.viewport().includes('Select an option explicitly or write an answer'),'Empty Enter cannot authorize');assert.equal(fixture.snapshot().inference,0);}else{assert(initial.includes('"properties"'));assert(initial.includes('"integer"'));}
+  save(name+'-input.json',{screen:rendered.screen(),viewport:rendered.viewport(),fixture:fixture.snapshot()});
+  if(name==='sampling-stop'||name==='elicitation-stop')terminal.write('\x03');
+  else if(name.endsWith('-timeout')){/* Native configured timeout; no user approval is sent. */}
+  else if(sampling){
+   if(name==='sampling-text')terminal.write('Approve\r');else choose(name==='sampling-decline'?1:name==='sampling-cancel'?2:0);
+   if(!['sampling-text','sampling-decline','sampling-cancel'].includes(name)){await wait(()=>rendered.freshText(before).includes('Send this exact sampled response'),'Actual output review');assert.equal(fixture.snapshot().inference,1);assert.equal(fixture.snapshot().callbackReplies.length,0);assert(rendered.freshText(before).includes('EXACT_SAMPLED_RESPONSE'));save(name+'-output.json',{screen:rendered.screen(),fixture:fixture.snapshot()});if(name==='sampling-response-stop')terminal.write('\x03');else choose(name==='sampling-response-decline'?1:0);}
+  }else{
+   terminal.write('\x1b[B\x1b[B');terminal.write('\x1b[200~'+JSON.stringify(name==='elicitation-invalid'?{answer:'invalid',count:'not integer'}:formContent)+'\x1b[201~\r');
+   if(name!=='elicitation-invalid'){await wait(()=>rendered.freshText(before).includes('Send these exact form answers'),'Actual form output review');assert.equal(fixture.snapshot().callbackReplies.length,0);assert(rendered.freshText(before).includes('"server_request_id"'));save(name+'-output.json',{screen:rendered.screen(),fixture:fixture.snapshot()});if(name==='elicitation-text')terminal.write('Approve\r');else if(name==='elicitation-response-stop')terminal.write('\x03');else choose(name==='elicitation-decline'?1:name==='elicitation-cancel'?2:0);}
+  }
+  let record;await wait(()=>{record=rows().findLast(row=>row.request.prompt==='LOCAL_HISTORY_MUST_STAY_LOCAL '+name);return record&&['completed','failed','cancelled','interrupted'].includes(record.state);},'Independent SQLite terminal run settlement');await wait(rendered.settled,'Final terminal render');const actual=fixture.snapshot();assert.equal(actual.parentCalls,1);assert.equal(actual.inference,['sampling-success','sampling-response-decline','sampling-response-stop'].includes(name)?1:0);if(name==='sampling-success')assert.equal(actual.callbackReplies[0].result.content.text,sampledText);else if(name==='elicitation-success'){assert.equal(actual.callbackReplies[0].result.action,'accept');assert.deepEqual(actual.callbackReplies[0].result.content,formContent);}else for(const reply of actual.callbackReplies)assert(!reply.result?.content,'Denied/cancelled request disclosed content');save(name+'-result.json',{record,fixture:actual,screen:rendered.screen(),viewport:rendered.viewport()});checks.push(name+': actual ConPTY keys/review, producer wire and independent native SQLite terminal outcome.');
+ }
+ await close('matrix');
+ const before=JSON.stringify(rows());await launch();await delay(400);assert(!rendered.viewport().includes('Allow this MCP sampling request'));assert.equal(JSON.stringify(rows()),before,'Cold TUI changed prior task rows');await close('cold');checks.push('Cold TUI does not reopen or replay sensitive callbacks; both owned ConPTY processes exit naturally.');
+ save('report.json',{passed:true,checks,processes,executable,executable_sha256:fileSha(executable),scope:'Actual Windows ConPTY/native Host/first-party MCP HTTP producer and independent SQLite; not physical terminal-host/IME/DPI, final union or package acceptance.'});console.log(JSON.stringify({passed:true,checks:checks.length,root:fixture.root}));
+}catch(error){save('failed.json',{passed:false,error:String(error.stack||error),checks,processes,exit});console.error(error);process.exitCode=1;}
+finally{if(rendered){save('last-screen.json',{screen:rendered.screen(),viewport:rendered.viewport()});fs.writeFileSync(path.join(fixture.root,'last-terminal.txt'),output);}replies?.dispose();display?.dispose();if(terminal&&!exit)terminal.kill();if(bridge&&bridge.child.exitCode===null)bridge.child.kill();await fixture.close();}

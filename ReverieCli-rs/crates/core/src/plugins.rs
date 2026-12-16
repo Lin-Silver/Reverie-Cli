@@ -4,9 +4,23 @@ pub mod package;
 mod sources;
 mod store;
 pub use store::{PluginLease, PluginStore};
+pub mod components;
+pub mod runtime;
+pub mod updates;
 
 #[cfg(test)]
+mod lsp_tests;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod source_tests;
+
+#[cfg(test)]
+mod transition_health_tests;
+
+#[cfg(test)]
+mod rollback_descriptor_tests;
 
 pub(crate) fn validate_components(
     root: &std::path::Path,
@@ -24,12 +38,12 @@ pub(crate) fn validate_components(
             "skill" | "command" | "agent" | "runtime" => {
                 package::checked_path(root, &component.path)?;
             }
-            "lsp"
-                if component.configuration["command"]
-                    .as_str()
-                    .is_none_or(|value| value.trim().is_empty() || value.contains('\0')) =>
-            {
-                return Err("Language server requires an executable command.".into());
+            "lsp" => {
+                crate::lsp::ServerConfig::parse(
+                    &component.name,
+                    "extension",
+                    &component.configuration,
+                )?;
             }
             _ => {}
         }

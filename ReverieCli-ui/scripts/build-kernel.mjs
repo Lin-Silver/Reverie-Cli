@@ -8,7 +8,7 @@ const uiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = path.resolve(uiRoot, '..');
 const manifestPath = path.join(repositoryRoot, 'ReverieCli-rs/Cargo.toml');
 const kernelDirectory = path.join(uiRoot, '.kernel/reverie-rust');
-const generatedDirectory = path.join(uiRoot, 'build/generated');
+const generatedDirectory = path.join(uiRoot, 'dist-electron');
 const executableName = process.platform === 'win32' ? 'reverie.exe' : 'reverie';
 function command(executable, args, options = {}) {
   const result = spawnSync(executable, args, {cwd: repositoryRoot, windowsHide: true, encoding: 'utf8', ...options});

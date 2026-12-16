@@ -5,9 +5,12 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
+import nativeCodexFixture from "./fixtures/native-c04-codex-source.json";
+import nativeRecoveryFixture from "./fixtures/native-c07-recovery.json";
+import nativeCustomFixture from "./fixtures/native-main14-custom-source.json";
 import { readFileSync } from "node:fs";
 import { DEFAULT_UI_PREFERENCES, normalizeUiPreferences, type UiPreferences } from "./preferences";
-import type { CustomProviderRecord, DesktopState, ImageModelSourcesState, ModelRecord, ModelSource, ModelSourcesState, ProviderProbe, RatsCustomProviderDefinition, RatsPermission, RatsState, RatsTaskRecord, SessionState } from "./types";
+import type { CustomProviderRecord, DesktopState, ImageModelSourcesState, ModelRecord, ModelSource, ModelSourcesState, ProviderProbe, RatsCustomProviderDefinition, RatsPermission, RatsState, RatsTaskRecord, SessionState, SubagentRunLog, SubagentsState } from "./types";
 import type { CoreContextUsage as ContextUsage } from "./core-protocol";
 
 /** One stored manual ("Manual Model") entry, in the core's own config shape. */
@@ -460,6 +463,7 @@ function installDesktopApi(options: {
       return {type:'conversation.config',configuration:{version:1,model_ref:{source:state.models.active_source,model:state.models.active_model?.id},settings:{mode:state.workspace.mode}},revision:1,error:'',models:state.models,workspace:state.workspace,settings:state.settings};
     }
     if(action==='aioState')return {type:'aio.state',aio:{assistant_id:'aio',mainline_id:'aio-mainline',enabled:false,proactive:false,paused:false,tasks:[]}};
+    if (action === "lookupSkill") return { type: "skill.lookup", data: {} as Record<string, unknown> };
     if (action === "getFileChanges") return { type: "file.changes", session_id: payload.sessionId, changes: [] };
     if (action === "initialize") {
       const state = options.initialState ?? { ...desktopState, models: models(), settings: settings() };
@@ -776,6 +780,7 @@ function installDesktopApi(options: {
         recovery: desktopState.recovery,
       };
     }
+    if (action === "stopPrompt") return { type: "run.control", state: "stopping", run_id: String(payload.runId ?? "") };
     if (action === "resolveApproval") {
       return {
         type: "approval.resolved",
@@ -831,10 +836,11 @@ function installDesktopApi(options: {
         eventListeners.splice(eventListeners.indexOf(listener), 1);
       };
     }),
-    selectWorkspace: vi.fn(async () => null),
+    selectWorkspace: vi.fn(async () => null as string | null),
     switchWorkspace: vi.fn(async (_root: string) => null as string | null),
     deleteWorkspace: vi.fn(async () => null),
     selectAttachment: vi.fn(async () => null),
+    exportSession: vi.fn(async (_request: Record<string, unknown>) => ({ directory: "C:/exports/reverie-export-test", files: ["session.json"], messageCount: 501, revision: 77 }) as { directory: string; files: string[]; messageCount: number; revision: number } | null),
     importDroppedFiles: vi.fn(async () => [] as Array<{ name: string; relativePath: string; size: number }>),
     gitStatus: vi.fn(async () => null as null | { repositoryRoot: string; currentBranch: string; dirtyCount: number; localBranches: string[]; remoteBranches: string[] }),
     switchGitBranch: vi.fn(async () => ({ repositoryRoot: "C:/workspace", currentBranch: "feature/ui", dirtyCount: 0, localBranches: ["main", "feature/ui"], remoteBranches: [] })),
@@ -899,7 +905,479 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("Markdown command App ownership", () => {
+  it.each([undefined, "aio"] as const)("passes only the displayed assistant reply owner: %s", async assistantId => {
+    const body = "Write-Output '所属 项目'\r\n\r\nWrite-Output \"quoted\"\r\n";
+    const stored = { ...baseSession, metadata: { workspace_path: "C:/workspace" }, messages: [
+      { role: "user", content: "```sh\necho user text\n```" },
+      { role: "assistant", content: "```powershell\r\n" + body + "```\r\n\n```python\nprint('unfinished')" },
+      { role: "tool", content: JSON.stringify({ success: true, output: "```sh\necho tool output\n```" }) },
+    ] };
+    const { api, request, emitDesktopEvent } = installDesktopApi({ initialSession: stored,
+      initialPreferences: { showToolResults: true, expandToolResults: true } });
+    const originalRequest = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => action === "getSession" ? {
+      type: "session", sessions: desktopState.sessions,
+      session: { ...stored, name: payload.assistantId ? "AiO Markdown owner" : stored.name,
+        metadata: { workspace_path: "C:/workspace", ...(payload.assistantId ? { assistant_id: "aio" } : {}) } },
+    } as never : originalRequest(action, payload));
+    const originalWorkbench = api.workbench.getMockImplementation()!;
+    let finish!: (value: Record<string, unknown>) => void;
+    api.workbench.mockImplementation(async (operation, payload) => {
+      if (operation === "terminal-run-block") return await new Promise<Record<string, unknown>>(resolve => { finish = resolve; });
+      if (operation === "terminals") return { terminals: [] };
+      if (operation === "actions") return { actions: [] };
+      if (operation === "goal") return { goal: null };
+      if (operation === "notifications") return { notifications: [], muted: false, supported: false };
+      return originalWorkbench(operation, payload);
+    });
+    const copy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
+    const view = render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    if (assistantId) {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO Markdown owner"));
+    }
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "运行命令" })).toHaveLength(2));
+    const buttons = screen.getAllByRole("button", { name: "运行命令" }) as HTMLButtonElement[];
+    await waitFor(() => expect(buttons[0].disabled).toBe(false));
+    expect(buttons[1].disabled).toBe(true);
+    expect(buttons.every(button => button.closest(".message.assistant"))).toBe(true);
+    expect(api.workbench.mock.calls.filter(([operation]) => operation === "terminal-run-block")).toEqual([]);
+    fireEvent.click(within(buttons[0].closest(".answer-code-block") as HTMLElement).getByRole("button", { name: "复制代码" }));
+    await waitFor(() => expect(copy).toHaveBeenCalledExactlyOnceWith(body));
+    expect(api.workbench.mock.calls.filter(([operation]) => operation === "terminal-run-block")).toEqual([]);
+    fireEvent.click(buttons[0]); fireEvent.click(buttons[0]);
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    const submissions = api.workbench.mock.calls.filter(([operation]) => operation === "terminal-run-block");
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0][1]).toEqual({ projectRoot: "C:/workspace", sessionId: baseSession.id,
+      ...(assistantId ? { assistantId } : {}), language: "powershell", code: body, requestId: expect.any(String) });
+    expect(screen.getByRole("button", { name: "用户终端" })).toBeTruthy();
+    expect(request.mock.calls.some(([action]) => action === "runPrompt" || action === "stopPrompt")).toBe(false);
+    view.unmount();
+    await act(async () => finish({ ...submissions[0][1], status: "submitted", reused: false,
+      terminal: { id: "app-command", requestId: submissions[0][1].requestId, language: submissions[0][1].language, projectRoot: "C:/workspace", sessionId: baseSession.id, ...(assistantId ? { assistantId } : {}), cwd: "C:/workspace",
+        shell: "powershell", pid: 123, state: "running", createdAt: "test", logPath: "test.log" } }));
+    expect(api.workbench.mock.calls.filter(([operation]) => operation === "terminal-run-block")).toHaveLength(1);
+  });
+
+  it("keeps historical command disabled when its stored project owner is absent", async () => {
+    const { api } = installDesktopApi({ initialSession: { ...baseSession,
+      messages: [{ role: "assistant", content: "```sh\necho saved\n```" }] } });
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    const button = await screen.findByRole("button", { name: "运行命令" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByText("此回复的项目或会话不可用")).toBeTruthy();
+    fireEvent.click(button);
+    expect(api.workbench.mock.calls.filter(([operation]) => operation === "terminal-run-block")).toEqual([]);
+  });
+});
+
+describe("native c07 recovery consumption", () => {
+  function setup(initialSession: SessionState = baseSession) {
+    const wire = JSON.parse(JSON.stringify(nativeRecoveryFixture));
+    const recovery = { ...wire.inspection.recovery, session_id: baseSession.id, checkpoints: wire.inspection.recovery.checkpoints.map((item: Record<string, unknown>) => ({ ...item, session_id: baseSession.id })) };
+    wire.inspection.recovery = recovery;
+    const initialState = { ...desktopState, capabilities: { actions: ["getRecovery", "rollbackCheckpoint", "stopContextOperation"] }, recovery };
+    const { request } = installDesktopApi({ initialState, initialSession });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getRecovery") return wire.inspection;
+      if (action === "rollbackCheckpoint") return { ...wire.completed, operation_id: payload.operationId, recovery };
+      return original(action, payload);
+    });
+    return { request, wire, recovery };
+  }
+  async function openRecovery(user: ReturnType<typeof userEvent.setup>) {
+    await screen.findByRole("button", { name: "命令面板" });
+    await user.click(screen.getByRole("button", { name: /^恢复$/ }));
+    return screen.findByRole("heading", { name: "恢复与历史" });
+  }
+  const restoreButton = () => screen.getAllByRole("button", { name: /^恢复$/ }).find(button => button.closest(".recovery-item"))!;
+
+  it("inspects the visible recovery owner and sends its exact revision only after explicit confirmation", async () => {
+    const { request, recovery } = setup(), user = userEvent.setup(); render(<App />);
+    await openRecovery(user);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getRecovery", expect.objectContaining({ projectRoot: "C:/workspace", sessionId: baseSession.id })));
+    await user.click(restoreButton());
+    const dialog = await screen.findByRole("alertdialog", { name: "恢复到这个检查点？" });
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(0);
+    await user.click(within(dialog).getByRole("button", { name: "确认恢复" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("rollbackCheckpoint", expect.objectContaining({ projectRoot: "C:/workspace", sessionId: baseSession.id, checkpointId: recovery.checkpoints[0].id, expectedRevision: recovery.revision, confirmed: true, operationId: expect.any(String) })));
+    await screen.findByText("检查点恢复完成");
+  });
+
+  it("preserves a native recovery conflict and never reports it as restored", async () => {
+    const { request, wire, recovery } = setup(), original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => action === "rollbackCheckpoint" ? { ...wire.conflict, operation_id: payload.operationId, recovery } : original(action, payload));
+    const user = userEvent.setup(); render(<App />); await openRecovery(user);
+    await user.click(restoreButton());
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "确认恢复" }));
+    await screen.findByText(wire.conflict.result.message);
+    expect(screen.queryByText("检查点恢复完成")).toBeNull();
+  });
+
+  it.each([undefined, "aio"] as const)("reloads the restored conversation before reporting success (%s owner)", async assistantId => {
+    const stale: SessionState = { ...baseSession, revision: 6, metadata: assistantId ? { assistant_id: assistantId } : {}, messages: [{ role: "assistant", content: "Recovery stale cached reply" }] };
+    const { request } = setup(stale), original = request.getMockImplementation()!;
+    let restored = false;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "rollbackCheckpoint") restored = true;
+      if (action === "getSession" && restored) return { type: "session", session: { ...stale, revision: 7, messages: [] }, sessions: desktopState.sessions } as never;
+      return original(action, payload);
+    });
+    const user = userEvent.setup(); render(<App />);
+    await screen.findByText("Recovery stale cached reply");
+    await openRecovery(user); await user.click(restoreButton());
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "确认恢复" }));
+    await screen.findByText("检查点恢复完成");
+    const rollbackIndex = request.mock.calls.findIndex(([action]) => action === "rollbackCheckpoint");
+    const refreshed = request.mock.calls.slice(rollbackIndex + 1).find(([action]) => action === "getSession");
+    expect(refreshed?.[1]).toEqual(expect.objectContaining({ projectRoot: "C:/workspace", sessionId: baseSession.id }));
+    expect(refreshed?.[1].assistantId).toBe(assistantId);
+    expect(screen.queryByText("Recovery stale cached reply")).toBeNull();
+  });
+
+  it("does not conceal a failed restored transcript reload with a success toast", async () => {
+    const { request } = setup(), original = request.getMockImplementation()!;
+    let restored = false;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "rollbackCheckpoint") restored = true;
+      if (action === "getSession" && restored) throw new Error("Restored transcript read failed");
+      return original(action, payload);
+    });
+    const user = userEvent.setup(); render(<App />); await openRecovery(user);
+    await user.click(restoreButton());
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "确认恢复" }));
+    await screen.findByText("Restored transcript read failed");
+    expect(screen.queryByText("检查点恢复完成")).toBeNull();
+  });
+
+  it("keeps the original recovery pending after Stop and preserves a late real completion", async () => {
+    const { request, wire, recovery } = setup(), original = request.getMockImplementation()!;
+    let finish!: (value: unknown) => void;
+    const held = new Promise(resolve => { finish = resolve; });
+    let operationId: unknown;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "rollbackCheckpoint") { operationId = payload.operationId; return held as never; }
+      if (action === "stopContextOperation") return { type: "context.control", operation_id: payload.operationId, state: "stopping" } as never;
+      return original(action, payload);
+    });
+    const user = userEvent.setup(); render(<App />); await openRecovery(user);
+    await user.click(restoreButton());
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "确认恢复" }));
+    try {
+      await user.click(await screen.findByRole("button", { name: /^停止$/ }));
+      expect(request).toHaveBeenCalledWith("stopContextOperation", expect.objectContaining({ projectRoot: "C:/workspace", operationId }));
+      expect(request.mock.calls.filter(([action]) => action === "stopPrompt")).toHaveLength(0);
+      expect((restoreButton() as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByText("检查点恢复完成")).toBeNull();
+    } finally { await act(async () => finish({ ...wire.completed, operation_id: operationId, recovery })); }
+    await screen.findByText("检查点恢复完成");
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(1);
+  });
+
+  it("cancels the recovery confirmation without submitting a mutation", async () => {
+    const { request } = setup(), user = userEvent.setup(); render(<App />); await openRecovery(user);
+    await user.click(restoreButton()); await screen.findByRole("alertdialog"); await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(0);
+  });
+});
+
 describe("desktop GUI interactions", () => {
+  it("initializes an active Custom source without aggregate selected reasoning", async () => {
+    const source = structuredClone(nativeCustomFixture) as ModelSource;
+    expect(source).not.toHaveProperty("selected_reasoning");
+    const activeModel = { id: "parent-runtime-controller", display_name: "parent-runtime-controller", provider: "openai-chat" };
+    const initialState: DesktopState = {
+      ...desktopState,
+      workspace: { ...desktopState.workspace, active_source: source.id, active_model: activeModel },
+      models: { active_source: source.id, active_model: activeModel, sources: [source] },
+    };
+    installDesktopApi({ initialState });
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    expect(screen.getByRole("button", { name: /parent-runtime-controller/ })).toBeTruthy();
+    expect(source).toEqual(nativeCustomFixture);
+  });
+
+  it("keeps Custom request headers unchanged unless explicitly edited", async () => {
+    const { request } = installDesktopApi({ customProviders: [customProviderRecord()] });
+    const user = userEvent.setup(); render(<App />);
+    await screen.findByRole("button", { name: "命令面板" }); await openCustomProviderPage(user);
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = await screen.findByRole("dialog", { name: "编辑 Provider" });
+    expect((within(dialog).getByLabelText("请求头操作") as HTMLSelectElement).value).toBe("keep");
+    expect(within(dialog).queryByLabelText("请求头值 1")).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("updateCustomProvider", expect.objectContaining({ providerId: "xkiro" })));
+    const call = request.mock.calls.filter(([action]) => action === "updateCustomProvider").at(-1)!;
+    expect(call[1]).toMatchObject({ patch: expect.objectContaining({ name: "xkiro" }) });
+    expect(call[1]?.patch).not.toHaveProperty("custom_headers");
+  });
+
+  it.each(["replace", "clear"])("edits Custom request headers with explicit %s", async (operation) => {
+    const { request } = installDesktopApi({ customProviders: [customProviderRecord()] });
+    const user = userEvent.setup(); render(<App />);
+    await screen.findByRole("button", { name: "命令面板" }); await openCustomProviderPage(user);
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = await screen.findByRole("dialog", { name: "编辑 Provider" });
+    await user.selectOptions(within(dialog).getByLabelText("请求头操作"), operation);
+    if (operation === "replace") {
+      expect((within(dialog).getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+      await user.type(within(dialog).getByLabelText("请求头名称 1"), "Authorization");
+      const value = within(dialog).getByLabelText("请求头值 1") as HTMLInputElement;
+      expect(value.type).toBe("password"); await user.type(value, "synthetic-custom-header");
+    }
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("updateCustomProvider", expect.objectContaining({ providerId: "xkiro", patch: expect.objectContaining({ custom_headers: operation === "clear" ? {} : { Authorization: "synthetic-custom-header" } }) })));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑 Provider" })).toBeNull());
+  });
+
+  it("keeps Custom request headers in the dialog when the backend rejects the edit", async () => {
+    const { request } = installDesktopApi({ customProviders: [customProviderRecord()] });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "updateCustomProvider") throw new Error("Custom header fixture rejected");
+      return original(action, payload);
+    });
+    const user = userEvent.setup(); render(<App />);
+    await screen.findByRole("button", { name: "命令面板" }); await openCustomProviderPage(user);
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = await screen.findByRole("dialog", { name: "编辑 Provider" });
+    await user.selectOptions(within(dialog).getByLabelText("请求头操作"), "replace");
+    await user.type(within(dialog).getByLabelText("请求头名称 1"), "X-Tenant");
+    await user.type(within(dialog).getByLabelText("请求头值 1"), "synthetic-custom-header");
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    expect(await screen.findByText("Custom header fixture rejected")).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "编辑 Provider" })).toBe(dialog);
+    expect(screen.queryByText("synthetic-custom-header")).toBeNull();
+  });
+
+  it("renders the actual c04 Codex source without generic configuration fields and saves only explicit headers", async () => {
+    const source = nativeCodexFixture.source as unknown as ModelSource;
+    expect(Object.hasOwn(source, "config_fields")).toBe(false);
+    const initialState = { ...desktopState, models: { ...desktopState.models, sources: [...desktopState.models.sources, source] } };
+    const { request } = installDesktopApi({ initialState, refreshedModels: initialState.models });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => { if (action === "setProviderConfig") throw new Error("Native Codex header rejection"); return original(action, payload); });
+    const user = userEvent.setup(); render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(await screen.findByRole("button", { name: "模型与提供商" }));
+    await user.click(screen.getByRole("button", { name: source.display_name }));
+    await user.selectOptions(await screen.findByLabelText("请求头操作"), "replace");
+    await user.type(screen.getByLabelText("请求头名称 1"), "X-Tenant");
+    await user.type(screen.getByLabelText("请求头值 1"), "synthetic-native-codex");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("setProviderConfig", expect.objectContaining({ source: "codex", patch: { custom_headers: { "X-Tenant": "synthetic-native-codex" } } })));
+    expect(await screen.findByText("Native Codex header rejection")).toBeTruthy();
+    expect(screen.queryByText("synthetic-native-codex")).toBeNull();
+  });
+
+  it.each(["opencode", "codex"])("edits %s request headers explicitly and displays native rejection", async (id) => {
+    const source: ModelSource = { id, display_name: id, active: false, selected_model_id: "", selected_reasoning: { control: "none", options: [], value: "" }, models: [], config_fields: [{ key: "api_url", label: "API URL", kind: "url" }], config: { values: { api_url: "https://fixture.invalid/v1" }, configured_secrets: {} } };
+    const initialState = { ...desktopState, models: { ...desktopState.models, sources: [...desktopState.models.sources, source] } };
+    const { request } = installDesktopApi({ initialState, refreshedModels: initialState.models });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "setProviderConfig") throw new Error("Native protected header rejected");
+      return original(action, payload);
+    });
+    const user = userEvent.setup(); render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(await screen.findByRole("button", { name: "模型与提供商" }));
+    await user.click(screen.getByRole("button", { name: id }));
+    await user.selectOptions(screen.getByLabelText("请求头操作"), "replace");
+    expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.type(screen.getByLabelText("请求头名称 1"), "X-Tenant");
+    const value = screen.getByLabelText("请求头值 1") as HTMLInputElement;
+    expect(value.type).toBe("password");
+    await user.type(value, "synthetic-header-value");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("setProviderConfig", expect.objectContaining({ source: id, patch: { custom_headers: { "X-Tenant": "synthetic-header-value" } } })));
+    expect(await screen.findByText("Native protected header rejected")).toBeTruthy();
+    expect(screen.queryByText("synthetic-header-value")).toBeNull();
+  });
+
+  it("replaces manual model request headers only on an explicit edit", async () => {
+    const { request } = installDesktopApi({ standardModels: [{ model: "header-model", model_display_name: "Header model", provider: "openai-chat", base_url: "https://fixture.invalid/v1", api_key: "stored", custom_headers: { "X-Old": "stored-secret" } }] });
+    const user = userEvent.setup(); render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(await screen.findByRole("button", { name: "模型与提供商" }));
+    await user.click(await screen.findByRole("button", { name: /Manual Model/ }));
+    await user.click(screen.getByRole("button", { name: "编辑标准模型" }));
+    const dialog = await screen.findByRole("dialog", { name: "编辑标准模型" });
+    expect(within(dialog).queryByDisplayValue("stored-secret")).toBeNull();
+    await user.selectOptions(within(dialog).getByLabelText("请求头操作"), "replace");
+    await user.type(within(dialog).getByLabelText("请求头名称 1"), "X-New");
+    await user.type(within(dialog).getByLabelText("请求头值 1"), "new-secret");
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("updateStandardModel", expect.objectContaining({ model: expect.objectContaining({ custom_headers: { "X-New": "new-secret" } }) })));
+  });
+
+  it("OpenCode management refreshes the API and shows four client presets with stale selection disabled",async()=>{
+    const opencode: ModelSource={id:"opencode",display_name:"OpenCode",active:false,
+      selected_model_id:"old",selected_reasoning:{control:"none",options:[],value:""},
+      catalog_live:false,catalog_stale:true,
+      models:[{id:"old",display_name:"Old API model",description:"last successful API result",
+        context_length:10000,vision:false,tool_calling:true,thinking:false,
+        reasoning:{control:"none",options:[],value:""},selectable:true}],
+      config_fields:[{key:"client_preset",label:"客户端请求头预设",kind:"choice",
+        choices:["reverie","opencode","codex","claude-code"],
+        labels:{reverie:"Reverie CLI",opencode:"OpenCode",codex:"Codex","claude-code":"Claude Code"}}],
+      config:{values:{client_preset:"opencode"},configured_secrets:{}}};
+    const initialState={...desktopState,models:{...desktopState.models,
+      sources:[...desktopState.models.sources,opencode]}};
+    const {request}=installDesktopApi({initialState,refreshedModels:initialState.models});
+    const original=request.getMockImplementation()!;
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="setProviderConfig")return {type:"provider.updated",models:initialState.models,
+        workspace:initialState.workspace} as never;
+      return original(action,payload);
+    });
+    const user=userEvent.setup();render(<App/>);
+    await user.click(await screen.findByRole("button",{name:"设置"}));
+    await user.click(await screen.findByRole("button",{name:"模型与提供商"}));
+    await user.click(screen.getByRole("button",{name:"OpenCode"}));
+    await waitFor(()=>expect(request).toHaveBeenCalledWith("refreshModelSources",
+      expect.objectContaining({source:"opencode"})));
+    const preset=screen.getByLabelText("客户端请求头预设");
+    expect(within(preset).getByRole("option",{name:"Reverie CLI"})).toBeTruthy();
+    expect(within(preset).getByRole("option",{name:"Claude Code"})).toBeTruthy();
+    expect((screen.getByRole("button",{name:/Old API model/}) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/目录已过期/)).toBeTruthy();
+    await user.selectOptions(preset,"codex");
+    await user.click(screen.getByRole("button",{name:"保存"}));
+    await waitFor(()=>expect(request).toHaveBeenCalledWith("setProviderConfig",
+      expect.objectContaining({source:"opencode",patch:{client_preset:"codex"}})));
+  });
+  it('keeps sidebar status in the selected assistant owner while preserving the ordinary run',async()=>{
+    const {request,emitCoreEvent,emitDesktopEvent}=installDesktopApi();const original=request.getMockImplementation()!;
+    request.mockImplementation(async(action,payload)=>{
+      if(action==='getSession')return {type:'session',session:{...baseSession,name:payload.assistantId?'AiO shared session':baseSession.name,metadata:payload.assistantId?{assistant_id:'aio'}:{}},sessions:desktopState.sessions} as never;
+      return original(action,payload);
+    });
+    render(<App/>);await screen.findByRole('button',{name:'命令面板'});
+    act(()=>emitCoreEvent({type:'run.started',project_root:'C:/workspace',session_id:'session-1',run_id:'ordinary-run'}));
+    act(()=>emitDesktopEvent({type:'aio.open',project_root:'C:/workspace',session_id:'session-1'}));
+    await waitFor(()=>expect(document.querySelector('.conversation-header strong')?.textContent).toBe('AiO shared session'));
+    act(()=>emitCoreEvent({type:'run.started',project_root:'C:/workspace',session_id:'session-1',assistant_id:'aio',run_id:'aio-run'}));
+    act(()=>emitCoreEvent({type:'user.question',project_root:'C:/workspace',session_id:'session-1',assistant_id:'aio',run_id:'aio-run',question_id:'sidebar-question',question:'Waiting in AiO',reason:'',options:[],custom_answer:true,multiple:false}));
+    const row=()=>[...document.querySelectorAll('.session-item')].find(item=>item.getAttribute('title')===baseSession.name)!;
+    await waitFor(()=>expect(row().querySelector('.session-state')?.textContent).toBe('等待回答'));
+    act(()=>emitCoreEvent({type:'conversation.saved',project_root:'C:/workspace',session_id:'session-1',assistant_id:'aio',state:'completed'}));
+    await waitFor(()=>expect(row().querySelector('.session-state')).toBeNull());
+    fireEvent.click(row());await waitFor(()=>expect(document.querySelector('.conversation-header strong')?.textContent).toBe(baseSession.name));
+    await waitFor(()=>expect(row().querySelector('.session-state')?.textContent).toBe('运行中'));
+  });
+  it("restores each owner's question and draft when switching the same session ID", async () => {
+    const { request, emitCoreEvent, emitDesktopEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return { type: "session", session: { ...baseSession, name: payload.assistantId ? "AiO shared session" : baseSession.name, metadata: payload.assistantId ? { assistant_id: "aio" } : {} }, sessions: desktopState.sessions } as never;
+      if (action === "resolveUserInput") return { type: "user.resolved", question_id: payload.questionId } as never;
+      return original(action, payload);
+    });
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    for (const assistantId of [undefined, "aio"] as const) {
+      const owner = assistantId ?? "ordinary";
+      act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: "session-1", assistant_id: assistantId, run_id: `${owner}-run` }));
+      act(() => emitCoreEvent({ type: "user.question", project_root: "C:/workspace", session_id: "session-1", assistant_id: assistantId, run_id: `${owner}-run`, question_id: `${owner}-question`, question: `${owner} pending question`, reason: "", options: [], custom_answer: true, multiple: false }));
+    }
+    const panel = () => screen.getByRole("form", { name: "Reverie 需要回答" });
+    const draft = () => within(panel()).getByRole("textbox", { name: "自定义回答" }) as HTMLTextAreaElement;
+    await waitFor(() => expect(within(panel()).getByText("ordinary pending question")).toBeTruthy());
+    fireEvent.change(draft(), { target: { value: "ordinary saved draft" } });
+    const openAiO = async () => {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: "session-1" }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    };
+    const openOrdinary = async () => {
+      fireEvent.click([...document.querySelectorAll(".session-item")].find(row => row.getAttribute("title") === baseSession.name)!);
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe(baseSession.name));
+    };
+    await openAiO();
+    await waitFor(() => expect(within(panel()).getByText("aio pending question")).toBeTruthy());
+    expect(draft().value).toBe("");
+    fireEvent.change(draft(), { target: { value: "aio saved draft" } });
+    await openOrdinary();
+    await waitFor(() => expect(within(panel()).getByText("ordinary pending question")).toBeTruthy());
+    expect(draft().value).toBe("ordinary saved draft");
+    await openAiO();
+    expect(draft().value).toBe("aio saved draft");
+    fireEvent.click(within(panel()).getByRole("button", { name: "取消询问" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull());
+    expect(request).toHaveBeenLastCalledWith("resolveUserInput", { questionId: "aio-question", projectRoot: "C:/workspace", sessionId: "session-1", runId: "aio-run", assistantId: "aio", cancelled: true });
+    await openOrdinary();
+    expect(draft().value).toBe("ordinary saved draft");
+    fireEvent.click(within(panel()).getByRole("button", { name: "提交回答" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull());
+    expect(request).toHaveBeenLastCalledWith("resolveUserInput", { questionId: "ordinary-question", projectRoot: "C:/workspace", sessionId: "session-1", runId: "ordinary-run", answer: "ordinary saved draft" });
+    await openAiO();
+    expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull();
+    await openOrdinary();
+    expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "resolveUserInput")).toHaveLength(2);
+  });
+
+  it.each([[undefined, false], [undefined, true], ["aio", false], ["aio", true]] as const)("resolves a question in its originating run and clears its cache: assistant=%s cancelled=%s", async (assistantId, cancelled) => {
+    const { request, emitCoreEvent } = installDesktopApi({ initialSession: { ...baseSession, metadata: assistantId ? { assistant_id: assistantId } : {} } });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "resolveUserInput") {
+        if (payload.assistantId !== assistantId || payload.runId !== "question-run") throw new Error("Question belongs to a different run or assistant.");
+        return { type: "user.resolved", question_id: "aio-question" } as never;
+      }
+      return original(action, payload);
+    });
+    render(<App />); await screen.findByRole("button", { name: "命令面板" });
+    act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: "session-1", assistant_id: assistantId, run_id: "question-run" }));
+    act(() => emitCoreEvent({ type: "user.question", project_root: "C:/workspace", session_id: "session-1", assistant_id: assistantId, run_id: "question-run", question_id: "aio-question", question: "Choose this AiO answer", reason: "", options: ["AiO answer"], option_ids:['explicit-aio-option'], custom_answer: true, multiple: false }));
+    const panel = await screen.findByRole("form", { name: "Reverie 需要回答" });
+    if (!cancelled) fireEvent.click(within(panel).getByRole("radio", { name: /AiO answer/ }));
+    fireEvent.click(within(panel).getByRole("button", { name: cancelled ? "取消询问" : "提交回答" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull());
+    expect(request).toHaveBeenCalledWith("resolveUserInput", { questionId: "aio-question", projectRoot: "C:/workspace", sessionId: "session-1", runId: "question-run", ...(assistantId ? { assistantId } : {}), ...(cancelled ? { cancelled: true } : { answer: "AiO answer", selectedOptionId:'explicit-aio-option' }) });
+    expect(request.mock.calls.some(([action]) => action === "resolveApproval")).toBe(false);
+    const user = userEvent.setup();
+    await user.click([...document.querySelectorAll(".session-item")].find(row => row.textContent?.includes("Cache investigation"))!);
+    await screen.findByText("Investigate cache invalidation");
+    await user.click([...document.querySelectorAll(".session-item")].find(row => row.textContent?.includes("Initial session"))!);
+    await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("Initial session"));
+    expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull();
+  });
+
+  it.each([undefined, "aio"] as const)("keeps a failed question submission and its custom draft for retry: assistant=%s", async assistantId => {
+    const { request, emitCoreEvent } = installDesktopApi({ initialSession: { ...baseSession, metadata: assistantId ? { assistant_id: assistantId } : {} } });
+    const original = request.getMockImplementation()!;
+    let attempts = 0;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "resolveUserInput") {
+        if (++attempts === 1) throw new Error("Question is still pending; retry.");
+        if (payload.assistantId !== assistantId || payload.runId !== "question-run") throw new Error("Question belongs to a different run or assistant.");
+        return { type: "user.resolved", question_id: "retry-question" } as never;
+      }
+      return original(action, payload);
+    });
+    render(<App />); await screen.findByRole("button", { name: "命令面板" });
+    act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: "session-1", assistant_id: assistantId, run_id: "question-run" }));
+    act(() => emitCoreEvent({ type: "user.question", project_root: "C:/workspace", session_id: "session-1", assistant_id: assistantId, run_id: "question-run", question_id: "retry-question", question: "Keep my answer", reason: "", options: [], custom_answer: true, multiple: false }));
+    const panel = await screen.findByRole("form", { name: "Reverie 需要回答" });
+    fireEvent.change(within(panel).getByRole("textbox"), { target: { value: "保留回答\nretry 😀" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "提交回答" }));
+    expect(await within(panel).findByRole("alert")).toHaveProperty("textContent", "Question is still pending; retry.");
+    expect((within(panel).getByRole("textbox") as HTMLTextAreaElement).value).toBe("保留回答\nretry 😀");
+    fireEvent.click(within(panel).getByRole("button", { name: "提交回答" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull());
+    expect(attempts).toBe(2);
+    expect(request).toHaveBeenLastCalledWith("resolveUserInput", { questionId: "retry-question", projectRoot: "C:/workspace", sessionId: "session-1", runId: "question-run", ...(assistantId ? { assistantId } : {}), answer: "保留回答\nretry 😀" });
+  });
+
   it("executes WStyle controls for the selected session and displays long results without a model turn", async () => {
     const {request}=installDesktopApi();const original=request.getMockImplementation()!;
     request.mockImplementation(async (action,payload)=>action==='wstyleCommand'?{type:'wstyle.result',success:true,output:'WStyle scope: novel:harbor\nSaved: delicate-prose → dual-heroines',error:'',data:{},session_id:baseSession.id} as never:original(action,payload));
@@ -971,6 +1449,41 @@ describe("desktop GUI interactions", () => {
       expect(workbench?.hasAttribute("inert")).toBe(false);
       expect(container.querySelector(".app-shell")?.classList.contains("with-inspector")).toBe(true);
     }
+  });
+
+  it("keeps a newer preference choice after a delayed failure recovery", async () => {
+    const { api } = installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "外观" }));
+    let finishRecovery!: (value: UiPreferences) => void;
+    api.uiPreferences.mockImplementationOnce(() => new Promise<UiPreferences>(resolve => { finishRecovery = resolve; }));
+    api.setUiPreferences.mockRejectedValueOnce(new Error("Synthetic preference save failed"));
+    await user.click(screen.getByRole("button", { name: "紧凑" }));
+    await waitFor(() => expect(finishRecovery).toBeTypeOf("function"));
+    await user.click(screen.getByRole("button", { name: "大字体" }));
+    await waitFor(() => expect(document.documentElement.dataset.fontSize).toBe("large"));
+    await act(async () => { finishRecovery(DEFAULT_UI_PREFERENCES); });
+    expect(document.documentElement.dataset.fontSize).toBe("large");
+    expect(screen.getByRole("button", { name: "大字体" }).classList.contains("active")).toBe(true);
+    expect(api.setUiPreferences).toHaveBeenLastCalledWith({ fontSize: "large" });
+  });
+
+  it("reports preference recovery read errors without claiming saved settings", async () => {
+    const { api } = installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "外观" }));
+    api.uiPreferences.mockRejectedValueOnce(new Error("Synthetic preference recovery read failed"));
+    api.setUiPreferences.mockRejectedValueOnce(new Error("Synthetic preference save failed"));
+    await user.click(screen.getByRole("button", { name: "紧凑" }));
+    expect(await screen.findByText("Synthetic preference recovery read failed")).toBeTruthy();
+    expect(screen.getByText("Synthetic preference save failed")).toBeTruthy();
+    expect(api.setUiPreferences).toHaveBeenCalledTimes(1);
   });
 
   it("dispatches parameterized desktop settings and retains terminal-only commands", async () => {
@@ -1334,6 +1847,17 @@ describe("desktop GUI interactions", () => {
     vi.useRealTimers();
   });
 
+  it("returns focus to the session trigger after closing rename opened from its menu", async () => {
+    installDesktopApi();
+    const user=userEvent.setup();render(<App/>);
+    await screen.findByRole('button',{name:/Test Model/});
+    const trigger=document.querySelector<HTMLButtonElement>('.session-more')!;
+    await user.click(trigger);await user.click(screen.getByRole('button',{name:'重命名'}));
+    const dialog=await screen.findByRole('dialog',{name:'重命名会话'});
+    await user.click(within(dialog).getByRole('button',{name:'取消'}));
+    await waitFor(()=>expect(document.activeElement).toBe(trigger));
+  });
+
   it.each([
     "Error processing message: Run stopped by user; check completed actions before continuing.",
     "Run cancelled.",
@@ -1365,6 +1889,213 @@ describe("desktop GUI interactions", () => {
     expect(screen.getByText("Partial before stop")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "强制停止" })).toBeNull();
     expect((composer as HTMLTextAreaElement).disabled).toBe(false);
+  });
+
+  it.each([
+    { state: "cancelled", detail: "Run cancelled before context management.", stopped: true },
+    { state: "cancelled", detail: "Opaque completion detail.", stopped: true },
+    { state: "failed", detail: "Run cancelled before context management.", stopped: false },
+    { state: "failed", detail: "Opaque completion detail.", stopped: false },
+    { state: "failed", detail: "Run cancelled.", stopped: false },
+  ].flatMap(result => [undefined, "aio"].map(assistantId => ({ ...result, assistantId }))))("uses structured prompt state to settle its owner without duplicating partial output ($state; $detail; assistant=$assistantId)", async ({ state, detail, stopped, assistantId }) => {
+    const { request, releasePrompt, emitCoreEvent, emitDesktopEvent } = installDesktopApi({ gatePrompt: true });
+    const original = request.getMockImplementation()!;
+    const prompt = "Settle this turn";
+    const partial = "Partial structured-state answer";
+    let finished = false;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return { type: "session", session: {
+        ...baseSession,
+        name: payload.assistantId ? "AiO shared session" : baseSession.name,
+        metadata: payload.assistantId ? { assistant_id: "aio" } : {},
+        messages: finished && payload.assistantId === assistantId ? [
+          ...baseSession.messages,
+          { role: "user", content: prompt },
+          { role: "assistant", content: partial },
+        ] : baseSession.messages,
+      }, sessions: desktopState.sessions } as never;
+      const response = await original(action, payload);
+      if (action !== "runPrompt") return response;
+      finished = true;
+      const result = response as Extract<typeof response, { result: { success: boolean } }>;
+      return { ...result, result: { ...result.result, state, success: false, error: detail, output_text: partial } };
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    if (assistantId) {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    }
+    const composer = screen.getByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    await user.type(composer, `${prompt}{Enter}`);
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, assistant_id: assistantId, run_id: "structured-state-run" };
+    act(() => {
+      emitCoreEvent({ type: "run.started", ...scope, history_message_count: baseSession.messages.length });
+      emitCoreEvent({ type: "assistant.delta", ...scope, text: partial });
+      emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: baseSession.id, assistant_id: assistantId ? undefined : "aio", run_id: "other-owner-run" });
+    });
+    await screen.findByText(partial);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(await screen.findByText("正在停止，等待当前操作结束")).toBeTruthy();
+    await act(async () => releasePrompt());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    const row = () => [...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === baseSession.name)!;
+    if (stopped) {
+      expect(screen.getByText("已停止")).toBeTruthy();
+      expect(screen.queryByText("本轮出错")).toBeNull();
+      expect(screen.queryByText("失败")).toBeNull();
+      expect(row().querySelector(".session-state")).toBeNull();
+    } else {
+      expect(screen.getByText("本轮出错")).toBeTruthy();
+      expect(screen.getByText(detail, { selector: ".inline-error-body" })).toBeTruthy();
+      expect(screen.queryByText("已停止")).toBeNull();
+      expect(row().querySelector(".session-state")?.textContent).toBe("失败");
+    }
+    expect(screen.getAllByText(partial)).toHaveLength(1);
+    expect(screen.getAllByText(prompt, { selector: ".user-text" })).toHaveLength(1);
+    expect(screen.queryByText("正在停止，等待当前操作结束")).toBeNull();
+    expect(screen.queryByRole("button", { name: "强制停止" })).toBeNull();
+    expect(composer.disabled).toBe(false);
+    await waitFor(() => expect(document.querySelector(".conversation-header")?.textContent).toContain("2 条记录"));
+    if (assistantId) fireEvent.click(row());
+    else act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+    await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe(assistantId ? baseSession.name : "AiO shared session"));
+    await waitFor(() => expect(row().querySelector(".session-state")?.textContent).toBe("运行中"));
+  });
+
+  it.each(["prompt", "resume"].flatMap(operation => [undefined, "aio"].flatMap(assistantId => ["cancelled", "failed"].map(state => ({ operation, assistantId, state })))))("retains the first native history boundary through a parent run's review ($operation; assistant=$assistantId; $state)", async ({ operation, assistantId, state }) => {
+    const prompt = "Original boundary request";
+    const output = "Execution output before review";
+    const earlier = [{ role: "user", content: "Earlier boundary request" }, { role: "assistant", content: "Earlier boundary answer" }];
+    const initial = operation === "resume" ? [...earlier, { role: "user", content: prompt }] : earlier;
+    const nativePrefix = [{ role: "system", content: "Native context inserted before execution" }, ...initial];
+    const saved = [...nativePrefix, ...(operation === "prompt" ? [{ role: "user", content: prompt }] : []), { role: "assistant", content: output }];
+    const { request, emitCoreEvent, emitDesktopEvent, releasePrompt } = installDesktopApi({ gatePrompt: true });
+    const original = request.getMockImplementation()!;
+    let finished = false;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return { type: "session", session: {
+        ...baseSession, name: payload.assistantId ? "AiO shared session" : baseSession.name,
+        metadata: { ...(payload.assistantId ? { assistant_id: "aio" } : {}), prompt_run: { state: finished ? state : "interrupted", prompt } },
+        messages: finished ? saved : initial,
+      }, sessions: desktopState.sessions } as never;
+      const response = await original(action, payload);
+      if (action !== "runPrompt" && action !== "resumePrompt") return response;
+      finished = true;
+      const result = response as Extract<typeof response, { result: { success: boolean } }>;
+      return { ...result, result: { ...result.result, state, success: false, error: "Run cancelled before context management.", output_text: output } };
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("Earlier boundary answer");
+    if (assistantId) {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    }
+    if (operation === "resume") await user.click(screen.getByRole("button", { name: "继续任务" }));
+    else await user.type(screen.getByRole("textbox", { name: /向 Test Model 提问/ }), `${prompt}{Enter}`);
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, assistant_id: assistantId, run_id: "boundary-parent-run" };
+    act(() => {
+      emitCoreEvent({ type: "run.started", ...scope, prompt, history_message_count: nativePrefix.length });
+      emitCoreEvent({ type: "assistant.delta", ...scope, text: output });
+      emitCoreEvent({ type: "run.started", ...scope, prompt: "Verify the task's acceptance conditions", history_message_count: saved.length });
+    });
+    await screen.findByText(output);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    await act(async () => releasePrompt());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    expect(screen.getAllByText(output)).toHaveLength(1);
+    expect(screen.getAllByText(prompt, { selector: ".user-text" })).toHaveLength(1);
+    expect(screen.getByText("Earlier boundary request")).toBeTruthy();
+    expect(screen.getByText("Earlier boundary answer")).toBeTruthy();
+    expect(screen.queryByText("Verify the task's acceptance conditions")).toBeNull();
+    await waitFor(() => expect(document.querySelector(".conversation-header")?.textContent).toContain("4 条记录"));
+    if (state === "cancelled") {
+      expect(screen.getByText("已停止")).toBeTruthy();
+      expect(screen.queryByText("本轮出错")).toBeNull();
+    } else {
+      expect(screen.getByText("本轮出错")).toBeTruthy();
+      expect(screen.getByText("Run cancelled before context management.", { selector: ".inline-error-body" })).toBeTruthy();
+    }
+  });
+
+  it.each([undefined,"aio"].flatMap(assistantId=>[false,true].map(previousSamePrompt=>({assistantId,previousSamePrompt}))))('shows a pre-saved host task input once through acceptance and owner switches ($assistantId; repeated legitimate prompt=$previousSamePrompt)',async({assistantId,previousSamePrompt})=>{
+    const prompt='Pre-saved scheduler task',output='Pre-saved execution result';
+    const initial=[{role:'user',content:previousSamePrompt?prompt:'Earlier scheduler request'},{role:'assistant',content:'Earlier scheduler answer'},{role:'user',content:prompt}];
+    const saved=[...initial,{role:'assistant',content:output},{role:'user',content:'Inspect acceptance'}];
+    const {request,emitCoreEvent,emitDesktopEvent}=installDesktopApi();const original=request.getMockImplementation()!;
+    let savedReady=false;
+    request.mockImplementation(async(action,payload)=>action==='getSession'?{type:'session',session:{...baseSession,name:payload.assistantId?'AiO shared session':baseSession.name,metadata:payload.assistantId?{assistant_id:'aio'}:{},messages:savedReady?saved:initial},sessions:desktopState.sessions} as never:original(action,payload));
+    render(<App/>);await screen.findByText('Earlier scheduler answer');
+    const ordinary=()=>[...document.querySelectorAll('.session-item')].find(item=>item.getAttribute('title')===baseSession.name)!;
+    const openAiO=async()=>{act(()=>emitDesktopEvent({type:'aio.open',project_root:'C:/workspace',session_id:baseSession.id}));await waitFor(()=>expect(document.querySelector('.conversation-header strong')?.textContent).toBe('AiO shared session'));};
+    const openOrdinary=async()=>{fireEvent.click(ordinary());await waitFor(()=>expect(document.querySelector('.conversation-header strong')?.textContent).toBe(baseSession.name));};
+    if(assistantId)await openAiO();
+    const scope={project_root:'C:/workspace',session_id:baseSession.id,assistant_id:assistantId,run_id:'pre-saved-host'};
+    act(()=>{
+      emitCoreEvent({type:'run.started',...scope,prompt,history_message_count:initial.length,prompt_already_saved:true});
+      emitCoreEvent({type:'assistant.delta',...scope,text:output});
+      emitCoreEvent({type:'run.started',...scope,prompt:'Inspect acceptance',history_message_count:saved.length-1,prompt_already_saved:false});
+    });
+    await screen.findByText(output);
+    expect(screen.getAllByText(prompt,{selector:'.user-text'})).toHaveLength(previousSamePrompt?2:1);
+    expect(screen.getAllByText(output)).toHaveLength(1);
+    savedReady=true;
+    if(assistantId){await openOrdinary();await openAiO();}else{await openAiO();await openOrdinary();}
+    expect(screen.getAllByText(prompt,{selector:'.user-text'})).toHaveLength(previousSamePrompt?2:1);
+    expect(screen.getAllByText(output)).toHaveLength(1);
+    expect(screen.getByText('Earlier scheduler answer')).toBeTruthy();
+  });
+
+  it.each([undefined, "aio"])("retains a host-owned run's first native history boundary across owner switches (assistant=%s)", async assistantId => {
+    const prompt = "Host boundary request";
+    const output = "Host execution output before review";
+    const earlier = [{ role: "user", content: "Earlier host request" }, { role: "assistant", content: "Earlier host answer" }];
+    const nativePrefix = [{ role: "system", content: "Native host context" }, ...earlier];
+    const saved = [...nativePrefix, { role: "user", content: prompt }, { role: "assistant", content: output }];
+    const { request, emitCoreEvent, emitDesktopEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let savedReady = false;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return { type: "session", session: {
+        ...baseSession, name: payload.assistantId ? "AiO shared session" : baseSession.name,
+        metadata: payload.assistantId ? { assistant_id: "aio" } : {},
+        messages: savedReady && payload.assistantId === assistantId ? saved : earlier,
+      }, sessions: desktopState.sessions } as never;
+      return original(action, payload);
+    });
+    render(<App />);
+    await screen.findByText("Earlier host answer");
+    const row = () => [...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === baseSession.name)!;
+    const openAiO = async () => {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    };
+    const openOrdinary = async () => {
+      fireEvent.click(row());
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe(baseSession.name));
+    };
+    if (assistantId) await openAiO();
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, assistant_id: assistantId, run_id: "host-boundary-parent" };
+    act(() => {
+      emitCoreEvent({ type: "run.started", ...scope, prompt, history_message_count: nativePrefix.length });
+      emitCoreEvent({ type: "assistant.delta", ...scope, text: output });
+      emitCoreEvent({ type: "run.started", ...scope, prompt: "Review the host task", history_message_count: saved.length });
+    });
+    await screen.findByText(output);
+    savedReady = true;
+    if (assistantId) { await openOrdinary(); await openAiO(); }
+    else { await openAiO(); await openOrdinary(); }
+    expect(screen.getAllByText(output)).toHaveLength(1);
+    expect(screen.getAllByText(prompt, { selector: ".user-text" })).toHaveLength(1);
+    act(() => emitCoreEvent({ type: "conversation.saved", ...scope, state: "cancelled" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    expect(screen.getAllByText(output)).toHaveLength(1);
+    expect(screen.getAllByText(prompt, { selector: ".user-text" })).toHaveLength(1);
+    expect(screen.getByText("Earlier host answer")).toBeTruthy();
+    expect(screen.queryByText("本轮出错")).toBeNull();
+    expect(row().querySelector(".session-state")).toBeNull();
   });
 
   it("shows a failed live turn once when the saved transcript already contains its messages", async () => {
@@ -1553,6 +2284,45 @@ describe("desktop GUI interactions", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("reads native Skill body pages from the actual Skills entry without changing pins", async () => {
+    const { request } = installDesktopApi(), original = request.getMockImplementation()!;
+    const first = "甲😀\r\n", last = "尾0~", hash = "a".repeat(64);
+    request.mockImplementation(async (action, payload) => action === "lookupSkill" ? {
+      type: "skill.lookup", data: {
+        name: "photo-to-3d", path: desktopState.skills.records[0].path, content_hash: hash,
+        body: payload.body_offset === 4 ? last : first, body_offset: payload.body_offset,
+        total_body_chars: 7, complete: payload.body_offset === 4,
+        next_body_offset: payload.body_offset === 4 ? null : 4,
+      },
+    } : original(action, payload));
+    const user = userEvent.setup(); render(<App />);
+    await user.click(await screen.findByRole("button", { name: "技能" }));
+    const trigger = screen.getByRole("button", { name: "查看正文 photo-to-3d" });
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "技能正文 · photo-to-3d" });
+    await waitFor(() => expect(dialog.querySelector("pre")?.textContent).toBe(first));
+    expect(request).toHaveBeenCalledWith("lookupSkill", { operation: "inspect", skill_name: "photo-to-3d", max_body_chars: 12000, body_offset: 0, projectRoot: "C:/workspace", sessionId: baseSession.id });
+    expect(dialog.textContent).toContain(hash);
+    await user.click(within(dialog).getByRole("button", { name: "继续读取" }));
+    await waitFor(() => expect(dialog.querySelector("pre")?.textContent).toBe(first + last));
+    expect(request).toHaveBeenCalledWith("lookupSkill", expect.objectContaining({ body_offset: 4 }));
+    expect(within(dialog).queryByRole("button", { name: "继续读取" })).toBeNull();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "技能正文 · photo-to-3d" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(request.mock.calls.filter(([action]) => ["pinSkill", "unpinSkill", "clearPinnedSkills"].includes(action))).toHaveLength(0);
+  });
+
+  it.each(["unsupported", "shadowed"])("does not read an unavailable Skill body: %s", async (reason) => {
+    const state = { ...desktopState, capabilities: { actions: reason === "unsupported" ? ["listSkills"] : ["listSkills", "lookupSkill"] }, skills: { ...desktopState.skills, records: desktopState.skills.records.map((record, index) => ({ ...record, shadowed: index === 0 && reason === "shadowed" })) } };
+    const { request } = installDesktopApi({ initialState: state }), user = userEvent.setup(); render(<App />);
+    await user.click(await screen.findByRole("button", { name: "技能" }));
+    const trigger = screen.getByRole("button", { name: "查看正文 photo-to-3d" }) as HTMLButtonElement;
+    expect(trigger.disabled).toBe(true); await user.click(trigger);
+    expect(request.mock.calls.filter(([action]) => action === "lookupSkill")).toHaveLength(0);
+  });
+
   it.each(["writer", "aio"])("keeps skills browsable with mode guidance in %s", async (mode) => {
     installDesktopApi({ initialState: { ...desktopState, skills: { ...desktopState.skills, mode } } });
     const user = userEvent.setup();
@@ -1709,6 +2479,62 @@ describe("desktop GUI interactions", () => {
       projectRoot: "C:/workspace",
     }));
     expect(await screen.findByText("Cache inspection complete")).toBeTruthy();
+  });
+
+  it.each([
+    { text: "  原文  spacing 😀\n第二行  \n", attachment: false },
+    { text: "  原文  spacing 😀\n第二行  \n", attachment: true },
+    { text: "", attachment: true },
+    { text: "  \n  ", attachment: true },
+  ])("preserves the exact composer text when sending $text with attachment=$attachment", async ({ text, attachment }) => {
+    const { request, api } = installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    if (attachment) {
+      api.importDroppedFiles.mockResolvedValue([{ name: "raw.png", relativePath: ".reverie/attachments/raw.png", size: 5 }]);
+      fireEvent.drop(document.querySelector(".composer")!, { dataTransfer: { types: ["Files"], files: [new File(["image"], "raw.png", { type: "image/png" })] } });
+      await screen.findByRole("button", { name: "移除附件 raw.png" });
+    }
+    fireEvent.change(composer, { target: { value: text } });
+    await user.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({
+      prompt: text,
+      attachments: attachment ? [expect.objectContaining({ name: "raw.png" })] : [],
+    })));
+    expect(await screen.findByText("Cache inspection complete")).toBeTruthy();
+    expect(composer.value).toBe("");
+    expect(document.querySelector(".attachment-card")).toBeNull();
+  });
+
+  it("keeps a whitespace-only composer unsent without attachments", async () => {
+    const { request } = installDesktopApi();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "  \n  " } });
+    expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(composer, { key: "Enter", code: "Enter" });
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+    expect(composer.value).toBe("  \n  ");
+  });
+
+  it.each(["queue", "steer"] as const)("preserves exact composer text for a running %s submission", async behavior => {
+    const { request, releasePrompt } = installDesktopApi({ gatePrompt: true });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => action === "steerPrompt" ? { type: "prompt.steered" } as never : original(action, payload));
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    await user.type(composer, "first turn{Enter}");
+    await waitFor(() => expect(request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({ prompt: "first turn" })));
+    if (behavior === "steer") await user.click(screen.getByRole("radio", { name: "补充当前任务" }));
+    const text = "  后续  spacing 😀\n保留结尾  \n";
+    fireEvent.change(composer, { target: { value: text } });
+    await user.click(screen.getByRole("button", { name: behavior === "steer" ? "补充当前任务" : "排队下一轮" }));
+    await waitFor(() => expect(composer.value).toBe(""));
+    if (behavior === "queue") await act(async () => releasePrompt());
+    await waitFor(() => expect(request).toHaveBeenCalledWith(behavior === "steer" ? "steerPrompt" : "runPrompt", expect.objectContaining({ prompt: text })));
+    if (behavior === "steer") await act(async () => releasePrompt());
   });
 
   it("switches output mode from the composer, preserves the draft and uses the saved core preference", async () => {
@@ -1897,6 +2723,87 @@ describe("desktop GUI interactions", () => {
     await waitFor(() => expect(restored.value).toBe("a half-written thought"));
   });
 
+  it("keeps SubAgent loading and unavailable data distinct from confirmed empty results", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let failLoad!: (error: Error) => void;
+    let unavailable = true;
+    const pending = new Promise<never>((_resolve, reject) => { failLoad = reject; });
+    void pending.catch(() => undefined);
+    request.mockImplementation(async (action, payload) => action === "getSubagents" && unavailable ? pending : original(action, payload));
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    await user.click(screen.getByRole("button", { name: "SubAgents" }));
+    try {
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getSubagents", { projectRoot: "C:/workspace" }));
+      expect(screen.queryByText("尚未配置 SubAgent")).toBeNull();
+      expect(screen.queryByText("暂无运行记录")).toBeNull();
+      expect(within(document.querySelector(".subagent-overview") as HTMLElement).getAllByText("—")).toHaveLength(4);
+      await act(async () => { failLoad(new Error("Unknown action: getSubagents")); });
+      expect(await screen.findByText("Unknown action: getSubagents")).toBeTruthy();
+      expect(screen.queryByText("尚未配置 SubAgent")).toBeNull();
+      expect(screen.queryByText("暂无运行记录")).toBeNull();
+      unavailable = false;
+      await user.click(screen.getByRole("button", { name: "刷新" }));
+      expect((await screen.findAllByText("Reviewer")).length).toBeGreaterThan(0);
+      expect(await screen.findByText("Validate the selected files.")).toBeTruthy();
+    } finally {
+      failLoad(new Error("SubAgent test cleanup"));
+    }
+  });
+
+  it("clears the previous SubAgent log while the newly selected run is pending", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    const stateReply = await original("getSubagents", {}) as unknown as { type: string; subagents: SubagentsState };
+    const logReply = await original("getSubagentRunLog", { runId: "reviewer-run-1" }) as unknown as { type: string; run_id: string; log: SubagentRunLog };
+    const planner = { ...stateReply.subagents.agents[0], id: "planner", name: "Planner", model_ref: { display_name: "Planning Model" } };
+    const secondRun = { ...stateReply.subagents.runs[0], run_id: "planner-run-2", subagent_id: planner.id, task_id: "task-2", status: "running", summary: "", ended_at: "" };
+    const snapshot = { ...stateReply, subagents: { ...stateReply.subagents, agents: [...stateReply.subagents.agents, planner], runs: [...stateReply.subagents.runs, secondRun] } };
+    const secondReply = { ...logReply, run_id: secondRun.run_id, log: { ...logReply.log, run: secondRun, subagent: planner, model: { display_name: "Planning Model" }, assignment: "Plan the next selected changes.", events: [] } };
+    let finishLog!: (value: unknown) => void;
+    const pending = new Promise<unknown>((resolve) => { finishLog = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSubagents") return snapshot as never;
+      if (action === "getSubagentRunLog" && payload.runId === secondRun.run_id) return await pending as never;
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    await user.click(screen.getByRole("button", { name: "SubAgents" }));
+    try {
+      expect(await screen.findByText("Validate the selected files.")).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: /Plannertask-2/ }));
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getSubagentRunLog", { projectRoot: "C:/workspace", runId: secondRun.run_id }));
+      const detail = within(document.querySelector(".subagent-detail-panel") as HTMLElement);
+      expect(detail.queryByText("Validate the selected files.")).toBeNull();
+      expect(detail.queryByText("Review Model")).toBeNull();
+      expect(detail.getByText("Planning Model")).toBeTruthy();
+      await act(async () => { finishLog(secondReply); });
+      expect(await screen.findByText("Plan the next selected changes.")).toBeTruthy();
+    } finally {
+      finishLog(secondReply);
+    }
+  });
+
+  it("shows a SubAgent model identifier when its actual display name is empty", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    const reply = await original("getSubagents", {}) as unknown as { type: string; subagents: SubagentsState };
+    const agent = { ...reply.subagents.agents[0], name: "First-party configured validator", model_ref: { display_name: "", model: "worker-runtime-controller", source: "custom", provider_id: "child-b" } };
+    const snapshot = { ...reply, subagents: { ...reply.subagents, agents: [agent] } };
+    request.mockImplementation(async (action, payload) => action === "getSubagents" ? snapshot as never : original(action, payload));
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    await user.click(screen.getByRole("button", { name: "SubAgents" }));
+    const list = within(document.querySelector(".subagent-agent-list") as HTMLElement);
+    const agentButton = await list.findByRole("button", { name: /First-party configured validator/ });
+    expect(within(agentButton).getByText("worker-runtime-controller")).toBeTruthy();
+  });
+
   it("shows SubAgent runs as a timeline with a separate readable output view", async () => {
     const { request } = installDesktopApi();
     const user = userEvent.setup();
@@ -1912,7 +2819,7 @@ describe("desktop GUI interactions", () => {
     const output = document.querySelector(".subagent-output");
     expect(output).toBeTruthy();
     expect(within(output as HTMLElement).getByText("Validated the selected files.")).toBeTruthy();
-    expect(request).toHaveBeenCalledWith("getSubagentRunLog", { runId: "reviewer-run-1" });
+    expect(request).toHaveBeenCalledWith("getSubagentRunLog", { projectRoot: "C:/workspace", runId: "reviewer-run-1" });
   });
 
   it("sends a personalized approval reply back to the model through the typed bridge", async () => {
@@ -2163,6 +3070,55 @@ describe("desktop GUI interactions", () => {
     }));
   });
 
+  it("keeps manual model selection usable during another provider's catalog refresh", async () => {
+    const initialState = structuredClone(desktopState);
+    initialState.models.sources[0].id='standard';
+    initialState.models.sources[0].display_name='Manual Models';
+    initialState.models.active_source='standard';
+    initialState.workspace.active_source='standard';
+    initialState.models.sources.push({...initialState.models.sources[0],id:'opencode',display_name:'OpenCode',active:false,models:[]});
+    const {request} = installDesktopApi({initialState});
+    const normal = request.getMockImplementation()!;
+    let finish!: () => void;
+    request.mockImplementation(async (action, payload) => action === 'refreshModelSources' && payload?.source === 'opencode'
+      ? await new Promise<Awaited<ReturnType<typeof normal>>>(resolve => { finish = () => { void Promise.resolve(normal(action,payload)).then(resolve); }; }) : normal(action, payload));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button',{name:/Test Model/}));
+    const dialog = await screen.findByRole('dialog',{name:'模型来源'});
+    await waitFor(() => expect(request).toHaveBeenCalledWith('refreshModelSources',expect.objectContaining({source:'opencode'})));
+    expect((within(dialog).getByRole('button',{name:/Test Model/}) as HTMLButtonElement).disabled).toBe(false);
+    await user.click(within(dialog).getByRole('button',{name:/Test Model/}));
+    await waitFor(() => expect(request).toHaveBeenCalledWith('selectModel',expect.objectContaining({source:'standard'})));
+    await act(async () => finish());
+  });
+
+  it("refreshes manual inventory during a remote refresh and ignores its older snapshot", async () => {
+    const initialState=structuredClone(desktopState);
+    initialState.models.sources[0].id='standard';initialState.models.sources[0].display_name='Manual Models';
+    initialState.models.active_source='standard';initialState.workspace.active_source='standard';
+    initialState.models.sources.push({...initialState.models.sources[0],id:'opencode',display_name:'OpenCode',active:false,models:[]});
+    const stale=structuredClone(initialState.models),fresh=structuredClone(initialState.models);
+    fresh.sources[0].models[0].description='Fresh manual inventory';
+    const {request}=installDesktopApi({initialState});const normal=request.getMockImplementation()!;
+    let finish!:()=>void;
+    request.mockImplementation(async(action,payload)=>{
+      if(action==='refreshModelSources'&&payload?.source==='opencode')return await new Promise<Awaited<ReturnType<typeof normal>>>(resolve=>{finish=()=>resolve({type:'models',models:stale});});
+      if(action==='getModelSources')return {type:'models',models:fresh};
+      return normal(action,payload);
+    });
+    const user=userEvent.setup();render(<App/>);
+    await user.click(await screen.findByRole('button',{name:/Test Model/}));
+    const dialog=await screen.findByRole('dialog',{name:'模型来源'});
+    await waitFor(()=>expect(finish).toBeTypeOf('function'));
+    const refresh=within(dialog).getByRole('button',{name:'刷新目录'}) as HTMLButtonElement;
+    expect(refresh.disabled).toBe(false);await user.click(refresh);
+    await within(dialog).findByText('Fresh manual inventory');
+    expect(request).toHaveBeenCalledWith('getModelSources',expect.objectContaining({projectRoot:'C:/workspace',sessionId:baseSession.id}));
+    await act(async()=>finish());
+    expect(within(dialog).getByText('Fresh manual inventory')).toBeTruthy();
+  });
+
   it("opens the local model catalog immediately and refreshes only when requested", async () => {
     const refreshedModels: ModelSourcesState = {
       ...desktopState.models,
@@ -2198,6 +3154,24 @@ describe("desktop GUI interactions", () => {
     await user.click(await within(dialog).findByRole("button", { name: /SenseNova/ }));
 
     expect(await within(dialog).findByRole("button", { name: /SenseNova 6.8 Flash Lite/ })).toBeTruthy();
+  });
+
+  it.each(["nvidia", "modelscope"])("refreshes the selected %s catalog independently of the active source", async (sourceId) => {
+    const sources = ["nvidia", "modelscope"].map((id): ModelSource => ({
+      ...desktopState.models.sources[0], id, display_name: id === "nvidia" ? "NVIDIA" : "ModelScope", active: false,
+    }));
+    const initialState = { ...desktopState, models: { ...desktopState.models, sources: [...desktopState.models.sources, ...sources] } };
+    const { request } = installDesktopApi({ initialState, refreshedModels: initialState.models });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Test Model/ }));
+    const dialog = await screen.findByRole("dialog", { name: "模型来源" });
+    await user.click(within(dialog).getByRole("button", { name: sourceId === "nvidia" ? /NVIDIA/ : /ModelScope/ }));
+    await user.click(within(dialog).getByRole("button", { name: "刷新目录" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("refreshModelSources", {
+      projectRoot: "C:/workspace", sessionId: baseSession.id, source: sourceId,
+    }));
+    expect(request).not.toHaveBeenCalledWith("selectModel", expect.anything());
   });
 
   it("loads image models on demand, explains missing Pollinations credentials, and switches the image model", async () => {
@@ -2516,6 +3490,36 @@ describe("desktop GUI interactions", () => {
       deadlineMs: 5_000,
     }));
     expect((await screen.findAllByText("已取消")).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("keeps a completed RTP task uncancelled when the native cancellation did not win", async () => {
+    let completed = false;
+    const task: RatsTaskRecord = {
+      provider_id: "reverie.engine", service_id: "rats-4242-testservice", task_id: "cancel-lost",
+      tool: "run.play", status: { running: true },
+    };
+    const { api } = installDesktopApi({
+      ratsStateTransform: (state) => ({ ...state, services: state.services.map((service) => ({ ...service, enabled: true, connection: "connected", sessionActive: true })) }),
+      ratsTasks: () => [{ ...task, cancelled: false, status: { running: !completed } }],
+      ratsTaskStatus: () => ({ running: !completed, output: { running: !completed } }),
+    });
+    const originalRequest = api.request.getMockImplementation()!;
+    api.request.mockImplementation(async (action, payload = {}) => {
+      if (action === "ratsTaskCancel") {
+        completed = true;
+        return { type: "rats.task.cancelled", service_id: task.service_id, task_id: task.task_id,
+          result: { cancelled: false, output: { running: false } } };
+      }
+      return originalRequest(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "RTP 任务" }));
+    await user.click(await screen.findByRole("button", { name: "取消任务" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "取消任务" })).toBeNull());
+    expect(screen.queryAllByText("已取消")).toHaveLength(0);
+    expect(screen.getAllByText("已完成").length).toBeGreaterThanOrEqual(2);
+    expect(api.request.mock.calls.filter(([action]) => action === "ratsTaskCancel")).toHaveLength(1);
   });
 
   it("drags each side pane to a new width and stores it once the pointer is released", async () => {
@@ -3353,7 +4357,7 @@ describe("desktop GUI interactions", () => {
   });
 
   it("requests one context reading after bootstrap and one after a session switch", async () => {
-    const { request } = installDesktopApi();
+    const { request } = installDesktopApi({ contextUsage: nativeContextUsage() });
     render(<App />);
     await screen.findByRole("button", { name: "命令面板" });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
@@ -3425,6 +4429,67 @@ describe("desktop GUI interactions", () => {
     await waitFor(()=>expect(api.request).toHaveBeenCalledWith('archiveSession',expect.objectContaining({projectRoot:'C:/workspace',sessionId:baseSession.id,revision:1,archived:true})));
     await screen.findByText('会话已归档');
     expect(document.querySelector('.conversation-header')?.textContent).toContain(baseSession.name);
+  });
+
+  it.each(['Markdown', 'JSON'])('exports the complete session as %s with explicit ownership and keeps the draft', async (format) => {
+    const { api } = installDesktopApi();
+    render(<App />); await screen.findByRole('button', { name: '命令面板' });
+    const composer = document.querySelector('.composer textarea') as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: 'Unsent draft stays local' } });
+    fireEvent.click(screen.getByRole('button', { name: '导出会话' }));
+    fireEvent.click(screen.getByRole('button', { name: `导出 ${format}` }));
+    await waitFor(() => expect(api.exportSession).toHaveBeenCalledExactlyOnceWith({ projectRoot: 'C:/workspace', sessionId: baseSession.id, format: format === 'JSON' ? 'json' : 'markdown' }));
+    await screen.findByText('会话已导出到 C:/exports/reverie-export-test');
+    expect(composer.value).toBe('Unsent draft stays local');
+    expect(document.querySelector('.conversation-header')?.textContent).toContain(baseSession.name);
+  });
+
+  it('exports an AiO conversation with assistant ownership and suppresses duplicate saves', async () => {
+    const aioSession = { ...baseSession, id: 'aio-mainline', metadata: { ...baseSession.metadata, assistant_id: 'aio' } };
+    const { api } = installDesktopApi({ initialSession: aioSession });
+    let finish: (value: null) => void = () => {};
+    api.exportSession.mockImplementationOnce(async () => await new Promise<null>(resolve => { finish = resolve; }));
+    render(<App />); await screen.findByRole('button', { name: '命令面板' });
+    fireEvent.click(screen.getByRole('button', { name: '导出会话' }));
+    const option = screen.getByRole('button', { name: '导出 Markdown' });
+    fireEvent.click(option); fireEvent.click(option);
+    await waitFor(() => expect(api.exportSession).toHaveBeenCalledExactlyOnceWith({ projectRoot: 'C:/workspace', sessionId: 'aio-mainline', assistantId: 'aio', format: 'markdown' }));
+    expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('disabled')).toBe(true);
+    await act(async () => finish(null));
+    expect(api.exportSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles export cancellation and failure without claiming success', async () => {
+    const { api } = installDesktopApi();
+    api.exportSession.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('Export disk full'));
+    render(<App />); await screen.findByRole('button', { name: '命令面板' });
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(screen.getByRole('button', { name: '导出会话' }));
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON' }));
+      await waitFor(() => expect(api.exportSession).toHaveBeenCalledTimes(i + 1));
+      await waitFor(() => expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('disabled')).toBe(false));
+    }
+    await screen.findByText('Export disk full');
+    expect(screen.queryByText('会话已导出到 C:/exports/reverie-export-test')).toBeNull();
+  });
+
+  it('keeps export ownership and the new conversation draft when navigation finishes before saving', async () => {
+    const { api } = installDesktopApi();
+    let finish: (value: null) => void = () => {};
+    api.exportSession.mockImplementationOnce(async () => await new Promise<null>(resolve => { finish = resolve; }));
+    render(<App />); await screen.findByRole('button', { name: '命令面板' });
+    fireEvent.click(screen.getByRole('button', { name: '导出会话' }));
+    fireEvent.click(screen.getByRole('button', { name: '导出 JSON' }));
+    await waitFor(() => expect(api.exportSession).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('disabled')).toBe(true);
+    const row = [...document.querySelectorAll('.session-item')].find(item => item.getAttribute('title') === searchSession.name)!;
+    fireEvent.click(row); await screen.findByText('Investigate cache invalidation');
+    const composer = document.querySelector('.composer textarea') as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: 'New conversation draft' } });
+    await act(async () => finish(null));
+    expect(api.exportSession.mock.calls[0][0]).toEqual({ projectRoot: 'C:/workspace', sessionId: baseSession.id, format: 'json' });
+    expect(document.querySelector('.conversation-header')?.textContent).toContain(searchSession.name);
+    expect(composer.value).toBe('New conversation draft');
   });
 
   it('keeps the current transcript and draft when a different conversation is deleted',async()=>{
@@ -3792,43 +4857,229 @@ describe("desktop GUI interactions", () => {
     }
   });
 
-  it("renders a streaming Thinking Tool call as reasoning instead of a silent activity row", async () => {
-    const { emitCoreEvent, releasePrompt } = installDesktopApi({ gatePrompt: true, initialPreferences: { expandReasoning: false } });
+  it("keeps a streaming Thinking Tool summary separate from native reasoning and copies the public text once", async () => {
+    const { emitCoreEvent, releasePrompt } = installDesktopApi({ gatePrompt: true, initialPreferences: { expandReasoning: true } });
     const user = userEvent.setup();
+    const clipboard = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     render(<App />);
     const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
 
     await user.type(composer, "Inspect the cache{Enter}");
+    const summary = {
+      event: "tool_start", tool_name: "deep_think", tool_call_id: "call-1", message: "deep_think",
+      arguments: JSON.stringify({
+        topic: "Cache invalidation",
+        thought: "The index is keyed by mtime, so a same-second write is missed.",
+        next_step: "Compare size as well as mtime.",
+      }),
+    };
     await act(async () => {
-      // The wire shape the core actually emits: `encode_stream_event` puts the
-      // kind under `event`, and the deliberation arrives as call arguments.
-      emitCoreEvent({
-        type: "ui.event",
-        event: {
-          event: "tool_start",
-          tool_name: "deep_think",
-          tool_call_id: "call-1",
-          message: "deep_think",
-          arguments: JSON.stringify({
-            topic: "Cache invalidation",
-            thought: "The index is keyed by mtime, so a same-second write is missed.",
-            next_step: "Compare size as well as mtime.",
-          }),
-        },
-      });
+      emitCoreEvent({ type: "reasoning.delta", text: "Native provider trace." });
+      emitCoreEvent({ type: "ui.event", event: summary });
+      emitCoreEvent({ type: "ui.event", event: summary });
       await new Promise((resolve) => setTimeout(resolve, 80));
     });
 
-    expect(document.querySelector(".reasoning-block .reasoning-content")).toBeNull();
-    await userEvent.setup().click(document.querySelector(".reasoning-block summary") as HTMLElement);
-    expect(await screen.findByText("Cache invalidation")).toBeTruthy();
-    const reasoning = document.querySelector(".reasoning-block .reasoning-content") as HTMLElement | null;
-    expect(reasoning).toBeTruthy();
-    expect(within(reasoning!).getByText(/The index is keyed by mtime/)).toBeTruthy();
-    expect(within(reasoning!).getByText(/Next: Compare size as well as mtime\./)).toBeTruthy();
+    const native = document.querySelector(".reasoning-block") as HTMLElement;
+    expect(native.textContent).toContain("Native provider trace.");
+    expect(native.textContent).not.toContain("Cache invalidation");
+    const summaries = document.querySelectorAll(".thinking-tool-summary");
+    expect(summaries).toHaveLength(1);
+    const publicSummary = summaries[0] as HTMLElement;
+    expect(within(publicSummary).getByText("分析与计划摘要")).toBeTruthy();
+    expect(within(publicSummary).getByText("Cache invalidation")).toBeTruthy();
+    expect(within(publicSummary).getByText(/The index is keyed by mtime/)).toBeTruthy();
+    await user.click(within(publicSummary).getByRole("button", { name: "复制摘要" }));
+    expect(clipboard).toHaveBeenLastCalledWith("**Cache invalidation**\n\nThe index is keyed by mtime, so a same-second write is missed.\n\nNext: Compare size as well as mtime.");
+    expect(clipboard.mock.calls.at(-1)?.[0]).not.toContain("Native provider trace.");
+    await act(async () => {
+      emitCoreEvent({ type: "ui.event", event: { event: "tool_result", tool_call_id: "call-1", success: true, output: "Thought recorded. Now act on it: Compare size as well as mtime." } });
+      await new Promise(resolve => setTimeout(resolve, 80));
+    });
+    expect(document.querySelectorAll(".thinking-tool-summary")).toHaveLength(1);
+    expect(screen.queryByText(/Thought recorded/)).toBeNull();
+    expect(document.querySelector(".reasoning-block")?.textContent).toBe(native.textContent);
 
     releasePrompt();
     expect(await screen.findByText("Cache inspection complete")).toBeTruthy();
+  });
+
+  it.each([undefined, "aio"] as const)("retains one public Thinking Tool summary after an owner-bound Stop (assistant=%s)", async assistantId => {
+    const { request, emitCoreEvent, emitDesktopEvent, releasePrompt } = installDesktopApi({ gatePrompt: true });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return { type: "session", session: { ...baseSession, name: payload.assistantId ? "AiO shared session" : baseSession.name, metadata: payload.assistantId ? { assistant_id: "aio" } : {} }, sessions: desktopState.sessions } as never;
+      const response = await original(action, payload);
+      if (action !== "runPrompt") return response;
+      const result = response as Extract<typeof response, { result: { success: boolean } }>;
+      return { ...result, result: { ...result.result, state: "cancelled", success: false, output_text: "", error: "Run cancelled." } };
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    if (assistantId) {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", expect.objectContaining({ assistantId: "aio" })));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    }
+    await user.type(screen.getByRole("textbox", { name: /向 Test Model 提问/ }), "Stop a public summary{Enter}");
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, assistant_id: assistantId, run_id: "thinking-stop" };
+    await act(async () => {
+      emitCoreEvent({ type: "run.started", ...scope, history_message_count: baseSession.messages.length });
+      emitCoreEvent({ type: "ui.event", ...scope, event: { event: "tool_start", tool_call_id: "stop-think", tool_name: "deep_think", arguments: { thought: "Public evidence before Stop" } } });
+      emitCoreEvent({ type: "ui.event", ...scope, assistant_id: assistantId ? undefined : "aio", event: { event: "tool_start", tool_call_id: "stop-think", tool_name: "deep_think", arguments: { thought: "Foreign owner summary" } } });
+      await new Promise(resolve => setTimeout(resolve, 80));
+    });
+    expect(await screen.findByText("Public evidence before Stop")).toBeTruthy();
+    expect(screen.queryByText("Foreign owner summary")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(request).toHaveBeenCalledWith("stopPrompt", expect.objectContaining({ projectRoot: "C:/workspace", sessionId: baseSession.id, runId: "thinking-stop", ...(assistantId ? { assistantId } : {}) }));
+    await act(async () => releasePrompt());
+    expect(await screen.findByText("已停止")).toBeTruthy();
+    const summary = document.querySelector(".thinking-tool-summary") as HTMLElement;
+    expect(summary).toBeTruthy();
+    expect(summary.textContent).toContain("Public evidence before Stop");
+    expect(summary.querySelector(".spin")).toBeNull();
+    expect(summary.textContent).not.toContain("已完成");
+    expect(screen.queryByText("本轮出错")).toBeNull();
+    expect(document.querySelectorAll(".thinking-tool-summary")).toHaveLength(1);
+  });
+
+  it("keeps Stop scoped to the selected assistant owner and leaves the run active on an owner error", async () => {
+    const { request, releasePrompt, emitCoreEvent, emitDesktopEvent } = installDesktopApi({ gatePrompt: true });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return { type: "session", session: { ...baseSession, name: payload.assistantId ? "AiO shared session" : baseSession.name, metadata: payload.assistantId ? { assistant_id: "aio" } : {} }, sessions: desktopState.sessions } as never;
+      if (action === "stopPrompt") throw new Error("The selected run is no longer active.");
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+    await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    const composer = screen.getByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.type(composer, "owner scoped stop{Enter}");
+    await waitFor(() => expect(request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({ assistantId: "aio" })));
+    act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: baseSession.id, assistant_id: "aio", run_id: "aio-stop-run" }));
+    await user.click(await screen.findByRole("button", { name: "停止" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("stopPrompt", {
+      projectRoot: "C:/workspace", sessionId: baseSession.id, runId: "aio-stop-run", assistantId: "aio",
+    }));
+    expect(await screen.findByText("The selected run is no longer active.")).toBeTruthy();
+    expect(screen.queryByText("正在停止，等待当前操作结束")).toBeNull();
+    expect(screen.queryByText("已停止")).toBeNull();
+    expect(screen.queryByText("本轮出错")).toBeNull();
+    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+    await act(async () => {
+      emitCoreEvent({ type: "assistant.delta", project_root: "C:/workspace", session_id: baseSession.id, assistant_id: "aio", text: "Output continues after rejected Stop." });
+      await new Promise(resolve => setTimeout(resolve, 80));
+    });
+    expect(screen.getByText("Output continues after rejected Stop.")).toBeTruthy();
+    await act(async () => releasePrompt());
+  });
+
+  it("reloads thinking output for a different assistant owner with the same session id", async () => {
+    const messages: SessionState["messages"] = [
+      { role: "user", content: "Inspect the owner" },
+      { role: "assistant", content: "", tool_calls: [{ id: "owner-plan", function: { name: "deep_think", arguments: '{"thought":"Only the project owner shows this public plan."}' } }] },
+      { role: "tool", tool_call_id: "owner-plan", content: JSON.stringify({ success: true, output: "Summary recorded.", data: { tag: "think_tool", thought: "Only the project owner shows this public plan." } }) },
+      { role: "assistant", content: "Owner response.", reasoning_content: "Only the project owner shows this reasoning." },
+    ];
+    const { request, emitDesktopEvent } = installDesktopApi({ initialSession: { ...baseSession, messages } });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession") return {
+        type: "session", sessions: desktopState.sessions,
+        session: { ...baseSession, messages, name: payload.assistantId ? "AiO owner config" : baseSession.name, metadata: payload.assistantId ? { assistant_id: "aio" } : {} },
+      } as never;
+      const response = await original(action, payload);
+      if (action === "getConversationConfig") return {
+        ...response,
+        settings: { ...desktopState.settings, items: [...desktopState.settings.items, {
+          name: "thinking_output_style", key: "thinking_output_style", kind: "choice", description: "",
+          value: payload.assistantId ? "hidden" : "full", choices: ["hidden", "compact", "full"],
+        }] },
+      } as never;
+      return response;
+    });
+    render(<App />);
+    expect(await screen.findByText("Only the project owner shows this reasoning.")).toBeTruthy();
+    expect(screen.getByText("Only the project owner shows this public plan.").closest(".thinking-tool-summary")).toBeTruthy();
+
+    act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+
+    await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO owner config"));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getConversationConfig", {
+      projectRoot: "C:/workspace", sessionId: baseSession.id, assistantId: "aio",
+    }));
+    await waitFor(() => expect(document.querySelector(".reasoning-block")).toBeNull());
+    expect(document.querySelector(".thinking-tool-summary")).toBeNull();
+    expect(screen.getByText("Owner response.")).toBeTruthy();
+  });
+
+  it.each(["full", "hidden"])("applies %s thinking output style to live native reasoning without hiding the answer", async style => {
+    const { emitCoreEvent, releasePrompt } = installDesktopApi({
+      gatePrompt: true,
+      settingItems: [{ name: "Thinking output", key: "thinking_output_style", kind: "choice", description: "", value: style }],
+      initialPreferences: { showReasoning: true },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.type(composer, "Inspect live visibility{Enter}");
+    await act(async () => {
+      emitCoreEvent({ type: "reasoning.delta", text: "Live provider reasoning." });
+      emitCoreEvent({ type: "assistant.delta", text: "The public answer stays visible." });
+      await new Promise(resolve => setTimeout(resolve, 80));
+    });
+    expect(screen.getByText("The public answer stays visible.")).toBeTruthy();
+    expect(document.querySelector(".reasoning-block") !== null).toBe(style === "full");
+    await act(async () => releasePrompt());
+  });
+
+  it.each(["full", "compact", "hidden"])("restores public Thinking Tool summaries with %s output style without exposing acknowledgements as answers", async style => {
+    installDesktopApi({
+      settingItems: [{ name: "Thinking output", key: "thinking_output_style", kind: "choice", description: "", value: style, choices: ["hidden", "compact", "full"] }],
+      initialPreferences: { showReasoning: false, showToolCalls: false, showToolResults: false },
+      initialSession: { ...baseSession, messages: [
+        { role: "user", content: "Inspect saved inputs" },
+        { role: "assistant", content: "Not a final answer", reasoning_content: "Provider reasoning must stay hidden", tool_calls: [{ id: "saved-think", function: { name: "deep_think", arguments: '{"thought":"Public evidence 原文😀","next_step":"Read the file"}' } }] },
+        { role: "tool", tool_call_id: "saved-think", content: JSON.stringify({ success: true, output: "Thought recorded. Now act on it: Read the file", data: { tag: "think_tool" } }) },
+        { role: "assistant", content: "Final saved answer" },
+      ] },
+    });
+    render(<App />);
+    await screen.findByText("Final saved answer");
+    expect(document.querySelector(".reasoning-block")).toBeNull();
+    expect(screen.queryByText("Not a final answer")).toBeNull();
+    expect(screen.queryByText(/Thought recorded/)).toBeNull();
+    if (style === "hidden") {
+      expect(document.querySelector(".thinking-tool-summary")).toBeNull();
+      expect(screen.queryByText("Public evidence 原文😀")).toBeNull();
+      return;
+    }
+    const summary = document.querySelector(".thinking-tool-summary") as HTMLDetailsElement;
+    expect(summary).toBeTruthy();
+    expect(summary.open).toBe(style === "full");
+    if (style === "compact") await userEvent.setup().click(summary.querySelector("summary") as HTMLElement);
+    expect(within(summary).getByText("Public evidence 原文😀")).toBeTruthy();
+    expect(within(summary).getByText("Next: Read the file")).toBeTruthy();
+  });
+
+  it("keeps failed Thinking Tool execution visible even when public summary output is hidden", async () => {
+    installDesktopApi({
+      settingItems: [{ name: "Thinking output", key: "thinking_output_style", kind: "choice", description: "", value: "hidden" }],
+      initialSession: { ...baseSession, messages: [
+        { role: "user", content: "Check an empty summary" },
+        { role: "assistant", content: null, tool_calls: [{ id: "empty-think", function: { name: "deep_think", arguments: '{"thought":""}' } }] },
+        { role: "tool", tool_call_id: "empty-think", content: JSON.stringify({ success: false, output: "", error: "No reasoning was supplied." }) },
+      ] },
+    });
+    render(<App />);
+    const error = await screen.findByText("No reasoning was supplied.");
+    expect(error.closest(".thinking-tool-summary")?.classList.contains("error")).toBe(true);
+    expect(document.querySelector(".reasoning-block")).toBeNull();
   });
 
   it("separates API connection activity from tools and completes a task list without a stuck spinner", async () => {
@@ -3946,6 +5197,24 @@ describe("desktop GUI interactions", () => {
     expect(await screen.findByText("Cache inspection complete")).toBeTruthy();
   });
 
+  it.each(['queued','paused'].flatMap(state=>[true,false].map(aio=>({state,aio}))))('requires an explicit continuation for a cold $state AiO wrapper ($aio)',async({state,aio})=>{
+    const {request,releasePrompt}=installDesktopApi({gatePrompt:true,initialSession:{...baseSession,
+      messages:[{role:'user',content:'Original saved task'}],
+      metadata:{...(aio?{assistant_id:'aio'}:{}),prompt_run:{run_id:'saved-wrapper',state}},
+    }});
+    render(<App/>);
+    await screen.findByText('Original saved task');
+    expect(request.mock.calls.some(([action])=>action==='runPrompt'||action==='resumePrompt')).toBe(false);
+    if(!aio){expect(screen.queryByRole('button',{name:'继续任务'})).toBeNull();return;}
+    const resume=await screen.findByRole('button',{name:'继续任务'});
+    await userEvent.setup().click(resume);
+    await waitFor(()=>expect(request).toHaveBeenCalledWith('resumePrompt',expect.objectContaining({sessionId:baseSession.id,assistantId:'aio'})));
+    const call=request.mock.calls.find(([action])=>action==='resumePrompt');
+    expect(call?.[1]).not.toHaveProperty('prompt');
+    expect(request.mock.calls.some(([action])=>action==='runPrompt')).toBe(false);
+    releasePrompt();await screen.findByText('Cache inspection complete');
+  });
+
   it("translates the experimental badge in the Chinese interface", async () => {
     installDesktopApi({
       settingItems: [{
@@ -3999,6 +5268,30 @@ describe("desktop GUI interactions", () => {
     await waitFor(() => expect(screen.queryByText("通用设置")).toBeNull());
     expect(screen.getByRole("button", { name: "对话" })).toBeTruthy();
   });
+
+  it("shows an image catalog failure once and retries only on an explicit action", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let attempts = 0;
+    request.mockImplementation(async (action, payload) => {
+      if (action !== "refreshImageModelSources") return original(action, payload);
+      attempts += 1;
+      if (attempts === 1) throw new Error("Image catalog offline");
+      return await new Promise<never>(() => {});
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "生图模型" }));
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Image catalog offline");
+    expect(attempts).toBe(1);
+    fireEvent.resize(window);
+    expect(attempts).toBe(1);
+    await user.click(screen.getByRole("button", { name: "刷新目录" }));
+    await waitFor(() => expect(attempts).toBe(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("正在加载生图模型…")).toBeTruthy();
+  });
   it("opens working mode from the composer and keeps the menu outside the clipped app", async () => {
     const { request } = installDesktopApi();
     const user = userEvent.setup();
@@ -4013,6 +5306,26 @@ describe("desktop GUI interactions", () => {
     expect(document.querySelector(".mode-menu")).toBeNull();
     expect(document.activeElement).toBe(trigger);
     expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it.each([
+    ['.model-trigger', '.model-picker'],
+    ['button[aria-label="切换主题"]', '.theme-menu'],
+    ['button[aria-label="命令面板"]', '.command-palette'],
+    ['.session-more', '.session-menu'],
+  ])("keeps %s open while Escape belongs to composition", async (triggerSelector, menuSelector) => {
+    installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "选择工作模式" });
+    await user.click(document.querySelector(triggerSelector) as HTMLElement);
+    await waitFor(() => expect(document.querySelector(menuSelector)).toBeTruthy());
+    fireEvent.keyDown(document.querySelector(menuSelector)!, { key: "Escape", isComposing: true });
+    expect(document.querySelector(menuSelector)).toBeTruthy();
+    fireEvent.keyDown(document.querySelector(menuSelector)!, { key: "Escape", keyCode: 229 });
+    expect(document.querySelector(menuSelector)).toBeTruthy();
+    fireEvent.keyDown(document.querySelector(menuSelector)!, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(menuSelector)).toBeNull());
   });
 
   it("filters stored conversation content immediately from the chat header and persists the chosen display", async () => {
@@ -4068,4 +5381,102 @@ describe("desktop GUI interactions", () => {
     expect(screen.getByText("README.md")).toBeTruthy();
   });
 
+});
+
+  it("clears a SubAgent snapshot when switching to another workspace", async () => {
+    const options: Parameters<typeof installDesktopApi>[0] = {};
+    const { request, api } = installDesktopApi(options);
+    const original = request.getMockImplementation()!;
+    let otherWorkspace = false;
+    let releaseSnapshot!: (value: unknown) => void;
+    const pending = new Promise<unknown>(resolve => { releaseSnapshot = resolve; });
+    request.mockImplementation(async (action, payload) => action === "getSubagents" && otherWorkspace ? await pending as never : original(action, payload));
+    api.selectWorkspace.mockImplementation(async () => {
+      otherWorkspace = true;
+      options.initialState = { ...desktopState, workspace: { ...desktopState.workspace, project_root: "C:/other", project_name: "other" } };
+      return "C:/other";
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    await user.click(screen.getByRole("button", { name: "SubAgents" }));
+    expect(await screen.findByText("Validate the selected files.")).toBeTruthy();
+    try {
+      await user.click(screen.getByRole("button", { name: "添加工作区" }));
+      await waitFor(() => expect(document.querySelector(".project-group.active .project-row span")?.textContent).toBe("other"));
+      expect(screen.queryByText("Validate the selected files.")).toBeNull();
+      expect(screen.queryByText("Review Model")).toBeNull();
+      expect(within(document.querySelector(".subagent-overview") as HTMLElement).getAllByText("—")).toHaveLength(4);
+      await waitFor(() => expect(request.mock.calls.filter(call => call[0] === "getSubagents")).toHaveLength(2));
+      expect(request.mock.calls.filter(call => call[0] === "getSubagents").map(([, payload]) => payload)).toEqual([
+        { projectRoot: "C:/workspace" }, { projectRoot: "C:/other" },
+      ]);
+    } finally {
+      releaseSnapshot({ type: "subagents", subagents: { available: true, agents: [], runs: [] } });
+    }
+  });
+
+describe("Markdown Run workspace picker transitions", () => {
+  it.each([
+    [undefined, false], ["aio", false], [undefined, true], ["aio", true],
+  ] as const)("keeps a held or uncertain submission after actual picker Cancel: owner=%s uncertain=%s", async (assistantId, uncertain) => {
+    const stored = { ...baseSession, metadata: { workspace_path: "C:/workspace" },
+      messages: [{ role: "assistant", content: "```powershell\nWrite-Output once\n```" }] };
+    const { api, request, emitDesktopEvent } = installDesktopApi({ initialSession: stored });
+    const originalRequest = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => action === "getSession" ? {
+      type: "session", sessions: desktopState.sessions, session: { ...stored, name: payload.assistantId ? "AiO picker owner" : stored.name,
+        metadata: { workspace_path: "C:/workspace", ...(payload.assistantId ? { assistant_id: "aio" } : {}) } },
+    } as never : originalRequest(action, payload));
+    const originalWorkbench = api.workbench.getMockImplementation()!;
+    let finish!: (value: Record<string, unknown>) => void;
+    api.workbench.mockImplementation(async (operation, payload) => {
+      if (operation === "terminal-run-block") {
+        if (uncertain) throw new Error("picker submission uncertain");
+        return await new Promise<Record<string, unknown>>(resolve => { finish = resolve; });
+      }
+      if (operation === "terminals") return { terminals: [] };
+      if (operation === "actions") return { actions: [] };
+      if (operation === "goal") return { goal: null };
+      if (operation === "notifications") return { notifications: [], muted: false, supported: false };
+      return originalWorkbench(operation, payload);
+    });
+    let cancel!: (value: null) => void;
+    api.selectWorkspace.mockImplementationOnce(() => new Promise<null>(resolve => { cancel = resolve; }));
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    if (assistantId) {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO picker owner"));
+    }
+    const button = await screen.findByRole("button", { name: "运行命令" }) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    const submissions = () => api.workbench.mock.calls.filter(([operation]) => operation === "terminal-run-block");
+    await waitFor(() => expect(submissions()).toHaveLength(1));
+    if (uncertain) await waitFor(() => expect(document.querySelector(".answer-code-error")?.textContent).toContain("picker submission uncertain"));
+    else await waitFor(() => expect(finish).toBeTypeOf("function"));
+    const captured = submissions()[0][1];
+    expect(captured).toMatchObject({ projectRoot: "C:/workspace", sessionId: baseSession.id, ...(assistantId ? { assistantId } : {}) });
+    fireEvent.click(screen.getByRole("button", { name: "添加工作区" }));
+    await screen.findByText("正在切换会话");
+    expect((screen.getByRole("button", { name: "运行命令" }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => cancel(null));
+    await waitFor(() => expect(screen.queryByText("正在切换会话")).toBeNull());
+    const returned = screen.getByRole("button", { name: "运行命令" }) as HTMLButtonElement;
+    expect(returned.disabled).toBe(true);
+    expect(returned).toBe(button);
+    fireEvent.click(returned);
+    expect(submissions()).toHaveLength(1);
+    if (uncertain) expect(document.querySelector(".answer-code-error")?.textContent).toContain("picker submission uncertain");
+    else {
+      await act(async () => finish({ ...captured, status: "submitted", reused: false, terminal: { id: "picker-command", requestId: captured.requestId, language: captured.language,
+        projectRoot: "C:/workspace", sessionId: baseSession.id, ...(assistantId ? { assistantId } : {}), cwd: "C:/workspace",
+        shell: "powershell", pid: 123, state: "running", createdAt: "test", logPath: "test.log" } }));
+      await screen.findByText("已提交到用户终端");
+      expect(returned.disabled).toBe(false);
+    }
+    expect(submissions()).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt" || action === "stopPrompt")).toBe(false);
+  });
 });

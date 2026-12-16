@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -11,6 +11,25 @@ pub mod command;
 pub mod desktop;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileWriteState {
+    pub bytes: Vec<u8>,
+    pub permissions: fs::Permissions,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileWritePlan {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub before: Option<FileWriteState>,
+    pub after: FileWriteState,
+}
+
+pub trait FileWriteObserver {
+    /// Persist the write-ahead record and invoke the one-shot publication under its commit gate.
+    fn publish(&self, plan: &FileWritePlan, publish: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolResult {
@@ -123,13 +142,32 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub fn execute(name: &str, args: &Value, root: &Path, backups: &Path) -> ToolResult {
-    match execute_checked(name, args, root, backups) {
+    match execute_checked(name, args, root, backups, None) {
         Ok(result) => result,
         Err(error) => ToolResult::fail(error),
     }
 }
 
-fn execute_checked(name: &str, args: &Value, root: &Path, backups: &Path) -> Result<ToolResult> {
+pub fn execute_with_observer(
+    name: &str,
+    args: &Value,
+    root: &Path,
+    backups: &Path,
+    observer: &dyn FileWriteObserver,
+) -> ToolResult {
+    match execute_checked(name, args, root, backups, Some(observer)) {
+        Ok(result) => result,
+        Err(error) => ToolResult::fail(error),
+    }
+}
+
+fn execute_checked(
+    name: &str,
+    args: &Value,
+    root: &Path,
+    backups: &Path,
+    observer: Option<&dyn FileWriteObserver>,
+) -> Result<ToolResult> {
     if !args.is_object() {
         return Err("Tool arguments must be an object.".into());
     }
@@ -201,6 +239,8 @@ fn execute_checked(name: &str, args: &Value, root: &Path, backups: &Path) -> Res
                 text(args, "content")?,
                 args["overwrite"].as_bool().unwrap_or(false),
                 backups,
+                None,
+                observer,
             )?;
             Ok(ToolResult::ok(
                 format!("Created file: {}", path.display()),
@@ -232,7 +272,15 @@ fn execute_checked(name: &str, args: &Value, root: &Path, backups: &Path) -> Res
                 Ok(ToolResult::ok(selected, json!({"path":path})))
             }
             "create" => {
-                save(root, &path, text(args, "file_text")?, false, backups)?;
+                save(
+                    root,
+                    &path,
+                    text(args, "file_text")?,
+                    false,
+                    backups,
+                    None,
+                    observer,
+                )?;
                 Ok(ToolResult::ok(
                     format!("Created file: {}", path.display()),
                     json!({"path":path,"modified":true}),
@@ -248,7 +296,15 @@ fn execute_checked(name: &str, args: &Value, root: &Path, backups: &Path) -> Res
                     );
                 }
                 let after = before.replacen(old, text(args, "new_str")?, 1);
-                save(root, &path, &after, true, backups)?;
+                save(
+                    root,
+                    &path,
+                    &after,
+                    true,
+                    backups,
+                    Some(before.as_bytes()),
+                    observer,
+                )?;
                 Ok(ToolResult::ok(
                     format!("Updated file: {}", path.display()),
                     json!({"path":path,"modified":true}),
@@ -293,7 +349,15 @@ fn execute_checked(name: &str, args: &Value, root: &Path, backups: &Path) -> Res
                     ending,
                     &before[offset..]
                 );
-                save(root, &path, &after, true, backups)?;
+                save(
+                    root,
+                    &path,
+                    &after,
+                    true,
+                    backups,
+                    Some(before.as_bytes()),
+                    observer,
+                )?;
                 Ok(ToolResult::ok(
                     format!("Inserted text: {}", path.display()),
                     json!({"path":path,"modified":true}),
@@ -305,42 +369,117 @@ fn execute_checked(name: &str, args: &Value, root: &Path, backups: &Path) -> Res
     }
 }
 
-fn save(root: &Path, path: &Path, content: &str, overwrite: bool, backups: &Path) -> Result<()> {
+fn read_file_state(path: &Path) -> Result<Option<FileWriteState>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(FileWriteState {
+        bytes,
+        permissions: file.metadata()?.permissions(),
+    }))
+}
+
+fn save(
+    root: &Path,
+    path: &Path,
+    content: &str,
+    overwrite: bool,
+    backups: &Path,
+    expected_before: Option<&[u8]>,
+    observer: Option<&dyn FileWriteObserver>,
+) -> Result<()> {
+    let root = root.canonicalize()?;
     let path = workspace_path(
-        root,
+        &root,
         path.to_str().ok_or("Workspace path must be Unicode.")?,
     )?;
     let parent = path.parent().ok_or("File path has no parent.")?;
     fs::create_dir_all(parent)?;
-    if path.exists() {
-        if !overwrite {
-            return Err("File already exists; explicit overwrite is required.".into());
-        }
-        fs::create_dir_all(backups)?;
-        let mut backup = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(backups.join(format!("{}.before", uuid::Uuid::new_v4().simple())))?;
-        io::copy(&mut fs::File::open(&path)?, &mut backup)?;
-        backup.sync_all()?;
+    let before = read_file_state(&path)?;
+    if before.is_some() && !overwrite {
+        return Err("File already exists; explicit overwrite is required.".into());
+    }
+    if expected_before
+        .is_some_and(|expected| before.as_ref().is_none_or(|state| state.bytes != expected))
+    {
+        return Err("File changed after the editor read its original text.".into());
     }
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    if path.exists() {
+    staged.write_all(content.as_bytes())?;
+    if let Some(before) = &before {
         staged
             .as_file()
-            .set_permissions(path.metadata()?.permissions())?;
+            .set_permissions(before.permissions.clone())?;
     }
-    staged.write_all(content.as_bytes())?;
     staged.as_file().sync_all()?;
-    if overwrite {
-        staged.persist(path).map_err(|error| error.error)?;
+    let plan = FileWritePlan {
+        root,
+        path,
+        before,
+        after: FileWriteState {
+            bytes: fs::read(staged.path())?,
+            permissions: staged.as_file().metadata()?.permissions(),
+        },
+    };
+    let mut staged = Some(staged);
+    let mut attempted = false;
+    let mut repeated = false;
+    let mut published = false;
+    let mut publish = || -> Result<()> {
+        if attempted {
+            repeated = true;
+            return Err("File publication can only be attempted once.".into());
+        }
+        attempted = true;
+        if workspace_path(
+            &plan.root,
+            plan.path
+                .to_str()
+                .ok_or("Workspace path must be Unicode.")?,
+        )? != plan.path
+            || read_file_state(&plan.path)? != plan.before
+        {
+            return Err("File or its permissions changed before publication.".into());
+        }
+        if let Some(before) = &plan.before {
+            fs::create_dir_all(backups)?;
+            let mut backup = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(backups.join(format!("{}.before", uuid::Uuid::new_v4().simple())))?;
+            backup.write_all(&before.bytes)?;
+            backup.sync_all()?;
+        }
+        let staged = staged
+            .take()
+            .ok_or("File publication was already consumed.")?;
+        if plan.before.is_some() {
+            staged.persist(&plan.path).map_err(|error| error.error)?;
+        } else {
+            staged
+                .persist_noclobber(&plan.path)
+                .map_err(|error| error.error)?;
+        }
+        published = true;
+        Ok(())
+    };
+    if let Some(observer) = observer {
+        observer.publish(&plan, &mut publish)?;
     } else {
-        staged
-            .persist_noclobber(path)
-            .map_err(|error| error.error)?;
+        publish()?;
+    }
+    if !published || repeated {
+        return Err("File observer did not complete exactly one publication.".into());
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod file_write_tests;
 
 #[cfg(test)]
 mod tests {

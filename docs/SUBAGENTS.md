@@ -1,6 +1,15 @@
 # Managed SubAgents
 
-This guide documents Reverie's managed SubAgent runtime.
+
+## Rust 3.0 source boundary
+
+The native lifecycle lives in [subagents.rs](../ReverieCli-rs/crates/core/src/subagents.rs) and its [tool schema](../ReverieCli-rs/crates/core/src/subagents/tool.rs). It defines roster/model selection, scoped assignments, status, cooperative cancellation and selective memory. Parents are available in `reverie`/`aio`; children do not own desktop control or nested delegation. `getSubagents` and `getSubagentRunLog` are registered native SDK actions.
+
+This is source evidence, not a new live-model or final-package verification. The native terminal's [dispatch](../ReverieCli-rs/crates/cli/src/terminal/mod.rs) does not expose the old standalone `/subagent` roster command. Use the model tool or supported host surface; do not copy the historical command table into a Rust acceptance claim. Full shared-slot, plugin-agent, recovery and model behavior remain tracked in [the Rust contracts](../tasks/rust-3.0/README.md).
+
+## Python 2.5.5 historical reference
+
+The following historical section documents the Python managed SubAgent runtime.
 
 ## Scope
 

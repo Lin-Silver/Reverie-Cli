@@ -1,0 +1,40 @@
+{
+  "type": "function",
+  "function": {
+    "name": "render_view",
+    "description": "Register an HTML artifact you have already written inside the workspace as an interactive view shown to the user. Complete an interactive answer by calling this in the same turn as create_file; a file path alone does not display the view in the conversation. Provide the workspace path to the .html/.htm file, a short title, and a one-line summary. The view's bytes are stored and displayed by the host; your tool result and the conversation keep only a short reference, so do NOT paste the HTML into chat and do not claim the HTML was free. To update a view in place, pass replaces_view_id with the id returned by an earlier render_view call. Use responsive, keyboard-accessible controls and useful empty/error text. Use ui/initialize then ui/notifications/initialized; apply hostContext.theme, locale and styles.variables and listen for ui/notifications/host-context-changed. Respect prefers-reduced-motion and hostContext.reverie.reducedMotion. Persist private UI state with reverie/view-state so it survives lazy unloading. The display modes are inline, fullscreen and pip; card/carousel are HTML layouts, not display modes. All assets must be self-contained and offline. localStorage and sessionStorage are unavailable in the opaque-origin sandbox; use the Offline host integration example from Interactive Views for host theme and private state, with your actual controls wired to restore/save.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "artifact_path": {
+          "type": "string",
+          "description": "Workspace-relative (or in-workspace absolute) path to the .html/.htm artifact to display. Must already exist inside the current workspace."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short human-readable title for the view."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One-line summary of what the view shows. This is the only description kept in the conversation history."
+        },
+        "replaces_view_id": {
+          "type": "string",
+          "description": "Optional id of an existing view in this session to revise. A new revision is stored and shown in place of the old one."
+        },
+        "callable_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional allow-list of tool names this view is permitted to request at runtime through the host (the component's allowed scope). Omit it (the default) and the view can call nothing. Listing a tool only lets such a request be considered: every call the view makes still passes the same approval and permission checks as your own tool calls, and the list is intersected with what is already allowed -- it can only narrow access, never grant a new capability."
+        }
+      },
+      "required": [
+        "artifact_path",
+        "title",
+        "summary"
+      ]
+    }
+  }
+}

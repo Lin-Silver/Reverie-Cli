@@ -140,7 +140,7 @@ interface CoreRequestMap {
   aioTaskState: {payload:{assistantId:'aio';taskId:string;state:string;revision:number;result?:Record<string,unknown>};response:Envelope<'aio.task-state',{revision:number}>};
   aioMemory: {payload:{assistantId:'aio';memoryId?:string;content?:string};response:Envelope<'aio.memory',{memories:Record<string,unknown>[]}>};
   steerPrompt: { payload: { sessionId: string; projectRoot?: string; prompt: string; attachments?: ComposerAttachment[] }; response: Envelope<"run.control", { state: string; run_id: string; message_id?: string }> };
-  stopPrompt: { payload: { sessionId: string; projectRoot?: string; runId?: string }; response: Envelope<"run.control", { state: string; run_id: string }> };
+  stopPrompt: { payload: { sessionId: string; projectRoot?: string; runId?: string; retainForResume?: boolean }; response: Envelope<"run.control", { state: string; run_id: string }> };
   pausePrompt: { payload: { sessionId: string; projectRoot?: string }; response: Envelope<"run.control", { state: string; run_id: string }> };
   continuePrompt: { payload: { sessionId: string; projectRoot?: string }; response: Envelope<"run.control", { state: string; run_id: string }> };
   listTools: { payload: { mode: string }; response: Envelope<"tools", { mode: string; tools: ToolRecord[] }> };

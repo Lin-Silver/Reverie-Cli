@@ -101,14 +101,22 @@ pub struct RunControl {
     approval_ready: tokio::sync::Notify,
     questions: Mutex<HashMap<String, Waiter>>,
     shutdown_question: AtomicBool,
+    pause_for_resume: AtomicBool,
 }
 
 impl RunControl {
     fn request_cancel(&self) -> Result<()> {
+        self.request_cancel_with_resume(false)
+    }
+
+    fn request_cancel_with_resume(&self, retain: bool) -> Result<()> {
         let _commit = lock(&self.commit_gate)?;
-        self.shutdown_question.store(false, Ordering::SeqCst);
-        self.output.cancel(&self.cancel)?;
-        self.pause_changed.notify_one();
+        if !self.cancel.is_cancelled() {
+            self.shutdown_question.store(false, Ordering::SeqCst);
+            self.pause_for_resume.store(retain, Ordering::SeqCst);
+            self.output.cancel(&self.cancel)?;
+            self.pause_changed.notify_one();
+        }
         Ok(())
     }
 
@@ -686,7 +694,10 @@ impl KernelHost {
             })
             .map(|(id, control)| (id.clone(), control.clone()));
         let (id, control) = selected.ok_or("The selected run is no longer active.")?;
-        control.request_cancel()?;
+        // Desktop's ordinary Pause closes the active request but preserves a
+        // resumable interrupted turn. Explicit stop and AiO keep their contract.
+        let retain = !assistant && payload["retainForResume"] == true;
+        control.request_cancel_with_resume(retain)?;
         control.output.drain()?;
         Ok((
             "run.control",
@@ -1002,6 +1013,7 @@ impl KernelHost {
                 approvals: Mutex::new(HashMap::new()),
                 questions: Mutex::new(HashMap::new()),
                 shutdown_question: Default::default(),
+                pause_for_resume: Default::default(),
             });
             {
                 let mut active = lock(&self.active)?;
@@ -1599,6 +1611,7 @@ impl KernelHost {
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             shutdown_question: Default::default(),
+            pause_for_resume: Default::default(),
         });
         active.insert(run.id.clone(), control.clone());
         Ok(PendingRun { run, control })
@@ -1659,7 +1672,9 @@ impl KernelHost {
         }
         let state = if execution.is_ok() {
             "completed"
-        } else if control.shutdown_question.load(Ordering::SeqCst) {
+        } else if control.shutdown_question.load(Ordering::SeqCst)
+            || control.pause_for_resume.load(Ordering::SeqCst)
+        {
             "interrupted"
         } else if control.cancel.is_cancelled() {
             "cancelled"

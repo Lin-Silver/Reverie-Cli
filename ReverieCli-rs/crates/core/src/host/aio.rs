@@ -306,6 +306,7 @@ impl KernelHost {
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             shutdown_question: Default::default(),
+            pause_for_resume: Default::default(),
         });
         let revision = state["native_revision"]
             .as_u64()
@@ -568,6 +569,7 @@ mod tests {
                 approvals: Mutex::new(HashMap::new()),
                 questions: Mutex::new(HashMap::new()),
                 shutdown_question: Default::default(),
+                pause_for_resume: Default::default(),
             });
             lock(&host.active)
                 .unwrap()

@@ -1,5 +1,6 @@
 import { UserQuestionPanel, type UserInputRequest, type UserQuestionDraft } from "./UserQuestionPanel";
 import { FloatingMenu } from "./FloatingMenu";
+import { ComposerAction } from "./ComposerAction";
 import { AiOPanel } from './AiOPanel';
 import { VirtualSessionList } from './VirtualSessionList';
 import { ApiKeyEnvironmentField } from "./ApiKeyEnvironmentField";
@@ -234,7 +235,7 @@ import type { ApprovalDecision } from "./core-protocol";
 import type { GitWorkspaceStatus } from "../electron/git-workspace";
 
 type Toast = { id: number; kind: "success" | "error" | "info"; message: string };
-type ConversationRuntime = { live: LiveTurn | null; running: boolean; approval: Record<string, unknown> | null; question?: UserInputRequest | null; hostOwned?: boolean; runId?: string; nativeHistoryBoundaryReceived?: boolean; operation?: "prompt" | "compaction"; controlStatus?: string; usage?: ContextUsage | null };
+type ConversationRuntime = { live: LiveTurn | null; running: boolean; approval: Record<string, unknown> | null; question?: UserInputRequest | null; hostOwned?: boolean; runId?: string; nativeHistoryBoundaryReceived?: boolean; operation?: "prompt" | "compaction"; stopRequested?: boolean; controlStatus?: string; usage?: ContextUsage | null };
 
 
 const REVERIE_MARK_URL = new URL("reverie-mark.png", document.baseURI).href;
@@ -1693,7 +1694,7 @@ function taskListEntries(value: unknown): TaskListEntry[] {
   });
 }
 
-function TaskBar({ tasks, running, resumable, resume }: { tasks: TaskListEntry[]; running: boolean; resumable: boolean; resume: () => void }) {
+function TaskBar({ tasks, running, resumable }: { tasks: TaskListEntry[]; running: boolean; resumable: boolean }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   if (!tasks.length && !resumable) return null;
@@ -1709,7 +1710,6 @@ function TaskBar({ tasks, running, resumable, resume }: { tasks: TaskListEntry[]
         <span>{summary}</span>
         {tasks.length > 0 && <small>{tasks.filter(task => task.state === "COMPLETED").length}/{tasks.length}</small>}
       </button>
-      {resumable && <button type="button" className="task-bar-resume" onClick={resume} disabled={running}><RotateCcw size={13} />{t("继续任务")}</button>}
     </div>
     {expanded && <div className="task-bar-list" role="list" aria-label={t("任务列表")}>
       {tasks.length ? tasks.map((task) => <div key={task.id} className={`task-bar-task ${task.state.toLowerCase()}`} role="listitem" style={{ paddingLeft: `${10 + Math.min(8, Math.max(0, task.indent)) * 14}px` }}>
@@ -1839,8 +1839,9 @@ function Composer({
     const next = value.slice(0, token.start) + option.value + value.slice(token.end);
     setValue(next); setDismissed(""); focusAt(token.start + option.value.length);
   };
+  const stopping = running && Boolean(controls?.status.includes(t("正在停止，等待当前操作结束")));
   const [forceAvailable, setForceAvailable] = useState(false);
-  useEffect(() => { setForceAvailable(false); if (!running || !controls?.status.includes(t("正在停止，等待当前操作结束"))) return; const timer = window.setTimeout(() => setForceAvailable(true), 15000); return () => window.clearTimeout(timer); }, [running, controls?.status, t]);
+  useEffect(() => { setForceAvailable(false); if (!stopping) return; const timer = window.setTimeout(() => setForceAvailable(true), 15000); return () => window.clearTimeout(timer); }, [stopping]);
   useEffect(() => setSelected(0), [mentionItems]);
   const dragDepth = useRef(0);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -1849,6 +1850,7 @@ function Composer({
 
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (event.key === "Enter" && stopping) { event.preventDefault(); return; }
     if (event.key === "Enter" && event.ctrlKey && event.altKey && running) { event.preventDefault(); controls?.steer(); return; }
     if (skillBusy) { if (event.key === "Enter") event.preventDefault(); return; }
     if (menuOpen) {
@@ -1902,7 +1904,7 @@ function Composer({
   return (
     <div className="composer-shell">
       <GoalSummary />
-      <TaskBar tasks={tasks} running={running} resumable={resumable && !disabled} resume={resume} />
+      <TaskBar tasks={tasks} running={running} resumable={resumable && !disabled} />
       <QueueStrip />
       {menuOpen && <ComposerSuggestions anchor={anchor} id={menuId} title={t(mentionMode ? "引用工作区文件" : token?.kind === "skill" ? "选择必须使用的 Skill" : "指令与 Skills")} hint={t(mentionMode ? "输入文件名筛选，选择后加入附件" : token?.kind === "skill" ? "固定后每轮必须使用，直到取消固定" : "选择指令填入输入框，或固定一个 Skill")} options={options} selected={selected} loading={loading} error={mentionMode ? controls?.mentionError : undefined} choose={option => void chooseCompletion(option)} select={setSelected} close={closeMenu} />}
       <div ref={anchor} className={`composer ${draggingFiles ? "dragging-files" : ""}`} onDragEnter={dragEnter} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}>
@@ -1973,8 +1975,10 @@ function Composer({
 
             </button>}
             <ContextRing usage={contextUsage} />
-            {running && <button type="button" className="stop-button" onClick={cancel}><Square size={12} fill="currentColor" /> {t("停止")}</button>}
-            <button type="button" className="send-button" aria-label={running ? t(controls?.behavior === "steer" ? "补充当前任务" : "排队下一轮") : t("发送")} onClick={send} disabled={disabled || skillBusy || controls?.streamSettingBusy || (!value.trim() && !attachments.length) || attachments.some(item => item.status && item.status !== "ready")}><Send size={16} /></button>
+            <ComposerAction running={running} stopping={stopping} resumable={resumable}
+              canSend={Boolean(value.trim() || attachments.length) && !attachments.some(item => item.status && item.status !== "ready")}
+              disabled={disabled || skillBusy || Boolean(controls?.streamSettingBusy)} send={send} pause={cancel} resume={resume}
+              labels={{send:t("发送"),pause:t("停止"),stopping:t("正在停止"),resume:t("继续任务")}} />
           </div>
         </div>
       </div>
@@ -5245,6 +5249,7 @@ export default function App() {
   const sessionCache = useRef(new SessionCache());
   const conversationViews = useRef(new Map<string, Pick<DesktopState,"models"|"workspace"|"settings">>());
   const configurationRequestSequence = useRef(0);
+  const pendingModelWrites = useRef(new Set<string>());
 
   // Feeding the cache from the rendered session covers every path that can
   // produce one -- open, create, prompt, compact, fork, rewind -- so no call
@@ -6178,6 +6183,10 @@ export default function App() {
     const runAssistantId = queuedOwner ? queuedOwner.assistantId : assistantId;
     const startsInView = ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===ownerKey(runRoot,runSessionId,runAssistantId);
     if (!activeState || streamSettingPending.current || (resume && !session)) return false;
+    if (pendingModelWrites.current.has(ownerKey(runRoot,runSessionId,runAssistantId))) {
+      if (startsInView) setComposerError(t("model.savingPending"));
+      return false;
+    }
     // A cached transcript is usable while its read reconciles. Once a turn
     // starts, an older read must not clear that turn's live output.
     if (startsInView) sessionRequestSequence.current += 1;
@@ -6194,6 +6203,13 @@ export default function App() {
       let activeSession = queuedOwner ? {id:queuedOwner.sessionId} as SessionState : session;
       if (!activeSession && !resume) {
         const created = await window.reverie.request("createSession", {projectRoot:runRoot});
+        if (runtime.stopRequested) {
+          if (ownsView()) { setRunning(false); setControlStatus(""); setLiveTurn(null); }
+          runtime.running = false;
+          runtimeViews.current.delete(runtimeKey);
+          setSessionStates(current => ({ ...current, [runtimeKey]: "" }));
+          return false;
+        }
         activeSession = created.session;
         runtimeViews.current.delete(runtimeKey);
         runtimeKey = ownerKey(runRoot, activeSession.id,runAssistantId);
@@ -6215,7 +6231,7 @@ export default function App() {
         ...(runType === "review" ? { runType } : {}),
       });
       const result = response.result;
-      const stopped = result.state ? result.state === "cancelled" : isStoppedPrompt(result.error);
+      const stopped = result.state ? result.state === "cancelled" || (result.state === "interrupted" && runtime.stopRequested) : isStoppedPrompt(result.error);
       const outputText = result.output_text === result.error ? "" : result.output_text;
       const assistantText = (streamed: string) => outputText || (result.error && streamed.endsWith(result.error) ? streamed.slice(0, -result.error.length).trimEnd() : streamed);
       onResult?.(result.output_text || "");
@@ -6427,16 +6443,20 @@ export default function App() {
   }, [queue, queuePaused, running, sessionBusy, streamSettingBusy, runPromptText]);
 
   const cancelPrompt = useCallback(async () => {
-    if (!session || !running) return;
-    const runtimeKey = ownerKey(projectRoot, session.id, assistantId);
+    if (!running) return;
+    const runtimeKey = ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId);
     const runtime = runtimeViews.current.get(runtimeKey);
+    if (runtime?.stopRequested || (!session && !runtime)) return;
+    if (runtime) runtime.stopRequested = true;
     authorizedQueues.current.delete(runtimeKey);
     setQueuePaused(true);
     setControlStatus(t("正在停止，等待当前操作结束"));
     setApproval(null);
+    if (!session) return;
     try {
-      await window.reverie.request("stopPrompt", { projectRoot, sessionId: session.id, ...(runtime?.runId ? { runId: runtime.runId } : {}), ...(assistantId==='aio'?{assistantId:'aio' as const}:{}) });
+      await window.reverie.request("stopPrompt", { projectRoot, sessionId: session.id, ...(runtime?.runId ? { runId: runtime.runId } : {}), ...(assistantId==='aio'?{assistantId:'aio' as const}:runtime?.operation === "prompt"?{retainForResume:true}:{}) });
     } catch (error) {
+      if (runtime) runtime.stopRequested = false;
       if (ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === runtimeKey && runtimeViews.current.get(runtimeKey) === runtime) {
         if (runtime?.running) {
           setControlStatus(runtime.controlStatus ?? "");
@@ -6445,7 +6465,7 @@ export default function App() {
         setComposerError(error instanceof Error ? error.message : String(error));
       }
     }
-  }, [projectRoot, running, session, t]);
+  }, [projectRoot, running, session, t, assistantId]);
 
   const renameSession = useCallback(async (name: string) => {
     if (!renameSessionTarget || running || sessionBusy) return;
@@ -6886,7 +6906,14 @@ export default function App() {
       return;
     }
     const owner=ownerKey(projectRoot,session?.id || NEW_SESSION_DRAFT_ID,assistantId);
+    if (pendingModelWrites.current.has(owner)) {
+      toast(t("model.savingPending"), "info");
+      return;
+    }
+    pendingModelWrites.current.add(owner);
     const sequence=++configurationRequestSequence.current;
+    setModelPickerOpen(false);
+    toast(t("model.saving", { name: model.display_name }), "info");
     try {
       const capability = modelReasoningForPicker(source, model);
       const reasoning = selectedReasoning ?? (
@@ -6900,10 +6927,13 @@ export default function App() {
       setSession(current=>current?{...current,config_error:''}:current);
       setComposerError('');
       setState((current) => applyModelSelection(current, response));
-      setModelPickerOpen(false);
       toast(t("model.switched", { name: model.display_name }), "success");
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [customProviderById, selectCustomProviderModel, t, toast,projectRoot,session?.id,configurationSessionId]);
+    } catch (error) {
+      if (sequence === configurationRequestSequence.current && ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === owner) {
+        toast(error instanceof Error ? error.message : String(error), "error");
+      }
+    } finally { pendingModelWrites.current.delete(owner); }
+  }, [customProviderById, selectCustomProviderModel, t, toast,projectRoot,session?.id,session?.metadata.assistant_id,configurationSessionId,assistantId]);
 
   const refreshImageModels = useCallback(async () => {
     setImageModelsError("");

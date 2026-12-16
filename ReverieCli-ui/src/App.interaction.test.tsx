@@ -1726,7 +1726,8 @@ describe("desktop GUI interactions", () => {
     await user.keyboard("{ArrowRight}");
     expect(steer.getAttribute("aria-checked")).toBe("true");
     expect(document.activeElement).toBe(steer);
-    expect(screen.getByRole("button", { name: "补充当前任务" })).toBeTruthy();
+    expect(document.querySelectorAll(".composer-action")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "停止" }).getAttribute("data-action")).toBe("pause");
     fireEvent.keyDown(steer, { key: "ArrowLeft", isComposing: true });
     expect(steer.getAttribute("aria-checked")).toBe("true");
     await user.keyboard("{Enter}{ArrowLeft}");
@@ -2530,7 +2531,8 @@ describe("desktop GUI interactions", () => {
     if (behavior === "steer") await user.click(screen.getByRole("radio", { name: "补充当前任务" }));
     const text = "  后续  spacing 😀\n保留结尾  \n";
     fireEvent.change(composer, { target: { value: text } });
-    await user.click(screen.getByRole("button", { name: behavior === "steer" ? "补充当前任务" : "排队下一轮" }));
+    composer.focus();
+    await user.keyboard("{Enter}");
     await waitFor(() => expect(composer.value).toBe(""));
     if (behavior === "queue") await act(async () => releasePrompt());
     await waitFor(() => expect(request).toHaveBeenCalledWith(behavior === "steer" ? "steerPrompt" : "runPrompt", expect.objectContaining({ prompt: text })));
@@ -3068,6 +3070,29 @@ describe("desktop GUI interactions", () => {
       modelId: "thinking-model",
       reasoning: "high",
     }));
+  });
+
+  it("acknowledges a model selection before the core write and blocks sending until it settles", async () => {
+    const {request}=installDesktopApi();
+    const original=request.getMockImplementation()!;
+    let finish!:()=>void;
+    request.mockImplementation(async (action,payload) => {
+      if(action !== "selectModel") return original(action,payload);
+      return await new Promise<Awaited<ReturnType<typeof original>>>(resolve => {finish=()=>{void Promise.resolve(original(action,payload)).then(resolve)}});
+    });
+    const user=userEvent.setup();
+    render(<App/>);
+    await user.click(await screen.findByRole("button",{name:/Test Model/}));
+    const dialog=await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button",{name:/Test Model/}));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText(/正在切换至 Test Model/)).toBeTruthy();
+    const composer=screen.getByRole("textbox",{name:/Test Model/}) as HTMLTextAreaElement;
+    await user.type(composer,"Keep this draft{Enter}");
+    expect(request.mock.calls.some(([action])=>action==="runPrompt")).toBe(false);
+    await waitFor(()=>expect(composer.value).toBe("Keep this draft"));
+    await act(async ()=>finish());
+    expect(await screen.findByText(/已切换到 Test Model/)).toBeTruthy();
   });
 
   it("keeps manual model selection usable during another provider's catalog refresh", async () => {

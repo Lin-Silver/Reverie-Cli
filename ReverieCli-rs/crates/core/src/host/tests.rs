@@ -849,6 +849,7 @@ async fn kernel_pause_and_continue_control_target_the_active_run() {
         approval_ready: Default::default(),
         questions: Mutex::new(HashMap::new()),
         shutdown_question: Default::default(),
+        pause_for_resume: Default::default(),
     });
     lock(&host.active)
         .unwrap()
@@ -925,6 +926,7 @@ async fn pause_boundary_waits_until_continue_then_reports_running() {
         approval_ready: Default::default(),
         questions: Mutex::new(HashMap::new()),
         shutdown_question: Default::default(),
+        pause_for_resume: Default::default(),
     });
     assert_eq!(control.request_pause().unwrap(), ("waiting_pause", true));
 
@@ -974,6 +976,7 @@ async fn cancel_interrupts_a_paused_boundary() {
         approval_ready: Default::default(),
         questions: Mutex::new(HashMap::new()),
         shutdown_question: Default::default(),
+        pause_for_resume: Default::default(),
     });
     control.request_pause().unwrap();
 
@@ -1018,6 +1021,7 @@ async fn continue_before_the_boundary_cancels_the_pending_pause() {
         approval_ready: Default::default(),
         questions: Mutex::new(HashMap::new()),
         shutdown_question: Default::default(),
+        pause_for_resume: Default::default(),
     };
     assert_eq!(control.request_pause().unwrap(), ("waiting_pause", true));
     assert!(control.request_continue().unwrap());

@@ -268,6 +268,7 @@ impl KernelHost {
             approvals: Mutex::new(Default::default()),
             questions: Mutex::new(Default::default()),
             shutdown_question: Default::default(),
+            pause_for_resume: Default::default(),
         });
         active.insert(run.id.clone(), control.clone());
         Ok(PendingViewCall {

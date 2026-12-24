@@ -127,7 +127,11 @@ fn copy(
 
 pub(super) fn validate_upload_path(root: &Path, path: &str) -> Result<()> {
     let folder = path.ends_with('/');
-    let input = if folder { &path[..path.len() - 1] } else { path };
+    let input = if folder {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
     let (parent, name) = destination(root, input)?;
     if folder {
         parent.open_dir_nofollow(&name)?;

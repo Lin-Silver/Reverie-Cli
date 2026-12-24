@@ -13,7 +13,7 @@
 | Python 兼容 | 原命令、配置和构建长文进入 [legacy](legacy/README.md)，保留独有 API 示例及复现边界 |
 | 主题合并 | 旧 Controller 并入 [Computer Use](COMPUTER_USE.md#legacy-controller)，Writer 质量并入 [Writer](writer_mode.md#quality-and-evaluation)，AiO 状态正文并入 [AiO](AIO_CONVERSATIONS.md#python-acceptance) |
 | 任务记录 | 旧 Computer Use 计划/检查点合并，旧 AiO 实施计划进入 [history](../tasks/README.md) |
-| 已退役运行摘录 | 原 51 份 `summary-*.md` 合并为 [7 个主题](../tasks/runtime-cleanup-20261211/historical-notes/README.md)，逐份保留原文、旧文件名和 SHA-256 |
+| 已退役运行摘录 | 原 51 份 `summary-*.md` 合并为本地归档 7 个主题（`tasks/runtime-cleanup-20261211/historical-notes/README.md`），逐份保留原文、旧文件名和 SHA-256 |
 | 兼容路径 | `AIO_IMPLEMENTATION_STATUS.md` 保留简短跳转；当前交接仍引用的主计划、未验证编号和专项合同保留原路径 |
 | 删除 | 实际删除 57 份被合并/替代的 Markdown；其中 51 份是退役运行摘录，6 份是重复入口或旧主题文件 |
 

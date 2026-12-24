@@ -89,7 +89,9 @@ impl Fixture {
                 stream.set_read_timeout(timeout).unwrap();
                 // The client may reject Content-Length before draining the body.
                 // A blocked fixture writer must not keep Drop's join alive.
-                stream.set_write_timeout(timeout).unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(250)))
+                    .unwrap();
                 let mut data = Vec::new();
                 let mut buffer = [0; 4096];
                 loop {
@@ -129,8 +131,16 @@ impl Fixture {
                     reply.content_type,
                     reply.body.len()
                 );
+                let write_deadline = std::time::Instant::now() + Duration::from_secs(2);
                 if stream.write_all(head.as_bytes()).is_ok() {
-                    let _ = stream.write_all(&reply.body);
+                    for chunk in reply.body.chunks(64 * 1024) {
+                        if std::time::Instant::now() >= write_deadline {
+                            break;
+                        }
+                        if stream.write_all(chunk).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });

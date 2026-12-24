@@ -381,6 +381,17 @@ pub(super) fn restore(
         return Err("Recovery restore could not verify the resulting file state.".into());
     }
     #[cfg(unix)]
-    directory.into_std_file().sync_all()?;
+    {
+        // `cap_std::fs::Dir::open_dir_nofollow` uses `O_PATH` on Linux, and `fsync`
+        // on an `O_PATH` descriptor fails with `EBADF`. Re-opening `"."` relative
+        // to the anchored directory yields a real `O_RDONLY` directory descriptor
+        // without re-traversing the path.
+        let mut sync_options = cap_std::fs::OpenOptions::new();
+        sync_options.read(true).follow(FollowSymlinks::No);
+        directory
+            .open_with(".", &sync_options)?
+            .into_std()
+            .sync_all()?;
+    }
     Ok(())
 }

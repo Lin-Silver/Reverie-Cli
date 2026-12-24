@@ -48,3 +48,69 @@ it("starts ArrowUp at the last action when the menu itself holds focus", () => {
   fireEvent.keyDown(menu, { key: "ArrowUp" });
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Last action" }));
 });
+
+
+it("preserves modified navigation keys and a child's explicitly handled key", () => {
+  const handled = vi.fn();
+  render(<><button>Trigger</button><FloatingMenu className="options" label="Options" close={() => {}}>
+    <button onKeyDown={event => { if (event.key === "Home" && !event.ctrlKey) { handled(); event.preventDefault(); } }}>First action</button>
+    <button>Last action</button>
+  </FloatingMenu></>);
+  const first = screen.getByRole("button", { name: "First action" });
+  const last = screen.getByRole("button", { name: "Last action" });
+  for (const key of ["ArrowDown", "ArrowUp", "End", "Home"]) {
+    for (const options of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      last.focus();
+      expect(fireEvent.keyDown(last, { key, ...options })).toBe(true);
+      expect(document.activeElement).toBe(last);
+    }
+  }
+  first.focus();
+  expect(fireEvent.keyDown(first, { key: "Home" })).toBe(false);
+  expect(handled).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(first);
+  // A plain, unhandled arrow still moves among the menu actions.
+  expect(fireEvent.keyDown(first, { key: "ArrowDown" })).toBe(false);
+  expect(document.activeElement).toBe(last);
+});
+
+it("does not hijack navigation on native or editable controls inside the menu", () => {
+  render(<><button>Trigger</button><FloatingMenu className="options" label="Options" close={() => {}}>
+    <button>First action</button>
+    <label>Theme<select defaultValue="light"><option value="light">Light</option><option value="dark">Dark</option></select></label>
+    <input aria-label="Query" defaultValue="text" />
+    <textarea aria-label="Notes" />
+    <div role="textbox" aria-label="Editable note" contentEditable suppressContentEditableWarning tabIndex={0}>draft</div>
+    <a href="#details">Details link</a>
+    <button>Last action</button>
+  </FloatingMenu></>);
+  for (const element of [
+    screen.getByRole("combobox", { name: "Theme" }),
+    screen.getByRole("textbox", { name: "Query" }),
+    screen.getByRole("textbox", { name: "Notes" }),
+    screen.getByRole("textbox", { name: "Editable note" }),
+    screen.getByRole("link", { name: "Details link" }),
+  ]) {
+    element.focus();
+    for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
+      expect(fireEvent.keyDown(element, { key })).toBe(true);
+      expect(document.activeElement).toBe(element);
+    }
+  }
+});
+
+it("does not override a button's handled arrow, but moves after the next unhandled arrow", () => {
+  const handled = vi.fn();
+  render(<><button>Trigger</button><FloatingMenu className="options" label="Options" close={() => {}}>
+    <button onKeyDown={event => { if (event.key === "ArrowDown") { handled(); event.preventDefault(); } }}>First action</button>
+    <button>Last action</button>
+  </FloatingMenu></>);
+  const first = screen.getByRole("button", { name: "First action" });
+  const last = screen.getByRole("button", { name: "Last action" });
+  expect(document.activeElement).toBe(first);
+  expect(fireEvent.keyDown(first, { key: "ArrowDown" })).toBe(false);
+  expect(handled).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(first);
+  expect(fireEvent.keyDown(first, { key: "ArrowUp" })).toBe(false);
+  expect(document.activeElement).toBe(last);
+});

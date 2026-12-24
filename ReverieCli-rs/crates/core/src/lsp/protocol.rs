@@ -530,6 +530,7 @@ impl Connection {
                 "workspace":{"configuration":true,"workspaceFolders":true,"applyEdit":false,"symbol":{"dynamicRegistration":false}},
                 "textDocument":{"synchronization":{"dynamicRegistration":false,"didSave":false},
                     "definition":{"dynamicRegistration":false,"linkSupport":true},
+                    "references":{"dynamicRegistration":false},
                     "documentSymbol":{"dynamicRegistration":false,"hierarchicalDocumentSymbolSupport":true},
                     "publishDiagnostics":{"relatedInformation":true,"versionSupport":true,"dataSupport":false}}}});
         let initialized = connection

@@ -35,7 +35,7 @@ struct Registered {
 struct Observation {
     id: String,
     revision: u64,
-    elements: HashMap<String, bool>,
+    elements: HashMap<String, BrowserElement>,
 }
 
 struct Tab {
@@ -55,6 +55,7 @@ enum Stage {
 
 struct Pending {
     request: BrowserRequest,
+    staged_path: Option<String>,
     sender: Option<oneshot::Sender<BrowserResult<BrowserReply>>>,
     stage: Stage,
     cancellation: Option<FailureCode>,
@@ -244,6 +245,7 @@ impl BrowserRuntime {
             request_id.clone(),
             Pending {
                 request,
+                staged_path: None,
                 sender: Some(sender),
                 stage: Stage::Prepared,
                 cancellation: None,
@@ -255,6 +257,25 @@ impl BrowserRuntime {
             request_id,
             receiver: Some(receiver),
         })
+    }
+
+    pub fn validate_action(
+        &self,
+        scope: BrowserScope,
+        profile: BrowserProfile,
+        host: BrowserHostRef,
+        action: BrowserAction,
+    ) -> BrowserResult<()> {
+        let state = self.lock()?;
+        let request = BrowserRequest {
+            protocol: BROWSER_PROTOCOL.into(),
+            request_id: "validate".into(),
+            host,
+            scope,
+            profile,
+            action,
+        };
+        validate_request(&state, &request)
     }
 
     pub(crate) fn keep_upload(
@@ -287,8 +308,13 @@ impl BrowserRuntime {
             if pending.stage != Stage::Prepared {
                 return Err(failure(FailureCode::Busy));
             }
-            let request = pending.request.clone();
-            validate_request(&state, &request)?;
+            // Revalidate the approved workspace action, including the directory marker.
+            // The native staging path has no such marker and belongs only on the wire.
+            validate_request(&state, &pending.request)?;
+            let mut request = pending.request.clone();
+            if let Some(staged) = &pending.staged_path {
+                *transfer_path(&mut request.action)? = staged.clone();
+            }
             let mut event = serde_json::to_value(&request).map_err(|_| invalid())?;
             event["type"] = json!("browser.request");
             if let Some(target) = request.action.target() {
@@ -498,6 +524,15 @@ impl BrowserRuntime {
     }
 }
 
+fn transfer_path(action: &mut BrowserAction) -> BrowserResult<&mut String> {
+    match action {
+        BrowserAction::Upload { path, .. }
+        | BrowserAction::Download { path, .. }
+        | BrowserAction::DownloadPost { path, .. } => Ok(path),
+        _ => Err(invalid()),
+    }
+}
+
 impl PendingBrowserRequest {
     pub(crate) fn set_transfer_path(&self, staged: String) -> BrowserResult<()> {
         let mut state = self.runtime.lock()?;
@@ -505,15 +540,12 @@ impl PendingBrowserRequest {
             .pending
             .get_mut(&self.request_id)
             .ok_or_else(invalid)?;
-        match &mut pending.request.action {
-            BrowserAction::Upload { path, .. } | BrowserAction::Download { path, .. }
-                if pending.stage == Stage::Prepared =>
-            {
-                *path = staged;
-                Ok(())
-            }
-            _ => Err(invalid()),
+        if pending.stage != Stage::Prepared || pending.staged_path.is_some() {
+            return Err(invalid());
         }
+        transfer_path(&mut pending.request.action)?;
+        pending.staged_path = Some(staged);
+        Ok(())
     }
 
     pub fn request_id(&self) -> &str {
@@ -616,6 +648,11 @@ fn validate_request(state: &State, request: &BrowserRequest) -> BrowserResult<()
         BrowserAction::Open { url } | BrowserAction::Navigate { url, .. } if !valid_url(url) => {
             return Err(invalid());
         }
+        BrowserAction::DownloadPost { origin, url, .. }
+            if !valid_post_download_url(origin, url) =>
+        {
+            return Err(invalid());
+        }
         BrowserAction::Type { text, .. } if text.len() > 65_536 || text.contains('\0') => {
             return Err(invalid());
         }
@@ -642,14 +679,6 @@ fn validate_request(state: &State, request: &BrowserRequest) -> BrowserResult<()
             return Err(invalid());
         }
         let tab = owned_tab(state, request, id)?;
-        if let BrowserAction::Upload { origin, .. } = &request.action
-            && (!valid_url(origin)
-                || reqwest::Url::parse(&tab.record.url)
-                    .ok()
-                    .is_none_or(|url| url.origin().ascii_serialization() != *origin))
-        {
-            return Err(invalid());
-        }
         if let Some(target) = request.action.target() {
             let observation = tab
                 .observation
@@ -665,13 +694,38 @@ fn validate_request(state: &State, request: &BrowserRequest) -> BrowserResult<()
                 BrowserAction::Click { element_id, .. }
                 | BrowserAction::Type { element_id, .. }
                 | BrowserAction::Upload { element_id, .. }
-                | BrowserAction::Download { element_id, .. } => Some(element_id),
+                | BrowserAction::Download { element_id, .. }
+                | BrowserAction::DownloadPost { element_id, .. } => Some(element_id),
                 BrowserAction::Scroll { element_id, .. } => element_id.as_ref(),
                 _ => None,
             };
             if let Some(element) = element {
-                let editable = observation.elements.get(element).ok_or_else(invalid)?;
-                if matches!(request.action, BrowserAction::Type { .. }) && !editable {
+                let element = observation.elements.get(element).ok_or_else(invalid)?;
+                if matches!(request.action, BrowserAction::Type { .. }) && !element.editable {
+                    return Err(invalid());
+                }
+                if let BrowserAction::Upload { origin, path, .. }
+                | BrowserAction::DownloadPost { origin, path, .. } = &request.action
+                {
+                    let source = element.origin.clone().or_else(|| {
+                        reqwest::Url::parse(&tab.record.url)
+                            .ok()
+                            .map(|url| url.origin().ascii_serialization())
+                    });
+                    if source.as_ref() != Some(origin) || !valid_url(origin) {
+                        return Err(invalid());
+                    }
+                    if matches!(request.action, BrowserAction::Upload { .. })
+                        && element
+                            .upload_directory
+                            .is_some_and(|directory| directory != path.ends_with('/'))
+                    {
+                        return Err(invalid());
+                    }
+                }
+                if let BrowserAction::DownloadPost { url, .. } = &request.action
+                    && element.post_download_url.as_ref() != Some(url)
+                {
                     return Err(invalid());
                 }
             }
@@ -741,6 +795,7 @@ fn validate_observation(observation: &PageObservation) -> BrowserResult<()> {
     }
     let mut ids = HashSet::new();
     let mut text_bytes = 0;
+    let mut frame_origins = HashMap::new();
     for element in &observation.elements {
         if !valid_id(&element.element_id)
             || !valid_id(&element.frame_id)
@@ -751,6 +806,31 @@ fn validate_observation(observation: &PageObservation) -> BrowserResult<()> {
             || !inside(&element.bounds, viewport)
         {
             return Err(failure(FailureCode::InvalidResult));
+        }
+        if let Some(origin) = &element.origin {
+            if !valid_url(origin)
+                || reqwest::Url::parse(origin)
+                    .ok()
+                    .is_none_or(|url| url.origin().ascii_serialization() != *origin)
+                || frame_origins
+                    .insert(&element.frame_id, origin)
+                    .is_some_and(|previous| previous != origin)
+            {
+                return Err(failure(FailureCode::InvalidResult));
+            }
+            text_bytes += origin.len();
+        }
+        if let Some(post) = &element.post_download_url {
+            if element.editable
+                || reqwest::Url::parse(&observation.tab.url)
+                    .ok()
+                    .is_none_or(|source| {
+                        !valid_post_download_url(&source.origin().ascii_serialization(), post)
+                    })
+            {
+                return Err(failure(FailureCode::InvalidResult));
+            }
+            text_bytes += post.len();
         }
         text_bytes += element.role.len() + element.name.len() + element.text.len();
     }
@@ -876,7 +956,7 @@ fn apply_result(state: &mut State, request: &BrowserRequest, result: &AdapterRes
                     elements: observation
                         .elements
                         .iter()
-                        .map(|element| (element.element_id.clone(), element.editable))
+                        .map(|element| (element.element_id.clone(), element.clone()))
                         .collect(),
                 });
             }

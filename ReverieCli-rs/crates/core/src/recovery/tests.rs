@@ -426,6 +426,196 @@ fn compensation_restores_precise_source_and_refuses_a_third_state() {
 }
 
 #[test]
+fn prepared_rollback_does_not_adopt_an_external_target() {
+    let (_dir, store, owner, root) = setup();
+    fs::write(root.join("a.bin"), b"original-a").unwrap();
+    fs::write(root.join("b.bin"), b"original-b").unwrap();
+    let checkpoint = checkpoint(&store, &owner);
+    let lease = store.shared_lease(&root).unwrap();
+    write_tracked(&store, &lease, &owner, "new-a", "a.bin", b"new-a");
+    write_tracked(&store, &lease, &owner, "new-b", "b.bin", b"new-b");
+    drop(lease);
+    let leases = store.exclusive_leases(std::slice::from_ref(&root)).unwrap();
+    let plan = store
+        .plan_rollback(&owner, &checkpoint.id, 3, &digest(b"source"), &leases)
+        .unwrap();
+    let journal = store.prepare_rollback(plan, &leases).unwrap();
+
+    // An untracked edit coincidentally restores exactly the intended bytes.
+    // An entirely prepared journal has no authority to adopt that edit.
+    fs::write(root.join("b.bin"), b"original-b").unwrap();
+    let outcome = store.apply_files(&owner, &journal.id, &leases).unwrap();
+    assert_eq!(outcome.state, "conflict");
+    assert!(outcome.errors.iter().any(|error| error.contains("b.bin")));
+    assert_eq!(fs::read(root.join("a.bin")).unwrap(), b"new-a");
+    assert_eq!(fs::read(root.join("b.bin")).unwrap(), b"original-b");
+    assert_eq!(
+        store.observe_journal(&owner, &journal.id).unwrap().items,
+        ["source", "conflict"]
+    );
+}
+
+#[test]
+fn rollback_process_exit_after_replacement_preserves_unowned_file_states() {
+    const CHILD: &str = "REVERIE_R3_ROLLBACK_CRASH_FIXTURE";
+    const TRIGGER: &str = "crash_before_first_item_receipt";
+    if let Some(fixture) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(fixture);
+        let store = RecoveryStore::open(&dir.join("app")).unwrap();
+        let owner = RecoveryOwner::new(&dir.join("sessions.sqlite3"), "same-id").unwrap();
+        let [journal]: [RollbackJournal; 1] = store
+            .journals(&owner)
+            .unwrap()
+            .try_into()
+            .expect("one isolated journal");
+        let leases = store.exclusive_leases(&[dir.join("workspace")]).unwrap();
+        // This connection affects only the fixture ledger. Abort persisting
+        // the first receipt, not the restoration or its write-ahead marker.
+        store.connect().unwrap().execute_batch(
+            "CREATE TRIGGER crash_before_first_item_receipt BEFORE UPDATE ON rollback_journals
+             WHEN NEW.state='applying' AND json_extract(NEW.record, '$.plan.items[0].state')='restored'
+             BEGIN SELECT RAISE(ABORT, 'last checkpoint before first restored receipt'); END;",
+        ).unwrap();
+        let error = store.apply_files(&owner, &journal.id, &leases).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("last checkpoint before first restored receipt")
+        );
+        std::process::exit(23);
+    }
+
+    for retry_forward in [true, false] {
+        let (dir, store, owner, root) = setup();
+        fs::write(root.join("a.bin"), [0, 0xff, b'\r', b'\n']).unwrap();
+        fs::write(root.join("b.bin"), b"original-b").unwrap();
+        let checkpoint = checkpoint(&store, &owner);
+        let lease = store.shared_lease(&root).unwrap();
+        write_tracked(&store, &lease, &owner, "new-a", "a.bin", b"new-a");
+        write_tracked(&store, &lease, &owner, "new-b", "b.bin", b"new-b");
+        write_tracked(&store, &lease, &owner, "new-c", "c.bin", b"created-c");
+        drop(lease);
+        let leases = store.exclusive_leases(std::slice::from_ref(&root)).unwrap();
+        let plan = store
+            .plan_rollback(&owner, &checkpoint.id, 3, &digest(b"source"), &leases)
+            .unwrap();
+        let journal = store.prepare_rollback(plan, &leases).unwrap();
+        drop(leases);
+        drop(store);
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recovery::tests::rollback_process_exit_after_replacement_preserves_unowned_file_states", "--nocapture"])
+            .env(CHILD, dir.path())
+            .output().unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(23),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let readonly = RecoveryStore::open_read_only(&dir.path().join("app")).unwrap();
+        let observed = readonly.observe_journal(&owner, &journal.id).unwrap();
+        assert_eq!(observed.journal.state, "applying");
+        assert_eq!(observed.items, ["target", "source", "source"]);
+        assert_eq!(
+            observed
+                .journal
+                .plan
+                .items
+                .iter()
+                .map(|item| item.state.as_str())
+                .collect::<Vec<_>>(),
+            ["restoring", "pending", "pending"],
+        );
+        assert_eq!(
+            fs::read(root.join("a.bin")).unwrap(),
+            [0, 0xff, b'\r', b'\n']
+        );
+        assert_eq!(fs::read(root.join("b.bin")).unwrap(), b"new-b");
+        assert_eq!(fs::read(root.join("c.bin")).unwrap(), b"created-c");
+        assert!(
+            readonly
+                .operations(&owner)
+                .unwrap()
+                .iter()
+                .all(|op| op.state == "applied")
+        );
+        drop(readonly);
+
+        let reopened = RecoveryStore::open(&dir.path().join("app")).unwrap();
+        let ledger = reopened.connect().unwrap();
+        ledger
+            .execute_batch(&format!("DROP TRIGGER {TRIGGER}"))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        let leases = reopened
+            .exclusive_leases(std::slice::from_ref(&root))
+            .unwrap();
+        let reconcile = || {
+            if retry_forward {
+                reopened.apply_files(&owner, &journal.id, &leases)
+            } else {
+                reopened.compensate_files(&owner, &journal.id, &leases)
+            }
+        };
+
+        // A third-state edit, then a distinct external edit whose bytes match
+        // the target of a pending item. Neither is ours to adopt or overwrite.
+        fs::write(root.join("c.bin"), b"external").unwrap();
+        let conflict = reconcile().unwrap();
+        assert_eq!(conflict.state, "recovery_required");
+        assert!(conflict.errors.iter().any(|e| e.contains("c.bin")));
+        assert_eq!(fs::read(root.join("c.bin")).unwrap(), b"external");
+        fs::write(root.join("c.bin"), b"created-c").unwrap();
+        fs::write(root.join("b.bin"), b"original-b").unwrap();
+        let conflict = reconcile().unwrap();
+        assert_eq!(conflict.state, "recovery_required");
+        assert!(conflict.errors.iter().any(|e| e.contains("b.bin")));
+        assert_eq!(
+            fs::read(root.join("a.bin")).unwrap(),
+            [0, 0xff, b'\r', b'\n']
+        );
+        assert_eq!(fs::read(root.join("b.bin")).unwrap(), b"original-b");
+        assert_eq!(fs::read(root.join("c.bin")).unwrap(), b"created-c");
+
+        // An explicit retry after correcting the synthetic conflict may
+        // consume the true unacknowledged replacement, but never the edit.
+        fs::write(root.join("b.bin"), b"new-b").unwrap();
+        let resolved = reconcile().unwrap();
+        assert_eq!(
+            resolved.state,
+            if retry_forward {
+                "files_applied"
+            } else {
+                "compensated"
+            }
+        );
+        let expected = if retry_forward {
+            ["target", "target", "target"]
+        } else {
+            ["source", "source", "source"]
+        };
+        assert_eq!(
+            reopened.observe_journal(&owner, &journal.id).unwrap().items,
+            expected
+        );
+        assert!(
+            reopened
+                .operations(&owner)
+                .unwrap()
+                .iter()
+                .all(|op| op.state == "applied")
+        );
+        assert_eq!(reconcile().unwrap().id, journal.id);
+    }
+}
+
+#[test]
 fn observing_partially_applied_journal_after_restart_never_compensates() {
     let (dir, store, owner, root) = setup();
     fs::write(root.join("raw.bin"), b"before").unwrap();

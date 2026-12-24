@@ -24,6 +24,7 @@ pub enum Action {
     WorkspaceSymbols,
     DocumentSymbols,
     Definitions,
+    References,
     Diagnostics,
     Status,
 }

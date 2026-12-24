@@ -1,0 +1,71 @@
+import { readFileSync } from "node:fs";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
+import path from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { ViewHost } from "./view-host";
+import { ViewInstances } from "./view-interactions";
+import { prepareViewResolution } from "./view-resolve";
+import { samePath } from "./workspace-lifecycle";
+import { rm } from "node:fs/promises";
+
+const source = readFileSync(new URL("./main.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const start = source.indexOf('  if (action === "getView") {');
+const end = source.indexOf('  if (["deleteSession",', start);
+if (start < 0 || end < 0) throw Error("View resolution host routing could not be located.");
+const body = stripTypeScriptTypes(`async function route(action: string, payload: JsonRecord) {${source.slice(start, end)}}`);
+const factory = new Function("deps", `const {bridge,viewHost,viewInstances,prepareViewResolution,assertCoreResponse,samePath,path}=deps;${body};return route;`);
+const roots: string[] = [];
+afterEach(async () => { vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
+
+it.each(["different-view", "late-view"])("preserves the selected %s binding when an old registration finishes late", async currentViewId => {
+  await mkdir("../.runtime/mx-gui/view-tests", { recursive: true });
+  const root = await mkdtemp(path.resolve("../.runtime/mx-gui/view-tests/race-")); roots.push(root);
+  await writeFile(path.join(root, "index.html"), "<!doctype html><h1>Local view</h1>");
+  const host = new ViewHost({ root });
+  const instances = new ViewInstances(); instances.selectSession("old-session");
+  let enter!: () => void, resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const register = host.register.bind(host);
+  vi.spyOn(host, "register").mockImplementation(async (...args) => { enter(); await gate; return register(...args); });
+  const view = { sessionId: "old-session", viewId: "late-view", revision: 1 };
+  const bridge = { start: async () => {}, viewHostLifecycle: () => ({bridgeIncarnation:"test", generation:1}), getProjectRoot: () => root, request: async () => ({ type: "view.resolved", view, resolved: { directory: root, viewsRoot: root, entry: "index.html" } }) };
+  const route = factory({ bridge, samePath, path, viewHost: host, viewInstances: instances, prepareViewResolution, assertCoreResponse: (_action: string, result: unknown) => result });
+  const pending = route("getView", view);
+  await entered;
+  instances.selectSession("new-session"); host.releaseAll();
+  const current = await register({ sessionId: "new-session", viewId: currentViewId, revision: 1, directory: root, entry: "index.html" });
+  resume();
+  await expect(pending).rejects.toThrow(/expired/);
+  expect((await host.respond(current.url)).status).toBe(200);
+  expect(host.bindings().map(binding => binding.sessionId)).toEqual(["new-session"]);
+  expect(() => instances.require({ ...view, interactionId: "not-issued" })).toThrow(/expired/);
+});
+
+it("rolls back only its own token when the selection expires after registration commits", async () => {
+  await mkdir("../.runtime/mx-gui/view-tests", { recursive: true });
+  const root = await mkdtemp(path.resolve("../.runtime/mx-gui/view-tests/post-bind-")); roots.push(root);
+  await writeFile(path.join(root, "index.html"), "<!doctype html><h1>Local view</h1>");
+  const host = new ViewHost({ root });
+  const instances = new ViewInstances(); instances.selectSession("old-session");
+  let enter!: () => void, resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const view = { sessionId: "old-session", viewId: "old-view", revision: 1 };
+  const bridge = { start: async () => {}, viewHostLifecycle: () => ({bridgeIncarnation:"test", generation:1}), getProjectRoot: () => root, request: async () => ({ type: "view.resolved", view, resolved: { directory: root, viewsRoot: root, entry: "index.html" } }) };
+  const prepare: typeof prepareViewResolution = async (...args) => {
+    const reference = await prepareViewResolution(...args); enter(); await gate; return reference;
+  };
+  const route = factory({ bridge, samePath, path, viewHost: host, viewInstances: instances, prepareViewResolution: prepare, assertCoreResponse: (_action: string, result: unknown) => result });
+  const pending = route("getView", view);
+  await entered;
+  const old = host.bindings()[0];
+  instances.selectSession("new-session");
+  const current = await host.register({ sessionId: "new-session", viewId: "new-view", revision: 1, directory: root });
+  resume();
+  await expect(pending).rejects.toThrow(/expired/);
+  expect((await host.respond(old.url)).status).toBe(404);
+  expect((await host.respond(current.url)).status).toBe(200);
+  expect(host.bindings().map(binding => binding.sessionId)).toEqual(["new-session"]);
+});

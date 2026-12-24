@@ -61,6 +61,31 @@ fn validate_input(schema: &Value, arguments: &Value) -> Result<()> {
     Ok(())
 }
 
+fn fixed_view_execution_root(recorded: &std::path::Path) -> Result<std::path::PathBuf> {
+    crate::config::verify_recorded_project(recorded)?.ok_or_else(|| {
+        "The view's fixed execution root changed; review it before another operation.".into()
+    })
+}
+
+#[cfg(test)]
+mod fixed_view_root_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_os_spelling_without_resolving_away_recorded_path_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("fixture");
+        std::fs::create_dir(&root)?;
+        let verbatim = root.canonicalize()?;
+        let ordinary = crate::config::canonical_project(&root)?;
+        assert_eq!(fixed_view_execution_root(&ordinary)?, ordinary);
+        assert_eq!(fixed_view_execution_root(&verbatim)?, ordinary);
+        let rewritten = ordinary.join("..").join("fixture");
+        assert!(fixed_view_execution_root(&rewritten).is_err());
+        Ok(())
+    }
+}
+
 impl KernelHost {
     pub(super) async fn refresh_view_context(
         &self,
@@ -126,6 +151,7 @@ impl KernelHost {
             return Err("Unsupported session view lifecycle action.".into());
         }
         let mut kernel = lock(&self.kernel)?;
+        kernel.preflight_transcript_mutation(action, payload)?;
         kernel.configure_assistant(payload)?;
         if let Some(root) = payload.get("projectRoot").filter(|value| !value.is_null()) {
             kernel.configure_project(root.as_str().ok_or("projectRoot must be a string.")?)?;
@@ -235,12 +261,7 @@ impl KernelHost {
                 },
                 None => project.clone(),
             };
-            if crate::config::canonical_project(&execution_root)? != execution_root {
-                return Err(
-                    "The view's fixed execution root changed; review it before another operation."
-                        .into(),
-                );
-            }
+            let execution_root = fixed_view_execution_root(&execution_root)?;
             (invocation, project, execution_root)
         };
         if active.values().any(|control| {

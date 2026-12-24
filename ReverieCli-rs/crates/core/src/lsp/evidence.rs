@@ -205,7 +205,7 @@ pub(super) fn location(project: &Path, uri: &str, raw_range: &Value) -> Option<V
     )
 }
 
-pub(super) fn definitions(
+pub(super) fn locations(
     project: &Path,
     config: &ServerConfig,
     raw: &Value,

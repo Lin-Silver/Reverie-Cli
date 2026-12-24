@@ -21,7 +21,7 @@ contextBridge.exposeInMainWorld("reverie", {
   browserPanel: (root:string, sessionId:string, command:BrowserPanelCommand) => ipcRenderer.invoke("desktop:browser-panel",root,sessionId,command) as Promise<PanelTab[]>,
   request: (action: CoreActionName, payload: JsonRecord = {}) =>
     ipcRenderer.invoke("core:request", action, payload) as Promise<JsonRecord>,
-  cancel: (owner?: {projectRoot:string;sessionId:string}) => ipcRenderer.invoke("core:cancel", owner) as Promise<void>,
+  cancel: (owner?: { projectRoot: string; sessionId: string; runId: string; assistantId?: "aio" }) => ipcRenderer.invoke("core:cancel", owner) as Promise<void>,
   notify: (payload: { title: string; body: string }) =>
     ipcRenderer.invoke("desktop:notify", payload) as Promise<void>,
   onEvent: (listener: EventListener) => {

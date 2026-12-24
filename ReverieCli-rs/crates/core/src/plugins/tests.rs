@@ -733,3 +733,57 @@ async fn catalog_only_package_revalidates_original_subset_after_refresh_and_rest
     assert!(reopened.leases(app.path(), &|| false).is_err());
     assert_eq!(fs::read(store.root().join("active.json")).unwrap(), active);
 }
+
+#[tokio::test]
+async fn identical_registered_prepare_keeps_open_revision() {
+    let app = directory();
+    let source = directory();
+    let store = PluginStore::new(app.path()).unwrap();
+    let path = store.root().join("active.json");
+    fs::create_dir_all(source.path().join("skills/sample")).unwrap();
+    fs::write(source.path().join("LICENSE"), "MIT fixture.\n").unwrap();
+    fs::write(
+        source.path().join("plugin.json"),
+        br#"{"name":"same-package","version":"1.0.0","license":"MIT","skills":"./skills"}"#,
+    )
+    .unwrap();
+    let skill = source.path().join("skills/sample/SKILL.md");
+    let body = "---\nname: sample\ndescription: Plain fixture.\n---\n";
+    fs::write(&skill, format!("{body}Original documentation.\n")).unwrap();
+    let first = prepare(&store, app.path(), source.path(), None).await;
+    activate(&store, &first, None).unwrap();
+    trust_and_enable(&store, &first);
+    let id = first["plugin_id"].as_str().unwrap();
+    let frozen = fs::read(&path).unwrap();
+    let revision = store.state(None).unwrap().revision;
+    let cancel = CancellationToken::new();
+
+    let prepared = store
+        .prepare_update(app.path(), id, Some(revision), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(prepared["candidate"], first["candidate"]);
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+
+    let stale = store
+        .prepare_update(app.path(), id, Some(revision - 1), &cancel)
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains("changed; reload"));
+    assert_eq!(fs::read(&path).unwrap(), frozen);
+
+    fs::write(&skill, format!("{body}New documentation.\n")).unwrap();
+    let newer = store
+        .prepare_update(app.path(), id, Some(revision), &cancel)
+        .await
+        .unwrap();
+    assert_ne!(newer["candidate"]["sha256"], first["candidate"]["sha256"]);
+    let state = store.state(None).unwrap();
+    assert_eq!(state.revision, revision + 1);
+    assert_eq!(
+        state.records[0].active_sha256,
+        first["candidate"]["sha256"].as_str().unwrap()
+    );
+    assert!(state.records[0].trusted);
+    assert!(state.records[0].enabled);
+}

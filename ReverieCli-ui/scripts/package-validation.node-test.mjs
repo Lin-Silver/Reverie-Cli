@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, statSync, symlinkSync, rmSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { finished } from 'node:stream/promises';
 import { test } from 'node:test';
-import { isPackagePathLocal, normalizeLinuxPayload, stageLinuxIconFile } from './package-validation.mjs';
+import { createPackage } from '@electron/asar';
+import { isPackagePathLocal, normalizeLinuxPayload, offlineElectronDownload, stageLinuxIconFile } from './package-validation.mjs';
+import { assertPackageTarget, verifyBundledKernel } from './package-kernel.mjs';
 
 test('package paths accept the release directory itself and keep sibling paths outside the boundary', () => {
   const ui = path.resolve('project', 'ReverieCli-ui');
@@ -14,6 +18,89 @@ test('package paths accept the release directory itself and keep sibling paths o
   for (const relative of ['release-other', '../.runtime-other', 'release/../../outside', '..']) {
     assert.equal(isPackagePathLocal(ui, path.resolve(ui, relative)), false, relative);
   }
+});
+
+test('a nested output path cannot escape through a release or runtime link', t => {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'riu-path-'));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const ui = path.join(temporary, 'project', 'ReverieCli-ui');
+  const outside = path.join(temporary, 'outside');
+  const runtime = path.join(temporary, 'project', '.runtime');
+  for (const dir of [ui, outside, runtime]) mkdirSync(dir, { recursive: true });
+  for (const link of [path.join(ui, 'release'), path.join(runtime, 'nested')]) {
+    symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(isPackagePathLocal(ui, path.join(link, 'new', 'package')), false);
+  }
+  assert.equal(isPackagePathLocal(ui, path.join(runtime, 'new', 'package')), true);
+});
+
+test('native package targets are limited to the four supported builds', () => {
+  for (const [platform, arch] of [['win32', 'x64'], ['linux', 'x64'], ['darwin', 'x64'], ['darwin', 'arm64']]) {
+    assert.doesNotThrow(() => assertPackageTarget(platform, arch));
+  }
+  for (const [platform, arch] of [['win32', 'arm64'], ['linux', 'arm64'], ['darwin', 'ia32'], ['freebsd', 'x64']]) {
+    assert.throws(() => assertPackageTarget(platform, arch), /Unsupported native package target/);
+  }
+});
+
+test('offline packaging passes the exact pinned Electron checksum for each target', t => {
+  const ui = mkdtempSync(path.join(tmpdir(), 'rv-electron-'));
+  t.after(() => rmSync(ui, { recursive: true, force: true }));
+  const electron = path.join(ui, 'node_modules', 'electron');
+  const metadata = { devDependencies: { electron: '41.2.1' } };
+  mkdirSync(electron, { recursive: true });
+  writeFileSync(path.join(electron, 'package.json'), JSON.stringify({ version: '41.2.1' }));
+  const checksum = '9'.repeat(64);
+  const filename = 'electron-v41.2.1-win32-x64.zip';
+  writeFileSync(path.join(electron, 'checksums.json'), JSON.stringify({ [filename]: checksum }));
+  assert.deepEqual(offlineElectronDownload(ui, metadata, 'win32', 'x64'), { force: false, checksums: { [filename]: checksum } });
+  assert.throws(() => offlineElectronDownload(ui, metadata, 'darwin', 'x64'), /Missing pinned Electron checksum/);
+  writeFileSync(path.join(electron, 'checksums.json'), JSON.stringify({ [filename]: 'bad' }));
+  assert.throws(() => offlineElectronDownload(ui, metadata, 'win32', 'x64'), /Missing pinned Electron checksum/);
+  metadata.devDependencies.electron = '41.2.2';
+  assert.throws(() => offlineElectronDownload(ui, metadata, 'win32', 'x64'), /differs from the package pin/);
+});
+
+test('an installer or portable payload must match its ASAR, platform, version and actual Rust bytes', async t => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'rv-archive-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const source = path.join(temp, 'source');
+  const app = path.join(temp, 'unpacked');
+  const resources = path.join(app, 'resources');
+  const dist = path.join(source, 'dist-electron');
+  mkdirSync(resources, { recursive: true });
+  mkdirSync(dist, { recursive: true });
+  const target = { platform: 'win32', arch: 'x64', version: '3.0.0-dev' };
+  const build = { ...target, source_sha: 'a'.repeat(40), source_dirty: true };
+  const kernel = { ...target, implementation: 'rust', schema: 'reverie.kernel.v1', bridge_protocol: 'sdk-bridge.v1' };
+  const bytes = Buffer.from('fixture');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const stamp = { schema: 'reverie.kernel-build.v1', kernel, source_sha: build.source_sha,
+    source_dirty: true, sha256, size: bytes.length };
+  const record = path.join(app, 'reverie-kernel-build.json');
+  const binary = path.join(app, 'reverie.exe');
+  writeFileSync(binary, bytes);
+  writeFileSync(record, JSON.stringify(stamp));
+  writeFileSync(path.join(source, 'package.json'), JSON.stringify({ version: target.version }));
+  writeFileSync(path.join(dist, 'reverie-build.json'), JSON.stringify(build));
+  writeFileSync(path.join(dist, 'reverie-trusted-kernels.json'), JSON.stringify({
+    schema: 'reverie.trusted-kernels.v1', kernels: [{ ...kernel, sha256 }],
+  }));
+  await finished(await createPackage(source, path.join(resources, 'app.asar')));
+  assert.equal(verifyBundledKernel(app, target).sha256, sha256);
+  assert.throws(() => verifyBundledKernel(app, { ...target, version: '3.0.0' }), /version/);
+  for (const bad of [{ source_sha: 'c'.repeat(40) }, { source_dirty: false }, { size: 1 },
+    { kernel: { ...kernel, arch: 'arm64' } }, { kernel: { ...kernel, implementation: 'python' } },
+    { kernel: { ...kernel, bridge_protocol: 'old' } }, { kernel: { ...kernel, platform: 'linux' } }]) {
+    writeFileSync(record, JSON.stringify({ ...stamp, ...bad }));
+    assert.throws(() => verifyBundledKernel(app, target));
+  }
+  writeFileSync(record, JSON.stringify(stamp));
+  const changed = Buffer.alloc(bytes.length);
+  writeFileSync(binary, changed);
+  assert.throws(() => verifyBundledKernel(app, target), /bytes differ/);
+  writeFileSync(record, JSON.stringify({ ...stamp, sha256: createHash('sha256').update(changed).digest('hex') }));
+  assert.throws(() => verifyBundledKernel(app, target), /trusted kernel/);
 });
 
 test('the separately installed Linux icon is readable without changing a private-mode source', { skip: process.platform === 'win32' }, () => {

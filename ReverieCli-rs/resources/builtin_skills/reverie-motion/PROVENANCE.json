@@ -1,106 +1,106 @@
 {
   "schema": "reverie-motion.provenance.v1",
-  "generated_at": "2026-11-26T07:01:01.890Z",
+  "generated_at": "2026-12-15T00:18:03.868562Z",
   "upstream": {
     "repository": "https://github.com/Yuan-ManX/open-motion",
-    "commit": "1c93d99b064e8674f244a8f24227358ec6f61618",
+    "commit": "f907c5c71903ea61129de0e2471d391f7d472b89",
     "license": "MIT",
     "copyright": "Copyright (c) 2026 Yuan-Man"
   },
   "vendored_files": [
     {
       "path": "src/agent/motionAutoFix.ts",
-      "sha256": "2440dacdefabac918dd71fc05eb33a00f3ae81c4c9671c2a58ee59c412141e1e",
+      "sha256": "4902e9472e80cbab2fdb0ae31056a2385650c368672ad4d3c2dbc72ef3474fd6",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionCritique.ts",
-      "sha256": "b1f83c6a8721f074f8d14a70d56e7ed62344b30255878bb79879befdfd305eec",
+      "sha256": "35173051be72a21beb978077a6b3f3366b3a0dab8bd4eff6a4c64dfa7edc27f4",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionGenome.ts",
-      "sha256": "dbb9d31ef29ea5b85c4420683980f76ce6a28d3720914fe4c1021602e6d3b663",
+      "sha256": "5467cbb12d8ebc76f0a8ff3b7e8c6d0998c55be6d7d491ef3601e6959ba9cc9f",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionIntelligence.ts",
-      "sha256": "896985ae0b73222c9b908652878b9db83af73bb07b6bb800ce2c8b150260f1d6",
+      "sha256": "1930413e0d40f3622c9e9545d14bf1042ea798b604ddf3e13cde1653e00ddc5f",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionLineage.ts",
-      "sha256": "f7469ffd44266ddc0ced8760f4abf9c8cf05d4b4ac771bca837354fdd49eac70",
+      "sha256": "0b79fe262c1fdcede9a103d863632ad25ac8a5fe0f5d248ab9782f56cd59c18b",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionStorytelling.ts",
-      "sha256": "a7f921880fd2ab7f2678069cba0cea546c5bdf443f3f800fd28cdf3d0211def6",
+      "sha256": "ab1645014da7f03ab16e9402cd2e4b985d28b402c08e9552550b84db3b981c7c",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionStyleTransfer.ts",
-      "sha256": "b697225b25d1e3e7f0d9a9c81389f29e5ccc0cd16668e4845c15f7d98d83dd04",
+      "sha256": "4ef905af9804c84c4a7fcba5282c188accd4fe1c84271afffb371c38b913338c",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/agent/motionSynthesis.ts",
-      "sha256": "e548ef709acb716966ed0a60301445a2d88f6815204fca51c39b4a3037cc08d5",
+      "sha256": "865917ff00fa4db6b17d759692c88a32a3a968b1e3f790a03a5d96d21b223d12",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/motion/accessibility.ts",
-      "sha256": "7d8aaef25ff1ff33c6f598be5e428abd56ac338dd7c0c326009a247ab66a187a",
+      "sha256": "58ddc9a097196f68fc1f72c5321c11e847ca8a61b6fec327388e81946c14c669",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/motion/analysis.ts",
-      "sha256": "bfb3e5b4566da5145b31044661f545ebc6e671666708eec83f9a37006976d96c",
+      "sha256": "f973cfa82ab4ec153f1102bb55fcb9066121e9bc2597b0ae448c7904cde4e5ea",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/motion/motionVariantGenerator.ts",
-      "sha256": "15112c985dbc2c4262f0a638e26c4284926be32a4dadda8c7bc15a14bb221de2",
+      "sha256": "ad937b922a1aac9cb3d17b7d7ee6d8e7effe5b5df515bfba8aea8820754d89ae",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/motion/performance.ts",
-      "sha256": "e7b835b3203bee359cdce163034d50c9714dc744896e91088818cd5610370844",
+      "sha256": "28628ef98519be6e666f9e9d92cc4dc374c2896c19bf24c1178902eaaf3e9758",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/shared/motion/easing.ts",
-      "sha256": "ab88217c63a2850cae31471a02b93f7005377bc53bee690e06ae33ee782a3dc6",
+      "sha256": "edcc57e5a8ce20385be93b9a399b6a88e08f66fd2b09750418d8906920cc4eae",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/shared/motion/index.ts",
-      "sha256": "053166c1f897aef629714108f4752e4990542c53e747fb27fb61292b057c79ac",
+      "sha256": "5220350991028410bfbb86f4503ead794b8ab04adfdd9e22169ec08d07e7cbd2",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/shared/motion/spec.ts",
-      "sha256": "9feeb4ee27443b9e8f477ff24b2108059175ca708cc33f07c810f2d1a4cc9dea",
+      "sha256": "e4f051d0c8f0f4e3dcc2bc686a2a65fca02b89e6463665e9036f8bf4c93cc1e2",
       "modified": false,
       "included_in_bundle": true
     },
     {
       "path": "src/shared/motion/transform.ts",
-      "sha256": "4f76c7304864a59ef3d388a99af90435071d816eb94181f2bb66cbdf7d06b021",
+      "sha256": "c4eeae424d7c997b3de9a4857636c75aaa357f9aa118eaa054b5c5d16eec4a94",
       "modified": false,
       "included_in_bundle": true
     }
@@ -109,12 +109,12 @@
     {
       "path": "upstream/entry.ts",
       "role": "re-export entry (Reverie Motion)",
-      "sha256": "eee99c3804473a77655c560299a9e5473a24c88a0946df113bd4a0585c6bc3bd"
+      "sha256": "65a665ab491af3072001e328414cae36543e197564c22c1443e594622894b5bd"
     },
     {
       "path": "upstream/shims/zod-inert.ts",
       "role": "inert zod stand-in (Reverie Motion)",
-      "sha256": "cefc4b2edad1e4d861cfb23675bb830b51b397b8a528d67d131a90be1b051abe"
+      "sha256": "ddf2d1b4d8356b9a3be0a05f45a9ad7812b81d0b23081ba28ffd71ac55044f10"
     }
   ],
   "bundler": {
@@ -123,7 +123,7 @@
   },
   "output": {
     "path": "runtime/vendor/openmotion.mjs",
-    "sha256": "98c0430b10a9ea1d0b5e50392eae0f27f893adbb7e759b651c11d861eefcfe4b",
-    "bytes": 170655
+    "sha256": "323a42d73d1cfecfc929a4f3950e3e65251ff6d84ff3b5f588ba88fee767aa9f",
+    "bytes": 170662
   }
 }

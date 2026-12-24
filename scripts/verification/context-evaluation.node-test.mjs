@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { estimateTokens, evaluateQuery, evaluateSet, evaluateRepeatedSet } from './context-evaluation.mjs';
+import { estimateTokens, evaluateQuery, evaluateSet, evaluateRepeatedSet, QUALITY_THRESHOLDS } from './context-evaluation.mjs';
 
 const commit = 'a'.repeat(40), blob = 'b'.repeat(40), fileHash = 'c'.repeat(64);
 const digest = text => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
@@ -146,6 +146,31 @@ test('thirty trials are averaged per question before the macro average', () => {
   assert.equal(result.domains.doc.hard_recall_at_10_macro, 2 / 3);
   assert.equal(result.results[0].trials.length, 30);
   assert.equal(result.ndcg_at_10, null);
+});
+
+test('formal quality gate applies frozen Recall thresholds and the product line cap', () => {
+  assert.deepEqual(QUALITY_THRESHOLDS, {
+    basic_recall_at_10_macro_minimum: 0.21875,
+    hard_recall_at_10_macro_minimum: 0.15260416666666668,
+  });
+  const basic = { ...label, id: 'B1', family: 'basic' };
+  const hard = { ...label, id: 'H1', family: 'hard' };
+  const labels = { source_commit: commit, queries: [basic, hard] };
+  const hit = query => response(query.id, [{ start: 10, text: 'if ready:\n    do_work()\n    save()' }]);
+  const observations = Array.from({ length: 30 }, (_, index) => [
+    { ...hit(basic), trial: index + 1 }, { ...hit(hard), trial: index + 1 },
+  ]).flat();
+  const passing = evaluateRepeatedSet(labels, observations);
+  assert.equal(passing.quality_gate.thresholds_met, true);
+  assert.equal(passing.quality_gate.actual_fragment_bounds_passed, true);
+  assert.equal(passing.ndcg_at_10, null);
+
+  const belowHardThreshold = observations.map(row => row.query_id === 'H1'
+    ? { ...response('H1', []), trial: row.trial } : row);
+  const failing = evaluateRepeatedSet(labels, belowHardThreshold);
+  assert.equal(failing.basic_recall_at_10_macro, 1);
+  assert.equal(failing.hard_recall_at_10_macro, 0);
+  assert.equal(failing.quality_gate.thresholds_met, false);
 });
 
 test('every frozen question needs thirty distinct, identified trials', () => {

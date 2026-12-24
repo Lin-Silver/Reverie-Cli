@@ -10,20 +10,49 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
 import {startBridge} from './rust-bridge-client.mjs';
 import {observeTerminal} from './rust-connectors-tui-output.mjs';
+import {recoveryCandidate} from './rust-recovery-candidate.mjs';
+import {createTuiSeed} from './rust-memory-mutation-fixture.mjs';
 
-const [binary,sourceCase,destination]=process.argv.slice(2);assert(binary&&sourceCase&&destination&&!fs.existsSync(destination));
-const executable=path.resolve(binary),source=path.resolve(sourceCase),root=path.resolve(destination),o=JSON.parse(fs.readFileSync(path.join(source,'exercise-options.json'))),sha=f=>createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const [binary,sourceCase,destination,...args]=process.argv.slice(2);
+assert(binary&&sourceCase&&destination&&!fs.existsSync(destination));
+const fresh=sourceCase==='--fresh';
+assert(fresh ? args.length>0 : !args.length&&!sourceCase.startsWith('--'), 'Verified runs require --fresh and both candidate digests');
+const executable=path.resolve(binary),root=path.resolve(destination),source=fresh?path.join(root,'source'):path.resolve(sourceCase),sha=f=>createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const frozen=fresh?recoveryCandidate(path.dirname(executable),undefined,args):undefined;
+const requests=[],checks=[],servers=[];
+async function guard(port){
+  const server=http.createServer((req,res)=>{requests.push({method:req.method,path:req.url});res.writeHead(409);res.end('No model/directory/service replay is allowed.');});
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
+  server.unref();servers.push(server);return server.address().port;
+}
+let o;
+if (fresh) {
+  assert.equal(executable,path.join(path.dirname(executable),'reverie.exe'));
+  fs.mkdirSync(root);
+  o=await createTuiSeed(executable,source,await guard(0));
+  assert.equal(requests.length,0);
+} else {
+  o=JSON.parse(fs.readFileSync(path.join(source,'exercise-options.json')));
+}
 const tree=dir=>fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?tree(path.join(dir,e.name)):e.isFile()?[{path:path.join(dir,e.name),sha256:sha(path.join(dir,e.name))}]:[]),sourceBefore=tree(o.appRoot);
-const prior=JSON.parse(fs.readFileSync(path.join(source,'exercise-ipc.json')));assert(!prior.some(row=>['correctMemory','deleteMemory','importLegacyMemory'].includes(row.action)),'Source is an unchanged owned legacy-only fixture, not a mutation seed');
+if(!fresh){const prior=JSON.parse(fs.readFileSync(path.join(source,'exercise-ipc.json')));assert(!prior.some(row=>['correctMemory','deleteMemory','importLegacyMemory'].includes(row.action)),'Source is an unchanged owned legacy-only fixture, not a mutation seed');}
 const app=path.join(root,'app'),temp=path.join(root,'tmp'),home=path.join(root,'home'),project=o.projectRoot;for(const d of [app,temp,home])fs.mkdirSync(d,{recursive:true});fs.cpSync(o.appRoot,app,{recursive:true});
 const data=path.join(app,path.relative(o.appRoot,o.projectData)),memory=path.join(data,'memory'),legacy=path.join(memory,'memory_items.json'),legacySha=sha(legacy),config=path.join(app,'.reverie/config.json'),configSha=sha(config),seed=JSON.parse(fs.readFileSync(path.join(source,'seed.json'))),id=seed.record.id;
-assert(!fs.existsSync(path.join(memory,'rust-3.0.sqlite3')));const requests=[],checks=[],servers=[],save=(f,x)=>fs.writeFileSync(path.join(root,f),JSON.stringify(x,null,2)+'\n');
-for(const port of new Set(JSON.parse(fs.readFileSync(config)).models.map(m=>{const u=new URL(m.base_url);assert(['127.0.0.1','localhost'].includes(u.hostname));return Number(u.port);}))) {const s=http.createServer((req,res)=>{requests.push({method:req.method,path:req.url});res.writeHead(409);res.end('No model/directory/service replay is allowed.');});await new Promise((resolve,reject)=>{s.once('error',reject);s.listen(port,'127.0.0.1',resolve);});servers.push(s);}
+assert(!fs.existsSync(path.join(memory,'rust-3.0.sqlite3')));if(fresh)assert.equal(legacySha,seed.legacy_sha256);const save=(f,x)=>fs.writeFileSync(path.join(root,f),JSON.stringify(x,null,2)+'\n');
+for(const port of new Set(JSON.parse(fs.readFileSync(config)).models.map(m=>{const u=new URL(m.base_url);assert(['127.0.0.1','localhost'].includes(u.hostname));return Number(u.port);}))) {
+  if(fresh)assert.equal(port,servers[0].address().port);
+  else await guard(port);
+}
 const env={...process.env,HOME:home,USERPROFILE:home,TEMP:temp,TMP:temp,GIT_CEILING_DIRECTORIES:[root,path.dirname(project)].join(path.delimiter),REVERIE_APP_ROOT:app,HTTP_PROXY:'',HTTPS_PROXY:'',ALL_PROXY:'',http_proxy:'',https_proxy:'',all_proxy:'',NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'};
 const require=createRequire(import.meta.url),pty=require(path.resolve('ReverieCli-ui/node_modules/node-pty')),{Terminal}=require(path.resolve('ReverieCli-ui/node_modules/@xterm/headless')),display=new Terminal({allowProposedApi:true,cols:110,rows:30,scrollback:10000}),rendered=observeTerminal(display);
-let terminal,exit,bridge,output='',killedOnFailure=false;let holder;const lockExits=[],lockScript=path.resolve('.runtime/kst-1205/continuation09-memory/delivery01/verification/scripts/continuation09-memory/inputs/hold-memory-lock.ps1');assert(fs.existsSync(lockScript));
-const verifiers=[process.argv[1],'scripts/verification/rust-bridge-client.mjs','scripts/verification/rust-connectors-tui-output.mjs',lockScript].map(file=>({path:path.resolve(file),sha256:sha(file)}));save('verification-manifest.json',verifiers);fs.mkdirSync(path.join(root,'verifiers'));for(const row of verifiers)fs.copyFileSync(row.path,path.join(root,'verifiers',path.basename(row.path)));
-const native=[],replies=display.onData(bytes=>terminal?.write(bytes)),resources=()=>Object.fromEntries(['MessagePort','PipeWrap'].map(name=>[name,process.getActiveResourcesInfo().filter(x=>x===name).length])),baseline=resources(),started_at=new Date().toISOString();
+let terminal,exit,bridge,output='',killedOnFailure=false;let holder;const lockExits=[],lockScript=path.resolve(fresh?'scripts/verification/hold-memory-lock.ps1':'.runtime/kst-1205/continuation09-memory/delivery01/verification/scripts/continuation09-memory/inputs/hold-memory-lock.ps1');assert(fs.existsSync(lockScript));
+const verifiers=[process.argv[1],'scripts/verification/rust-memory-mutation-fixture.mjs','scripts/verification/rust-recovery-candidate.mjs','scripts/verification/rust-builtin-distribution-smoke.mjs','scripts/verification/rust-bridge-client.mjs','scripts/verification/rust-connectors-tui-output.mjs',lockScript].map(file=>({path:path.resolve(file),sha256:sha(file)}));save('verification-manifest.json',verifiers);fs.mkdirSync(path.join(root,'verifiers'));for(const row of verifiers)fs.copyFileSync(row.path,path.join(root,'verifiers',path.basename(row.path)));
+const native=[],replies=display.onData(bytes=>terminal?.write(bytes)),resources=()=>Object.fromEntries(['MessagePort','PipeWrap'].map(name=>[name,process.getActiveResourcesInfo().filter(x=>x===name).length]));
+// Standard output/error acquire their own PipeWraps lazily when run under a
+// redirected host. Establish those before the ConPTY resource baseline.
+void process.stdout;
+void process.stderr;
+const baseline=resources(),started_at=new Date().toISOString();
 async function wait(predicate,label){const end=Date.now()+15000;while(Date.now()<end){if(await predicate())return;await delay(25);}throw Error('Timed out: '+label+'; exit='+JSON.stringify(exit));}
 async function command(text,expected){await wait(rendered.settled,'Settled terminal input');terminal.write('\x15');await delay(40);const mark=rendered.checkpoint();terminal.write(text+'\r');if(expected)await wait(()=>rendered.freshText(mark).includes(expected),expected);return mark;}
 function stored(){const db=new DatabaseSync(path.toNamespacedPath(path.join(memory,'rust-3.0.sqlite3')),{readOnly:true});try{const table=name=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);return{revision:Number(db.prepare("SELECT value FROM memory_meta WHERE key='revision'").get().value),items:db.prepare('SELECT payload FROM memories ORDER BY id').all().map(r=>JSON.parse(r.payload)),events:table('memory_events')?db.prepare('SELECT payload FROM memory_events ORDER BY id').all().map(r=>JSON.parse(r.payload)):[],tombstones:table('memory_tombstones')?db.prepare('SELECT id FROM memory_tombstones ORDER BY id').all():[],integrity:db.prepare('PRAGMA integrity_check').get().integrity_check};}finally{db.close();}}
@@ -47,6 +76,13 @@ try{
   for(const record of [replacement.id,reviewedId,id]){await command('/context memory','Project MemoryOS raw stored management');await command('/context memory delete '+record+' hard','Review Memory deletion');await confirm('Hard deletion of inactive item');}const final=stored();assert.equal(final.items.length,0);assert.equal(final.tombstones.length,3);assert.equal(final.integrity,'ok');assert(final.events.some(row=>row.event_type==='memory_corrected'&&row.payload.content===content));checks.push('Actual soft/repeated-soft/hard deletion keeps unchanged revisions truthful and allows deleted/superseded hard removal while preserving exact source events/tombstones.');
   await command('/quit');await wait(()=>exit,'Natural TUI exit');assert.equal(exit.exitCode,0);assert.equal(requests.length,0);assert.equal(sha(config),configSha);assert.equal(sha(legacy),legacySha);assert.deepEqual(tree(o.appRoot),sourceBefore);
   bridge=startBridge(executable,project,app,env);await bridge.ready;const cold=await bridge.request('getMemoryManagement',{projectRoot:project,operationId:randomUUID()});native.push(cold);assert.equal(cold.type,'memory.management');assert.equal(cold.memory.snapshot.native_items.length,0);assert.equal(cold.memory.snapshot.native_revision,final.revision);await bridge.request('shutdown');const closed=await bridge.closed;assert.equal(closed.code,0);bridge=undefined;assert.deepEqual(stored(),final);assert.equal(requests.length,0);replies.dispose();display.dispose();await wait(()=>{const now=resources();return Object.keys(baseline).every(k=>now[k]<=baseline[k]);},'Natural ConPTY worker/pipe resource baseline');checks.push('Cold SDK/readonly SQLite preserve final state with zero HTTP/replay and ConPTY MessagePort/PipeWrap return to baseline before natural driver exit.');
-  save('report.json',{passed:true,started_at,ended_at:new Date().toISOString(),checks,executable,executable_sha256:sha(executable),source_case:source,source_options_sha256:sha(path.join(source,'exercise-options.json')),source_fixture_original_report_passed:JSON.parse(fs.readFileSync(path.join(source,'exercise.json'))).passed,source_scope:'Only unchanged legacy-owned input reused from original observer failure; no success result is borrowed.',process:{pid,exit},cold:closed,concurrent_native:concurrentExit,requests,lock_exits:lockExits,verifiers,stored:final,resources:{baseline,after:resources()},scope:'Actual Windows ConPTY user-client Memory import/correction/soft/hard/cold consumer; no model/service/physical terminal/DPI/IME/final bundle claim. Positive pending Stop/Cancel use the native Memory lock; raw terminal receipts and readonly state prove cancellation before lock release. Terminal IPC delivery is not synthetically delayed.'});console.log(JSON.stringify({passed:true,checks:checks.length,root}));
+  if(fresh){
+    assert.deepEqual(recoveryCandidate(path.dirname(executable),undefined,args).evidence,frozen.evidence);
+    assert.equal(requests.length,0);
+    for(const row of verifiers)assert.equal(sha(row.path),row.sha256);
+    assert.deepEqual(tree(o.appRoot),sourceBefore);
+  }
+  const sourceEvidence=fresh?{...frozen.evidence,source_bootstrap_sha256:sha(path.join(source,'bootstrap.json')),source_seed_sha256:sha(path.join(source,'seed.json')),source_scope:'New synthetic legacy record in a private SDK project. Only the copied app is mutated.'}:{source_options_sha256:sha(path.join(source,'exercise-options.json')),source_fixture_original_report_passed:JSON.parse(fs.readFileSync(path.join(source,'exercise.json'))).passed,source_scope:'Only unchanged legacy-owned input reused from original observer failure; no success result is borrowed.'};
+  save('report.json',{passed:true,started_at,ended_at:new Date().toISOString(),checks,executable,executable_sha256:sha(executable),source_case:source,...sourceEvidence,process:{pid,exit},cold:closed,concurrent_native:concurrentExit,requests,lock_exits:lockExits,verifiers,stored:final,resources:{baseline,after:resources()},scope:'Actual Windows ConPTY user-client Memory import/correction/soft/hard/cold consumer; no model/service/physical terminal/DPI/IME/final bundle claim. Positive pending Stop/Cancel use the native Memory lock; raw terminal receipts and readonly state prove cancellation before lock release. Terminal IPC delivery is not synthetically delayed.'});console.log(JSON.stringify({passed:true,checks:checks.length,root}));
 }catch(error){save('failed.json',{passed:false,started_at,error:String(error.stack||error),checks,exit});console.error(error);process.exitCode=1;}
 finally{await release().catch(error=>{save('lock-cleanup-error.json',{error:String(error)});process.exitCode=1;});save('lock-exits.json',lockExits);save('native.json',native);save('http.json',requests);save('screen.json',{screen:rendered.screen(),viewport:rendered.viewport()});fs.writeFileSync(path.join(root,'terminal.txt'),output);replies.dispose();display.dispose();if(terminal&&!exit){killedOnFailure=true;terminal.kill();}if(bridge?.child.exitCode===null){bridge.child.stdin.end();await bridge.closed;}for(const s of servers){s.closeAllConnections();await new Promise(resolve=>s.close(resolve));}save('cleanup.json',{killed_on_failure:killedOnFailure,exit,resources:resources()});}

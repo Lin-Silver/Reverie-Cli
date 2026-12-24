@@ -1,12 +1,11 @@
 import type { WebContents } from "electron";
-import { downloadLink } from "./browser-download";
+import { lstat } from "node:fs/promises";
+import { downloadBlob, downloadLink, downloadPost } from "./browser-download";
 import type { BrowserAction, PageObservation } from "../src/generated/core-types";
 import { saveBrowserImage } from "./browser-artifacts";
-import { FOCUS_ELEMENT_FUNCTION, OBSERVE_FUNCTION, RESOLVE_ELEMENT_FUNCTION, SCROLL_FUNCTION, VERIFY_FOCUSED_ELEMENT_FUNCTION, VERIFY_KEY_FUNCTION, VERIFY_OBSERVATION_FUNCTION } from "./browser-observation";
-import { browserUrl, observedPage, pngDimensions, type ObservedPage } from "./browser-policy";
-
-const world = "reverie-browser-observer";
-const binding = "__reverieInvalidate";
+import { FOCUS_ELEMENT_FUNCTION, RESOLVE_ELEMENT_FUNCTION, SCROLL_FUNCTION, SUBMIT_POST_FORM_FUNCTION, VERIFY_FOCUSED_ELEMENT_FUNCTION, VERIFY_KEY_FUNCTION } from "./browser-observation";
+import { browserUrl, pngDimensions, type ObservedPage } from "./browser-policy";
+import { BrowserFrames, type BrowserFrame } from "./browser-frames";
 const keys = {
   enter: ["Enter",13], tab: ["Tab",9], escape: ["Escape",27], backspace: ["Backspace",8], delete: ["Delete",46],
   space: [" ",32], arrow_up: ["ArrowUp",38], arrow_down: ["ArrowDown",40], arrow_left: ["ArrowLeft",37], arrow_right: ["ArrowRight",39],
@@ -16,7 +15,8 @@ const keys = {
 export type HistoryAction = "back" | "forward" | "reload";
 
 /** Electron's history methods return before Chromium commits the navigation. */
-export async function navigateHistory(contents: WebContents, action: HistoryAction, begin: () => void) {
+export async function navigateHistory(contents: WebContents, action: HistoryAction, begin: () => void, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const history = contents.navigationHistory;
   const offset = action === "back" ? -1 : action === "forward" ? 1 : 0;
   const index = history.getActiveIndex() + offset;
@@ -24,8 +24,12 @@ export async function navigateHistory(contents: WebContents, action: HistoryActi
   if (!entry || !browserUrl(entry.url) || contents.isLoadingMainFrame()) throw new Error("Browser history entry is unavailable.");
 
   await new Promise<void>((resolve, reject) => {
+    let settled = false;
     function finish(error?: Error) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       contents.off("did-finish-load", loaded);
       contents.off("did-navigate-in-page", inPage);
       contents.off("did-fail-load", failed);
@@ -44,12 +48,20 @@ export async function navigateHistory(contents: WebContents, action: HistoryActi
       if (mainFrame) interrupted();
     }
     function interrupted() { finish(new Error("Browser navigation did not complete.")); }
-    const timer = setTimeout(interrupted, 45000);
+    function abort() {
+      if (settled) return;
+      // Detach first: stop() can emit loading events synchronously.
+      interrupted();
+      try { contents.stop(); }
+      catch { /* The guest may already be tearing down. */ }
+    }
+    const timer = setTimeout(abort, 45000);
     contents.once("did-finish-load", loaded);
     contents.on("did-navigate-in-page", inPage);
     contents.on("did-fail-load", failed);
     contents.once("destroyed", interrupted);
     contents.once("render-process-gone", interrupted);
+    signal?.addEventListener("abort", abort, {once:true});
     try {
       begin();
       if (offset) history.goToOffset(offset); else contents.reload();
@@ -57,85 +69,155 @@ export async function navigateHistory(contents: WebContents, action: HistoryActi
   });
 }
 
+export async function navigateTo(contents: WebContents, url: string, begin: () => void, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const stop = () => contents.stop();
+  signal.addEventListener("abort",stop,{once:true});
+  try { begin(); await contents.loadURL(url); signal.throwIfAborted(); }
+  finally { signal.removeEventListener("abort",stop); }
+}
+
+async function captureHiddenPng(contents: WebContents, check: () => void): Promise<Buffer> {
+  const retryable = (error: unknown) => /UnknownVizError/i.test(error instanceof Error ? error.message : String(error));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const png = (await contents.capturePage()).toPNG();
+      if (png.length > 0 || attempt >= 5) return png;
+    } catch (error) {
+      if (!retryable(error) || attempt >= 5) throw error;
+    }
+    check();
+    await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+    check();
+  }
+}
+
 /** The guest page never receives the adapter token or a caller-supplied expression. */
 export class BrowserPage {
-  private snapshot?: { id: string; context: number; page?: ObservedPage };
+  private frames: BrowserFrames;
+  private snapshot?: { id: string; page?: ObservedPage; references: Map<string, {frame:BrowserFrame;localId:string;point:{x:number;y:number};bounds:PageObservation["elements"][number]["bounds"]}> };
 
   constructor(private contents: WebContents, private invalidate: () => void) {
-    contents.debugger.on("message", (_event, method, params) => {
-      const snapshot = this.snapshot;
-      if (method === "Runtime.bindingCalled" && snapshot && params.name === binding && params.executionContextId === snapshot.context
-        && params.payload === JSON.stringify({ observation_id: snapshot.id })) this.invalidate();
-    });
+    this.frames = new BrowserFrames(contents,invalidate);
   }
 
   async init() {
-    await this.contents.debugger.sendCommand("Runtime.addBinding", { name: binding, executionContextName: world });
+    await this.frames.init();
   }
 
-  private async call(fn: string, args: unknown[], target: { executionContextId: number } | { objectId: string }, byValue = true) {
-    const reply = await this.contents.debugger.sendCommand("Runtime.callFunctionOn", {
-      ...target, functionDeclaration: fn, arguments: args.map(value => ({ value })), returnByValue: byValue,
-    });
-    if (reply.exceptionDetails) throw new Error("Browser document changed.");
-    return reply.result;
-  }
-
-  async observe(id: string, root: string, visible: boolean, check: () => void): Promise<Omit<PageObservation, "tab">> {
+  async observe(id: string, root: string, visible: boolean, check: () => void, postDownload = false): Promise<Omit<PageObservation, "tab">> {
     const debug = this.contents.debugger;
-    const tree = await debug.sendCommand("Page.getFrameTree");
-    const frameId = tree.frameTree.frame.id as string;
-    const { executionContextId } = await debug.sendCommand("Page.createIsolatedWorld", { frameId, worldName: world });
-    const snapshot = this.snapshot = { id, context: executionContextId };
-    const target = { executionContextId };
-    const page = observedPage((await this.call(OBSERVE_FUNCTION, [id,binding], target)).value, frameId);
+    await this.frames.release();
+    const snapshot = this.snapshot = {id,references:new Map()} as NonNullable<BrowserPage["snapshot"]>;
+    const frames = await this.frames.observe(id);
+    const page: ObservedPage = {viewport:frames[0].page.viewport,elements:[]};
+    for (const [index,frame] of frames.entries()) for (const item of frame.page.elements) {
+      if (page.elements.length >= 256) break;
+      const projected = await this.frames.project(id,frame,item.point,item.element.bounds);
+      if (!projected) continue;
+      const elementId = "f" + index + "_" + item.element.element_id;
+      snapshot.references.set(elementId,{frame,localId:item.element.element_id,point:item.point,bounds:item.element.bounds});
+      page.elements.push({element:{...item.element,element_id:elementId,bounds:projected.bounds},point:projected.point});
+    }
     check();
     // CDP waits for the first frame of a visible guest. A hidden guest needs
-    // Electron's capturePage to wake its compositor without selecting the view.
+    // Electron's capturePage to wake its compositor without selecting the view;
+    // software Viz can transiently reject the first hidden capture with UnknownVizError.
     const png = visible
       ? Buffer.from((await debug.sendCommand("Page.captureScreenshot", {format:"png",captureBeyondViewport:false})).data,"base64")
-      : (await this.contents.capturePage()).toPNG();
+      : await captureHiddenPng(this.contents, check);
     const size = pngDimensions(png);
-    if (snapshot !== this.snapshot || !(await this.call(VERIFY_OBSERVATION_FUNCTION, [id], target)).value) throw new Error("Browser observation expired.");
+    if (snapshot !== this.snapshot) throw new Error("Browser observation expired.");
+    await this.frames.verify(id);
     check();
     await saveBrowserImage(root, id, png);
     check();
     this.snapshot = { ...snapshot, page };
-    return { viewport: page.viewport, elements: page.elements.map(item => item.element), screenshot: { image_id: id, returned_width: size.width,
+    return { viewport: page.viewport, elements: page.elements.map(({element}) => {
+      if (postDownload) return element;
+      const {post_download_url: _privateUrl, ...legacy} = element;
+      return legacy;
+    }), screenshot: { image_id: id, returned_width: size.width,
       returned_height: size.height, capture: { x: 0, y: 0, width: page.viewport.width, height: page.viewport.height } } };
   }
 
   async act(action: Exclude<BrowserAction, {action:"open"|"list"|"observe"}>, begin: () => void, signal: AbortSignal) {
     const snapshot = this.snapshot;
     if (!snapshot?.page || action.target.observation_id !== snapshot.id) throw new Error("Browser observation expired.");
-    const target = { executionContextId: snapshot.context }, debug = this.contents.debugger;
-    const verify = action.action === "key" ? VERIFY_KEY_FUNCTION : VERIFY_OBSERVATION_FUNCTION;
-    if (!(await this.call(verify, [snapshot.id], target)).value) throw new Error("Browser observation expired.");
+    const debug = this.contents.debugger;
     const element = "element_id" in action && action.element_id ? snapshot.page.elements.find(item => item.element.element_id === action.element_id) : undefined;
+    const reference = element && snapshot.references.get(element.element.element_id);
+    let frame = reference?.frame || this.frames.frames[0];
+    const call = (fn:string,args:unknown[],objectId?:string,byValue=true) => this.frames.call(fn,args,frame,objectId,byValue);
     let objectId: string | undefined;
     try {
+      signal.throwIfAborted();
+      await this.frames.verify(snapshot.id);
+      if (reference) {
+        const projected = await this.frames.project(snapshot.id,frame,reference.point,reference.bounds);
+        if (!projected || JSON.stringify(projected.point) !== JSON.stringify(element!.point)
+          || JSON.stringify(projected.bounds) !== JSON.stringify(element!.element.bounds)) throw new Error("Browser frame changed.");
+      }
+      if (action.action === "key") {
+        for (const candidate of this.frames.frames) {
+          if ((await this.frames.call("function () { return document.hasFocus() && document.activeElement?.tagName !== 'IFRAME'; }",[],candidate)).value) frame = candidate;
+        }
+        if (!(await call(VERIFY_KEY_FUNCTION,[snapshot.id])).value) throw new Error("Browser focus changed.");
+      }
+      if (action.action === "download_post") {
+        if (!element) throw new Error("Unknown browser export control.");
+        objectId = (await call(RESOLVE_ELEMENT_FUNCTION,
+          [snapshot.id, reference!.localId, action.action, action.origin, false, action.url], undefined, false)).objectId;
+        if (!objectId) throw new Error("Browser export form changed.");
+        await downloadPost(this.contents, action.url, action.path, signal, async () => {
+          signal.throwIfAborted();
+          begin();
+          const submitted = await call(SUBMIT_POST_FORM_FUNCTION,
+            [snapshot.id, reference!.localId, action.origin, action.url]);
+          if (!submitted.value) throw new Error("Browser export form changed before submission.");
+        });
+        return;
+      }
       if ("element_id" in action && action.element_id) {
         if (!element) throw new Error("Unknown browser element.");
-        objectId = (await this.call(RESOLVE_ELEMENT_FUNCTION, [snapshot.id, action.element_id, action.action, action.action === "upload" ? action.origin : null], target, false)).objectId;
+        let directory = false;
+        if (action.action === "upload") {
+          // The core has already approved and snapshotted this path. Do not
+          // follow a link or guess the upload type from the page or filename.
+          const staged = await lstat(action.path);
+          if (staged.isSymbolicLink() || (!staged.isFile() && !staged.isDirectory())) {
+            throw new Error("Browser upload requires a staged file or directory.");
+          }
+          directory = staged.isDirectory();
+          signal.throwIfAborted();
+        }
+        objectId = (await call(RESOLVE_ELEMENT_FUNCTION, [snapshot.id, reference!.localId, action.action, action.action === "upload" ? action.origin : null, directory], undefined, false)).objectId;
         if (!objectId) throw new Error("Browser element changed.");
       }
       if (action.action === "back" || action.action === "forward" || action.action === "reload") {
-        await navigateHistory(this.contents, action.action, begin);
+        await navigateHistory(this.contents, action.action, begin, signal);
         return;
       }
       if (action.action === "download") {
-        const url = (await this.call("function () { return this.href; }", [], {objectId: objectId!})).value;
+        const url = (await call("function () { return this.href; }", [], objectId!)).value;
+        if (typeof url === "string" && url.startsWith("blob:")) {
+          await downloadBlob(this.contents, url, action.path, signal, begin, element!.element.origin);
+          return;
+        }
         if (!browserUrl(url) || url === "about:blank") throw new Error("Choose an HTTP(S) download link.");
         begin();
-        await downloadLink(this.contents, url, action.path, signal);
+        await downloadLink(this.contents, url, action.path, signal, element!.element.origin);
+        return;
+      }
+      if (action.action === "navigate") {
+        await navigateTo(this.contents,action.url,begin,signal);
         return;
       }
       begin();
       switch (action.action) {
         case "upload":
-          await debug.sendCommand("DOM.setFileInputFiles", {objectId, files:[action.path]});
+          await debug.sendCommand("DOM.setFileInputFiles", {objectId, files:[action.path]}, frame.session);
           break;
-        case "navigate": await this.contents.loadURL(action.url); break;
         case "close": break; // The owner disposes the verified guest.
         case "click": {
           const point = element!.point;
@@ -145,8 +227,8 @@ export class BrowserPage {
         }
         case "type": {
           if (!element?.element.editable || !objectId) throw new Error("Browser element is not editable.");
-          if (!(await this.call(FOCUS_ELEMENT_FUNCTION, [action.replace], {objectId})).value ||
-              !(await this.call(VERIFY_FOCUSED_ELEMENT_FUNCTION, [action.element_id], {objectId})).value) throw new Error("Browser focus changed.");
+          if (!(await call(FOCUS_ELEMENT_FUNCTION, [action.replace], objectId)).value ||
+              !(await call(VERIFY_FOCUSED_ELEMENT_FUNCTION, [reference!.localId], objectId)).value) throw new Error("Browser focus changed.");
           await debug.sendCommand("Input.insertText", {text:action.text});
           break;
         }
@@ -158,14 +240,15 @@ export class BrowserPage {
           break;
         }
         case "scroll": {
-          const result = await this.call(SCROLL_FUNCTION, [snapshot.id,action.element_id,action.delta_x,action.delta_y], objectId ? {objectId} : target);
+          const result = await call(SCROLL_FUNCTION, [snapshot.id,reference?.localId ?? null,action.delta_x,action.delta_y], objectId);
           if (!result.value) throw new Error("Browser scroll target changed.");
           break;
         }
       }
     } finally {
       this.snapshot = undefined;
-      if (objectId) await debug.sendCommand("Runtime.releaseObject", {objectId}).catch(() => {});
+      if (objectId) await debug.sendCommand("Runtime.releaseObject", {objectId}, frame.session).catch(() => {});
+      await this.frames.release();
     }
   }
 }

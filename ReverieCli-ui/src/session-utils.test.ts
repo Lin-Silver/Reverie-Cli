@@ -323,3 +323,35 @@ describe("view timeline reconstruction", () => {
     expect(rows[0].kind).toBe("activity");
   });
 });
+
+describe("gap-page completeness", () => {
+  const messages = Array.from({length:7},(_,i)=>({role:"user",content:"synthetic-"+i}));
+  const previous={...session(messages.slice(0,2)),before:null,total:2,revision:1};
+  const incoming={...session(messages.slice(5)),before:5,total:7,revision:2};
+  const page={...session(messages.slice(2,5)),before:2,total:7,revision:2};
+  it.each([
+    ["short", {messages:page.messages.slice(0,2)}],
+    ["overlong", {messages:messages.slice(1,5)}],
+    ["contradictory total", {total:8}],
+    ["negative cursor", {before:-1,messages:messages.slice(0,6)}],
+  ] as const)("does not certify a %s gap reply as a fully loaded transcript", async (_case,patch)=>{
+    const requested:number[]=[];
+    await expect(refreshSessionWindow(previous,incoming,async cursor=>{
+      requested.push(cursor);
+      return {...page,...patch};
+    })).rejects.toThrow("Conversation changed while refreshing history; reload it.");
+    expect(requested).toEqual([5]);
+    expect(previous.messages).toEqual(messages.slice(0,2));
+  });
+  it("merges a valid gap page overlapping the loaded window without duplicating rows", async()=>{
+    const loaded=await refreshSessionWindow(previous,incoming,async()=>({...page,before:1,messages:messages.slice(1,5)}));
+    expect(loaded.messages).toEqual(messages);
+    expect(loaded.before).toBeNull();
+    expect(loaded.messages[0]).toBe(previous.messages[0]);
+  });
+  it("retains a contiguous compatible gap without requiring an old reply to report a total", async()=>{
+    const loaded=await refreshSessionWindow(previous,incoming,async()=>({...page,total:undefined}));
+    expect(loaded.messages).toEqual(messages);
+    expect(loaded.before).toBeNull();
+  });
+});

@@ -92,7 +92,7 @@ WStyle application defaults are saved in `<app_root>/.reverie/config.json` under
 
 `/wstyle use ... --global` changes application defaults; unflagged selection targets the bound novel, or defaults if there is no active novel. Legacy single strings migrate to ordered lists, duplicate IDs are removed, and unavailable IDs remain visible for correction. Atomic saves preserve other configuration fields. Invalid configuration is reported and unsafe overwrite is refused.
 
-New native novels default to a `chapter_target_chars` of 10000 and a separate `chapter_minimum_chars` of 5000. These are persisted in the native project state, not duplicated in application preferences. Existing projects and explicitly supplied short-chapter settings keep their original gates. See [WStyle](../WSTYLE.md) and [Writer quality](../writer_mode.md#quality-and-evaluation) for command, storage, budget and recovery details.
+New native novels default to a `chapter_target_chars` of 6000, a separate `chapter_minimum_chars` of 3000, and a hard maximum of 20000 non-whitespace characters. These are persisted in the native project state, not duplicated in application preferences. Existing saved projects keep their original gates. Explicit short-chapter targets in new projects retain the delivery minimum rule with the maximum. Full native product verification for this development policy is pending. See [WStyle](../WSTYLE.md) and [Writer quality](../writer_mode.md#quality-and-evaluation) for command, storage, budget and recovery details.
 
 ## Top-Level Config Structure
 

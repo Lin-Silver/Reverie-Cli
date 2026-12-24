@@ -86,6 +86,23 @@ pub(crate) fn models_url(record: &Value) -> io::Result<String> {
         return Ok(base);
     }
     if normalize_format(first_text(record, &["format", "provider"])) == "gemini" {
+        let parse = |value: &str| {
+            reqwest::Url::parse(value).map_err(|_| invalid("Invalid Gemini model catalog URL"))
+        };
+        let mut url = parse(&base)?;
+        // Only the documented Gemini list parameters are carried into the
+        // catalog request. Credentials still come from the existing headers.
+        let pagination: Vec<_> = ["pageSize", "pageToken"]
+            .into_iter()
+            .filter_map(|name| {
+                url.query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| (name, value.into_owned()))
+            })
+            .collect();
+        url.set_query(None);
+        url.set_fragment(None);
+        let base = base_url(url.as_str());
         let tail = base.rsplit('/').next().unwrap_or_default();
         let version = tail.strip_prefix('v').unwrap_or_default();
         let major_end = version
@@ -98,9 +115,16 @@ pub(crate) fn models_url(record: &Value) -> io::Result<String> {
         };
         let explicit = major_end > 0
             && (rest.is_empty() || numbered_suffix("beta") || numbered_suffix("alpha"));
-        if !explicit {
-            return Ok(format!("{base}/v1beta/models"));
+        let suffix = if explicit {
+            "/models"
+        } else {
+            "/v1beta/models"
+        };
+        let mut endpoint = parse(&format!("{base}{suffix}"))?;
+        if !pagination.is_empty() {
+            endpoint.query_pairs_mut().extend_pairs(pagination);
         }
+        return Ok(endpoint.to_string());
     }
     Ok(format!("{base}/models"))
 }
@@ -944,6 +968,16 @@ pub(crate) fn hydrate(index: &Path, legacy_root: &Path, config: &mut Value) -> i
     }
     config["custom_providers"] = section;
     Ok(())
+}
+
+#[cfg(test)]
+fn test_directory(prefix: &str) -> tempfile::TempDir {
+    let root =
+        std::env::var_os("REVERIE_TEST_TEMP").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .unwrap()
 }
 
 #[cfg(test)]

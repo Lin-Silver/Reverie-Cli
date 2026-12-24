@@ -1,11 +1,15 @@
 import { UserQuestionPanel, type UserInputRequest, type UserQuestionDraft } from "./UserQuestionPanel";
 import { FloatingMenu } from "./FloatingMenu";
 import { ComposerAction } from "./ComposerAction";
+import { ModelWriteQueue } from "./model-write-queue";
 import { AiOPanel } from './AiOPanel';
 import { VirtualSessionList } from './VirtualSessionList';
+import { ReadingWidthPicker } from './ReadingWidthPicker';
+import { readPresentationCache, usePresentationCacheMirror } from "./presentation-cache";
 import { ApiKeyEnvironmentField } from "./ApiKeyEnvironmentField";
 import { MediaSettings } from "./MediaSettings";
 import { SkillReader, type SkillReaderOwner } from "./SkillReader";
+import { SkillCatalogueDiagnostics } from "./SkillCatalogueDiagnostics";
 import { RequestHeadersEditor } from "./RequestHeadersEditor";
 import {ContextEngineView,DEFAULT_CONTEXT_DRAFT,type ContextResourceDraft} from './ContextEngineView';
 import {PageNavigation} from './PageNavigation';
@@ -16,9 +20,14 @@ import {useConnectors} from './connector-state';
 import {PluginsView} from './PluginsView';
 import {usePlugins} from './plugin-state';
 import {useRecovery, type RecoveryOwner} from './recovery-state';
+import {RecoveryLedgerNotice} from './RecoveryLedgerNotice';
+import {recoveryOverview} from './recovery-overview';
 import {useDialogFocus} from './dialog-focus';
-import type { CoreContextUsage as ContextUsage } from './core-protocol';
+import type { CoreContextUsage as ContextUsage, SessionSearchResult } from './core-protocol';
+import { sessionSearchSnippet } from './session-search-snippet';
 import { parseComputerResult } from "./computer-result";
+import { browserDeliveryLabel, isOrdinaryBrowserDownloadArguments, parseBrowserActivityFailure, parseBrowserDownloadReceipt, parseSavedBrowserFailure } from "./browser-result";
+import { formatWriterReceiptToolResult, formatWriterReportedResult } from "./writer-reported-result";
 import { AvatarEditor, UserAvatar } from "./AvatarEditor";
 import { StarterActions, WelcomeHeader } from "./StartPage";
 import { UiVariantPicker } from "./UiVariantPicker";
@@ -44,6 +53,7 @@ import {
   Copy,
   Database,
   Download,
+  Eraser,
   Eye,
   EyeOff,
   FileText,
@@ -114,10 +124,12 @@ import { replyCommandOwner, type MarkdownCommandOwner } from "./markdown-command
 import { Workbench } from "./Workbench";
 import { SessionWorkbench } from "./SessionWorkbench";
 import { ConversationDisplay, DisplayPresets } from "./ConversationDisplay";
+import { subagentTimelineLabel, subagentTimelineRowKind } from "./subagent-timeline-kind";
 import TokenStatistics from "./TokenStatistics";
 import { ComposerSuggestions } from "./ComposerSuggestions";
 import { composerToken, slashOptions, type CompletionOption } from "./composer-completion";
-import { FileChanges } from "./FileChanges";
+import { DiffStatBadge } from "./DiffStatBadge";
+import { FileChanges, previewLineTotals, readableEntries } from "./FileChanges";
 import { InteractiveView } from "./InteractiveView";
 import { ViewPresentationProvider } from "./ViewPresentation";
 import type {
@@ -168,6 +180,11 @@ import {
   toolCallRecords,
   visibleSessionMessages,
 } from "./session-utils";
+import { formatSessionListTime } from "./session-list-time";
+import { formatAttachmentSize } from "./attachment-size";
+import { formatDesktopBuildProvenance } from "./desktop-build-provenance";
+import { formatSessionListSummary } from "./session-list-summary";
+import { displaySessionListTitle } from "./session-list-title";
 import { applyTheme, normalizeTheme, THEME_STORAGE_KEY, type ThemePreference } from "./theme";
 import {
   applyUiPreferences,
@@ -210,32 +227,58 @@ import {
   CUSTOM_SOURCE_ID,
   activeSourceId,
   applyModelSelection,
+  applyProviderCatalogRefresh,
   coreSourceId,
   customProviderIdOf,
   expandModelSources,
   isSelectedModel,
+  isUnambiguousCatalogSelection,
   modelReasoningForPicker,
   settingsModelSources,
 } from "./model-sources";
+import { nvidiaToolCallingLabel } from "./provider-tool-declaration";
+import { modelPickerEmptyLabel } from "./model-picker-empty-state";
 import { SessionCache } from "./session-cache";
+import { newComposerWaitReceipt, showComposerReplyWait } from "./ordinary-reply-wait";
 import {
   NEW_SESSION_DRAFT_ID,
   clearDraft,
   clearProjectDrafts,
   loadProjectDrafts,
+  normalizeProjectRoot,
   saveDraft,
   loadStructuredDraft,
   saveStructuredDraft,
 } from "./drafts";
 import { InputContext, AttachmentCards, QueueStrip, GoalSummary, useInputControls, type InputControls } from "./ComposerExtras";
-import { loadQueue, saveQueue, ownerKey, type QueuedMessage } from "./execution-state";
+import { loadQueue, saveQueue, rememberCompletedHead, ownerKey, type QueuedMessage } from "./execution-state";
 import { useSidebarOrganization } from "./sidebar-organization";
 import type { ComposerAttachment } from "../electron/attachments";
 import type { ApprovalDecision } from "./core-protocol";
 import type { GitWorkspaceStatus } from "../electron/git-workspace";
 
 type Toast = { id: number; kind: "success" | "error" | "info"; message: string };
-type ConversationRuntime = { live: LiveTurn | null; running: boolean; approval: Record<string, unknown> | null; question?: UserInputRequest | null; hostOwned?: boolean; runId?: string; nativeHistoryBoundaryReceived?: boolean; operation?: "prompt" | "compaction"; stopRequested?: boolean; controlStatus?: string; usage?: ContextUsage | null };
+const retainsTurnOnComposerStop = (runtime: ConversationRuntime | undefined, assistantId?: "aio") => !assistantId && runtime?.operation === "prompt";
+type ResumeRevision = NonNullable<SessionState["revision"]>;
+type ResumeCheck = {
+  root: string; sessionId: string; request?: symbol;
+  verified?: { revision: ResumeRevision; promptRun: unknown };
+};
+function isResumeRevision(revision: unknown): revision is ResumeRevision {
+  return typeof revision === "number" ? Number.isSafeInteger(revision) && revision >= 0
+    : typeof revision === "string" && revision.trim().length > 0;
+}
+function canApplyResumeRevision(incoming: SessionState, current: SessionState | undefined, replaceTranscript: boolean) {
+  const next = incoming.revision;
+  if (!isResumeRevision(next)) return false;
+  if (!current) return replaceTranscript;
+  const previous = current.revision;
+  if (isResumeRevision(previous) && next === previous) return true;
+  // Different opaque or missing revisions cannot order a recovery receipt.
+  return replaceTranscript && typeof next === "number" && typeof previous === "number"
+    && isResumeRevision(previous) && next > previous;
+}
+type ConversationRuntime = { queueBlocked?: boolean; refreshingHistory?: boolean; resumeCheck?: ResumeCheck; live: LiveTurn | null; running: boolean; approval: Record<string, unknown> | null; question?: UserInputRequest | null; hostOwned?: boolean; runId?: string; nativeHistoryBoundaryReceived?: boolean; operation?: "prompt" | "compaction"; stopRequested?: boolean; composerStopAttempted?: boolean; controlStatus?: string; usage?: ContextUsage | null };
 
 
 const REVERIE_MARK_URL = new URL("reverie-mark.png", document.baseURI).href;
@@ -327,10 +370,6 @@ function workspaceMention(value: string): string {
     : `@${normalized}`;
 }
 
-function formatFileSize(value: number): string {
-  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(value / 1024))} KB`;
-}
 
 function messageText(content: unknown, language: "zh-CN" | "en-US" = "zh-CN"): string {
   if (typeof content === "string") return content;
@@ -449,11 +488,17 @@ function LoadingScreen({ message = "正在连接 Reverie 内核" }: { message?: 
 }
 
 function ErrorScreen({ error, retry }: { error: string; retry: () => void }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
+  const newerDatabaseError = "Conversation database requires a newer Reverie version.";
+  const requiresUpgrade = error === newerDatabaseError ||
+    error === "Error invoking remote method 'core:request': Error: " + newerDatabaseError;
   return (
     <div className="loading-screen error-screen">
       <div className="error-glyph"><AlertCircle size={28} /></div>
       <h1>{t("无法启动 Reverie")}</h1>
+      {requiresUpgrade && <p>{language === "en-US"
+        ? "Open this conversation database with a newer version of Reverie."
+        : "请使用更新版本的 Reverie 打开这个会话数据库。"}</p>}
       <p>{error}</p>
       <button type="button" className="primary-button" onClick={retry}>
         <RefreshCw size={15} /> {t("重试")}
@@ -482,6 +527,7 @@ function PaneResizer({
   opposite,
   preview,
   commit,
+  cancel,
   overlay = false,
   gutter = 0,
 }: {
@@ -497,8 +543,9 @@ function PaneResizer({
   opposite: number;
   preview: (width: number) => void;
   commit: (width: number) => void;
+  cancel: () => void;
 }) {
-  const dragging = useRef(false);
+  const dragging = useRef<number | null>(null);
   const [active, setActive] = useState(false);
 
   /**
@@ -545,28 +592,35 @@ function PaneResizer({
       aria-valuemax={maximum}
       className={`pane-resizer ${edge === "left" ? "sidebar-resizer" : "inspector-resizer"} ${active ? "dragging" : ""}`}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || dragging.current !== null) return;
         event.preventDefault();
+        dragging.current = event.pointerId;
         capture(event.currentTarget, event.pointerId, true);
-        dragging.current = true;
         setActive(true);
       }}
       onPointerMove={(event) => {
-        if (!dragging.current) return;
+        if (dragging.current !== event.pointerId) return;
         preview(resolve(event.clientX));
       }}
       onPointerUp={(event) => {
-        if (!dragging.current) return;
-        dragging.current = false;
+        if (dragging.current !== event.pointerId) return;
+        dragging.current = null;
         setActive(false);
         capture(event.currentTarget, event.pointerId, false);
         commit(resolve(event.clientX));
       }}
-      onPointerCancel={() => {
-        if (!dragging.current) return;
-        dragging.current = false;
+      onPointerCancel={(event) => {
+        if (dragging.current !== event.pointerId) return;
+        dragging.current = null;
         setActive(false);
-        commit(width);
+        capture(event.currentTarget, event.pointerId, false);
+        cancel();
+      }}
+      onLostPointerCapture={(event) => {
+        if (dragging.current !== event.pointerId) return;
+        dragging.current = null;
+        setActive(false);
+        cancel();
       }}
       onDoubleClick={() => commit(fallback)}
       onKeyDown={(event) => {
@@ -682,16 +736,16 @@ function Sidebar({
         className={`session-item ${session.id === activeSessionId ? "active" : ""}`}
         onClick={() => openSession(session.id)}
         onDoubleClick={() => openSession(session.id)}
-        title={session.name}
+        title={displaySessionListTitle(session.name, language)}
       >
-        <span className="session-title">{session.name}</span>
+        <span className="session-title">{displaySessionListTitle(session.name, language)}</span>
         {sessionStatus(session.id) && <small className="session-state">{t({ running: "运行中", approval: "需审批", question: "等待回答", failed: "失败", unread: "完成未读", queued: "排队中" }[sessionStatus(session.id)] || "")}</small>}
-        <span className="session-meta">{t("session.count", { count: session.message_count, time: formatTime(session.updated_at, language) })}</span>
+        <span className="session-meta">{formatSessionListSummary(session.message_count, formatSessionListTime(session.updated_at, language) ?? t("未知"), language, t)}</span>
       </button>
       <button
         type="button"
         className="session-more"
-        aria-label={t("session.manage", { name: session.name })}
+        aria-label={t("session.manage", { name: displaySessionListTitle(session.name, language) })}
         aria-expanded={sessionMenuId === session.id}
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
@@ -839,7 +893,7 @@ function Sidebar({
                             </FloatingMenu>
                           )}
                         </div>
-                        {archivedOpen && <VirtualSessionList items={archivedSessions} activeId={activeSessionId} renderItem={session => renderSession(session, true)} />}
+                        {archivedOpen && <VirtualSessionList items={archivedSessions} activeId={activeSessionId} regionLabel={t("session.archivedVirtualList")} renderItem={session => renderSession(session, true)} />}
                       </div>
                     )}
                   </div>
@@ -883,6 +937,13 @@ function ModelPicker({
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement>(null);
   useDialogFocus(dialogRef, close);
+  const modelSearch = useRef<HTMLInputElement>(null);
+  const reasoningOptions = useRef<HTMLDivElement>(null);
+  const reasoningBack = useRef<HTMLButtonElement>(null);
+  const returnToModel = useRef<string | null>(null);
+  // The shared dialog focus effect defaults to the first control. For this
+  // window typing a model name is the primary action, not catalog refresh.
+  useEffect(() => { modelSearch.current?.focus(); }, []);
   const sources = useMemo(() => expandModelSources(state.models.sources), [state.models.sources]);
   const [sourceId, setSourceId] = useState(() => activeSourceId(sources, state.models.active_source));
   const [query, setQuery] = useState("");
@@ -918,6 +979,20 @@ function ModelPicker({
     setFirstModel(0);
     if (modelListRef.current) modelListRef.current.scrollTop = 0;
   }, [source?.id, query, models.length]);
+  useLayoutEffect(() => {
+    if (pendingSelection && reasoningOptions.current) {
+      const list = reasoningOptions.current;
+      const option = list.querySelector<HTMLButtonElement>("button.active:enabled")
+        ?? list.querySelector<HTMLButtonElement>("button:enabled");
+      (option ?? reasoningBack.current)?.focus();
+    } else if (returnToModel.current !== null) {
+      const key = returnToModel.current;
+      returnToModel.current = null;
+      const model = Array.from(modelListRef.current?.querySelectorAll<HTMLButtonElement>("button[data-model-key]:enabled") ?? [])
+        .find(option => option.dataset.modelKey === key);
+      (model ?? modelSearch.current)?.focus();
+    }
+  }, [pendingSelection]);
   if (!source) return null;
   const pendingReasoning = pendingSelection && modelReasoningForPicker(pendingSelection.source, pendingSelection.model);
   return (
@@ -953,11 +1028,14 @@ function ModelPicker({
                   <strong>{t("选择思考程度")}</strong>
                   <span>{pendingSelection.model.display_name}</span>
                 </div>
-                <button type="button" className="ghost-button" onClick={() => setPendingSelection(null)}>
+                <button ref={reasoningBack} type="button" className="ghost-button" onClick={() => {
+                  returnToModel.current = pendingSelection.model.profile_id || pendingSelection.model.id;
+                  setPendingSelection(null);
+                }}>
                   <ChevronLeft size={14} /> {t("返回模型列表")}
                 </button>
               </div>
-              <div className="model-option-list" aria-label={t("思考程度")}>
+              <div ref={reasoningOptions} className="model-option-list" aria-label={t("思考程度")}>
                 {pendingReasoning.options.map((option) => (
                   <button
                     type="button"
@@ -985,7 +1063,7 @@ function ModelPicker({
             </div>
             <div className="inline-search model-search">
               <Search size={14} />
-              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索模型")} autoFocus />
+              <input ref={modelSearch} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索模型")} />
             </div>
           </div>
           <div ref={modelListRef} className={`model-option-list${virtualized ? " virtualized" : ""}`} data-source={source.id}
@@ -997,9 +1075,10 @@ function ModelPicker({
               <button
                 type="button"
                 key={model.profile_id || model.id}
+                data-model-key={model.profile_id || model.id}
                 disabled={selecting || refreshing.has(source.id) || model.selectable === false || source.catalog_stale === true}
                 title={model.unavailable_reason || (source.catalog_stale ? t("provider.opencodeStale") : undefined)}
-                className={source.active && isSelectedModel(source, model) ? "active" : ""}
+                className={source.active && isUnambiguousCatalogSelection(source, model) ? "active" : ""}
                 style={virtualized ? { position: "absolute", top: (firstModel + index) * rowHeight + 10, left: 10, width: "calc(100% - 20px)", height: rowHeight } : undefined}
                 onClick={() => {
                   if (model.reasoning.options.length > 0) {
@@ -1018,10 +1097,10 @@ function ModelPicker({
                     {model.reasoning.control !== "none" ? ` · ${t(model.reasoning.control)}` : ""}
                   </small>
                 </div>
-                {source.active && isSelectedModel(source, model) && <Check size={16} />}
+                {source.active && isUnambiguousCatalogSelection(source, model) && <Check size={16} />}
               </button>
             ))}
-            {models.length === 0 && <div className="empty-list">{t("没有匹配的模型")}</div>}
+            {models.length === 0 && <div className="empty-list">{t(modelPickerEmptyLabel(source, refreshing.has(source.id)))}</div>}
           </div>
             </>
           )}
@@ -1171,28 +1250,70 @@ function Topbar({
   );
 }
 
-function GitBranchPicker({ status, busy, refresh, switchBranch, createBranch }: {
+function GitBranchPicker({ status, busy, refresh, switchBranch, createBranch, sessionId, projectRoot, assistantId, revision, onOpenChanges }: {
   status: GitWorkspaceStatus;
   busy: boolean;
   refresh: () => void;
   switchBranch: (name: string, remote: boolean) => void;
   createBranch: (name: string) => void;
+  sessionId?: string;
+  projectRoot?: string;
+  assistantId?: "aio";
+  revision?: unknown;
+  onOpenChanges?: () => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [newBranch, setNewBranch] = useState("");
+  const [codeDiff, setCodeDiff] = useState<{ scope: string; additions: number; deletions: number } | null>(null);
   const container = useRef<HTMLDivElement>(null);
+  const diffScope = sessionId && projectRoot ? JSON.stringify([projectRoot, assistantId, sessionId]) : "";
+  useEffect(() => {
+    if (!sessionId || !projectRoot) {
+      setCodeDiff(null);
+      return;
+    }
+    let current = true;
+    window.reverie.request("getFileChanges", { sessionId, projectRoot, ...(assistantId ? { assistantId } : {}) }).then(
+      response => {
+        if (!current) return;
+        if (!response || response.session_id !== sessionId || !readableEntries(response.changes)) {
+          setCodeDiff(null);
+          return;
+        }
+        const totals = previewLineTotals(response.changes);
+        if (totals.kind === "unknown") {
+          setCodeDiff(null);
+          return;
+        }
+        setCodeDiff({ scope: diffScope, additions: totals.additions, deletions: totals.deletions });
+      },
+      () => { if (current) setCodeDiff(null); },
+    );
+    return () => { current = false; };
+  }, [diffScope, sessionId, projectRoot, assistantId, revision]);
   const needle = query.trim().toLowerCase();
   const local = status.localBranches.filter((branch) => branch.toLowerCase().includes(needle));
   const remote = status.remoteBranches.filter((branch) => branch.toLowerCase().includes(needle));
+  const activeDiff = codeDiff?.scope === diffScope ? codeDiff : null;
   return <div className="git-statusbar" ref={container}>
     <button type="button" className="git-branch-trigger" title={status.repositoryRoot} aria-expanded={open} onClick={() => { setOpen((value) => !value); refresh(); }}>
       <GitBranch size={13} /><span>{status.currentBranch}</span>
       {status.dirtyCount > 0 && <small>{t("git.changes", { count: status.dirtyCount })}</small>}
       <ChevronDown size={12} />
     </button>
+    {activeDiff && (activeDiff.additions > 0 || activeDiff.deletions > 0) && (
+      <DiffStatBadge
+        compact
+        className="git-statusbar-diff"
+        additions={activeDiff.additions}
+        deletions={activeDiff.deletions}
+        title={t("AI 文件改动")}
+        onClick={onOpenChanges}
+      />
+    )}
     {open && <FloatingMenu className="git-branch-menu" close={() => setOpen(false)} side="top" label={t("Git 分支")}>
       <label className="git-branch-search"><Search size={14} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索分支")} aria-label={t("搜索分支")} /></label>
       <div className="git-branch-list">
@@ -1210,7 +1331,7 @@ function GitBranchPicker({ status, busy, refresh, switchBranch, createBranch }: 
 }
 
 const ActivityItem = memo(function ActivityItem({ event }: { event: Record<string, unknown> }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const item = eventLabel(event, expanded);
   const argumentsText = !expanded || item.toolName.toLowerCase().startsWith("rats_") ? ""
@@ -1218,6 +1339,10 @@ const ActivityItem = memo(function ActivityItem({ event }: { event: Record<strin
   const output = expanded ? messageText(event.output) : "";
   const error = String(event.error ?? "");
   const computer = item.toolName.startsWith("computer_") ? parseComputerResult(error || messageText(event.output)) : null;
+  const browser = parseBrowserActivityFailure(item.toolName, event);
+  const download = parseBrowserDownloadReceipt(item.toolName, event);
+  const writerReported = formatWriterReportedResult(event, language);
+  const showDownloadStatus = !!download || (!!browser && isOrdinaryBrowserDownloadArguments(event.arguments));
   const statusIcon = item.status === "success"
     ? <CheckCircle2 size={14} />
     : item.status === "error" || item.status === "warning"
@@ -1237,8 +1362,10 @@ const ActivityItem = memo(function ActivityItem({ event }: { event: Record<strin
       <summary>
       <div className="activity-status">{statusIcon}</div>
       <div className="activity-copy">
-        <div className="activity-heading"><strong>{item.title}</strong><small>{categoryIcon}{computer ? t(computer.label) : item.category}</small>{item.agentId && item.agentId !== "main" && <code>{item.agentId}</code>}</div>
+        <div className="activity-heading"><strong>{item.title}</strong><small className={showDownloadStatus ? "browser-download-status" : undefined}>{categoryIcon}{browser ? t(browserDeliveryLabel(browser.data.delivery)) : download ? t("文件已保存") : computer ? t(computer.label, computer.windowCount === undefined ? undefined : { count: computer.windowCount }) : item.category}</small>{typeof event.status === "string" && item.status === "cancelled" && <small>{t("已取消")}</small>}{item.agentId && item.agentId !== "main" && <code>{item.agentId}</code>}</div>
         {computer?.target && <small>{computer.target}</small>}
+        {writerReported && <small>{writerReported}</small>}
+        {download && <small>{download.path} · {download.bytes} {t("字节")}</small>}
       </div>
       <ChevronDown size={12} />
       </summary>
@@ -1304,7 +1431,7 @@ function ToolGlyph({ name, size = 14 }: { name: string; size?: number }) {
   return <Wrench size={size} />;
 }
 
-function HistoryToolResult({
+export function HistoryToolResult({
   message,
   text,
   defaultExpanded,
@@ -1313,12 +1440,14 @@ function HistoryToolResult({
   text: string;
   defaultExpanded: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   useEffect(() => setExpanded(defaultExpanded), [defaultExpanded]);
   const name = message.name || t("工具结果");
   const computer = name.startsWith("computer_") ? parseComputerResult(text) : null;
-  const error = computer?.error ?? /^\s*(error|\[error|failed|exception)/i.test(text);
+  const browser = parseSavedBrowserFailure(name, text);
+  const writerReceipt = formatWriterReceiptToolResult(message.name, text, language);
+  const error = !!browser || (computer?.error ?? /^\s*(error|\[error|failed|exception)/i.test(text));
   return (
     <details
       className={`tool-message history-tool-result ${error ? "error" : ""}`}
@@ -1329,9 +1458,9 @@ function HistoryToolResult({
         <span className="trace-icon"><ToolGlyph name={name} /></span>
         <span className="trace-summary">
           <strong>{name}</strong>
-          <small>{t(computer?.label || (error ? "执行失败" : "工具结果"))}</small>
+          <small>{browser ? t(browserDeliveryLabel(browser.data.delivery)) : computer ? t(computer.label, computer.windowCount === undefined ? undefined : { count: computer.windowCount }) : writerReceipt ?? t(error ? "执行失败" : "工具结果")}</small>
         </span>
-        <span className="trace-preview">{computer ? computer.target : text.slice(0, 140)}</span>
+        <span className="trace-preview">{browser?.error ?? (computer ? computer.target : text.slice(0, 140))}</span>
         <ChevronDown size={13} />
       </summary>
       {expanded && <pre>{text}</pre>}
@@ -1401,7 +1530,7 @@ const Message = memo(function Message({ message, preferences, thinkingStyle, liv
   const provisionalThinking = message.role === "assistant" && calls.length > 0 && calls.every((call) => isThinkTool(call.name));
   const visibleText = provisionalThinking ? "" : text;
   const userParts = message.role === "user" && Array.isArray(message.content) ? message.content.map(asRecord) : null;
-  const hasLocalMedia = userParts?.some(part => ["local_image", "local_video"].includes(String(part.type)) && typeof part.file_path === "string");
+  const hasLocalMedia = userParts?.some(part => ["local_image", "local_video"].includes(String(part.type)));
   if (message.role === "system" || (!live && !visibleText && !visibleReasoning && !visibleCalls && !hasLocalMedia)) return null;
   if (message.role === "tool") {
     return preferences.showToolResults
@@ -1424,10 +1553,18 @@ const Message = memo(function Message({ message, preferences, thinkingStyle, liv
         {visibleReasoning && <HistoryReasoning key="reasoning" text={reasoning} defaultExpanded={preferences.expandReasoning} active={Boolean(live?.running && live.turn.segments?.at(-1)?.kind === "reasoning")} />}
         {visibleCalls && <ToolCallList message={message} />}
         {userParts ? userParts.map((part, index) => {
-          if (["local_image", "local_video"].includes(String(part.type)) && typeof part.file_path === "string") {
+          if (["local_image", "local_video"].includes(String(part.type))) {
+            // Keep legacy or incomplete history visible without treating an
+            // unconfirmed path alias as a new preview target.
+            if (typeof part.file_path !== "string" || !part.file_path.trim()) {
+              const video = part.type === "local_video";
+              const marker = language === "en-US" ? (video ? "Historical video attachment (path unconfirmed)" : "Historical image attachment (path unconfirmed)")
+                : (video ? "历史视频附件（路径未确认）" : "历史图片附件（路径未确认）");
+              return <div key={index} className="user-text">{marker}</div>;
+            }
             const name = String(part.file_name || part.file_path);
             return <button key={index} type="button" className="message-attachment" aria-label={`${t("打开文件预览")} ${name}`} onClick={() => window.dispatchEvent(new CustomEvent("reverie:file-open", { detail: { path: part.file_path } }))}>
-              <Image size={18} /><span>{name}</span>{typeof part.file_size === "number" && <small>{formatFileSize(part.file_size)}</small>}
+              <Image size={18} /><span>{name}</span><small>{formatAttachmentSize(part.file_size) ?? t("未知")}</small>
             </button>;
           }
           const value = messageText([part], language);
@@ -1444,8 +1581,18 @@ const Message = memo(function Message({ message, preferences, thinkingStyle, liv
 // lives in the message body under the output as a readable block, not a
 // one-line flash. The transient toast is only the headline; this is the detail.
 function InlineError({ detail }: { detail: string }) {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
+  const { language, t } = useI18n();
+  const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
+  const copyAttempt = useRef(0);
+  const copyTimer = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    setCopyStatus(null);
+    return () => {
+      copyAttempt.current += 1;
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    };
+  }, [detail]);
   const block = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const element = block.current;
@@ -1461,11 +1608,24 @@ function InlineError({ detail }: { detail: string }) {
   const summary = htmlResponse ? t(/Attention Required!.*Cloudflare/i.test(detail)
     ? "供应商返回了 Cloudflare 拦截页面，本轮未获得模型回复。请检查供应商地址或稍后重试。"
     : "供应商返回了网页内容，本轮未获得模型回复。请检查供应商地址或查看原始错误。") : "";
-  const copy = useCallback(() => {
-    void navigator.clipboard?.writeText(detail).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    }).catch(() => {});
+  const copy = useCallback(async () => {
+    const attempt = ++copyAttempt.current;
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = null;
+    setCopyStatus(null);
+    try {
+      await navigator.clipboard.writeText(detail);
+    } catch {
+      if (attempt === copyAttempt.current) setCopyStatus("failed");
+      return;
+    }
+    if (attempt !== copyAttempt.current) return;
+    setCopyStatus("copied");
+    copyTimer.current = window.setTimeout(() => {
+      if (attempt !== copyAttempt.current) return;
+      copyTimer.current = null;
+      setCopyStatus(null);
+    }, 1600);
   }, [detail]);
   return (
     <div className="inline-error" role="alert" ref={block}>
@@ -1473,9 +1633,12 @@ function InlineError({ detail }: { detail: string }) {
         <AlertCircle size={15} />
         <strong>{t("本轮出错")}</strong>
         <button type="button" className="inline-error-copy" onClick={copy} aria-label={t("复制")}>
-          {copied ? <><Check size={12} /> {t("已复制")}</> : <><Copy size={12} /> {t("复制")}</>}
+          {copyStatus === "copied" ? <><Check size={12} /> {t("已复制")}</> : <><Copy size={12} /> {t("复制")}</>}
         </button>
       </div>
+      {copyStatus === "failed" && <p className="inline-error-summary" role="status">
+        {language === "en-US" ? "Could not copy the error details. Select and copy the original text manually." : "未能复制错误详情。请手动选择并复制原文。"}
+      </p>}
       {summary ? <>
         <p className="inline-error-summary">{summary}</p>
         <details className="inline-error-details"><summary>{t("查看原始错误")}</summary><pre className="inline-error-body">{detail}</pre></details>
@@ -1487,8 +1650,8 @@ function InlineError({ detail }: { detail: string }) {
 const LiveMessage = memo(function LiveMessage({ turn, running, preferences, thinkingStyle, commandOwner }: { turn: LiveTurn; running: boolean; preferences: UiPreferences; thinkingStyle: ThinkingOutputStyle; commandOwner?: MarkdownCommandOwner }) {
   const { t } = useI18n();
   const userName = preferences.userDisplayName || t("你");
-  const liveStatus = turn.error ? t("失败") : running ? t("正在处理") : turn.stopped ? t("已停止") : t("已完成");
-  const liveStatusClass = turn.error ? "error" : running ? "working" : turn.stopped ? "stopped" : "success";
+  const liveStatus = turn.error ? t("失败") : turn.stopped ? t("已停止") : running ? t("正在处理") : t("已完成");
+  const liveStatusClass = turn.error ? "error" : turn.stopped ? "stopped" : running ? "working" : "success";
   const visibleOutput = (text: string) => turn.error && text.endsWith(turn.error) ? text.slice(0, -turn.error.length).trimEnd() : text;
   return (
     <>
@@ -1496,7 +1659,7 @@ const LiveMessage = memo(function LiveMessage({ turn, running, preferences, thin
         <div className="message-heading"><UserAvatar name={userName} url={preferences.userAvatarUrl} /></div>
         <div className="message-body"><div className="user-text">{turn.userText}</div>
           {turn.attachments?.map((attachment, index) => <button key={index} type="button" className="message-attachment" aria-label={`${t("打开文件预览")} ${attachment.name}`} onClick={() => window.dispatchEvent(new CustomEvent("reverie:file-open", { detail: { path: attachment.relativePath } }))}>
-            <FileText size={18} /><span>{attachment.name}</span><small>{formatFileSize(attachment.size)}</small>
+            <FileText size={18} /><span>{attachment.name}</span><small>{formatAttachmentSize(attachment.size) ?? t("未知")}</small>
           </button>)}
         </div>
       </article>}
@@ -1511,7 +1674,7 @@ const LiveMessage = memo(function LiveMessage({ turn, running, preferences, thin
                 ? <InteractiveView key={`view-${segment.view.viewId || index}`} segment={segment.view} />
                 : <StreamingMarkdown key={index} running={running} commandOwner={commandOwner}>{visibleOutput(segment.text)}</StreamingMarkdown>)}
           {!turn.segments?.length && turn.assistantText && <StreamingMarkdown running={running} commandOwner={commandOwner}>{visibleOutput(turn.assistantText)}</StreamingMarkdown>}
-          {running && <div className="typing"><span /><span /><span /></div>}
+          {liveStatusClass === "working" && <div className="typing"><span /><span /><span /></div>}
           {turn.error && <InlineError detail={turn.error} />}
         </div>
       </article>
@@ -1701,7 +1864,7 @@ function TaskBar({ tasks, running, resumable }: { tasks: TaskListEntry[]; runnin
   const current = tasks.find(task => task.state === "IN_PROGRESS")
     ?? tasks.find(task => task.state === "NOT_STARTED")
     ?? tasks.at(-1);
-  const summary = current?.name ?? t(running ? "正在处理任务" : "继续任务");
+  const summary = current?.name ?? t("任务列表");
   return <div className="task-bar">
     <div className="task-bar-head">
       <button type="button" className="task-bar-toggle" aria-expanded={expanded} aria-label={t("任务列表")} onClick={() => setExpanded(!expanded)}>
@@ -1792,7 +1955,9 @@ function Composer({
   const [skillBusy, setSkillBusy] = useState(false);
   const token = composerToken(value, Math.min(caret, value.length));
   const tokenKey = token ? `${token.kind}:${token.start}:${token.end}:${token.query}` : "";
-  const owner = `${controls?.projectRoot}:${controls?.sessionId}`;
+  const owner = JSON.stringify([controls?.projectRoot, controls?.sessionId, controls?.assistantId]);
+  const draftRevision = useRef(0);
+  useLayoutEffect(() => { draftRevision.current += 1; }, [owner, value]);
   const menuOpen = Boolean(token && dismissed !== tokenKey && !disabled);
   const mentionMode = token?.kind === "mention";
   const callbacks = useRef({ requestMentions, close: controls?.closeMentions });
@@ -1829,17 +1994,36 @@ function Composer({
       closeMenu(); focusAt(token.start); return;
     }
     if (option.kind === "skill") {
+      const input = textarea.current;
+      const revision = draftRevision.current;
       setSkillBusy(true);
       const pinned = await controls?.pinSkill?.(option.value);
+      if (!input || textarea.current !== input) return;
       setSkillBusy(false);
-      if (!pinned) return;
-      setValue(value.slice(0, token.start) + value.slice(token.end));
-      closeMenu(); focusAt(token.start); return;
+      // The backend pin still applies, but its old slash token belongs to this draft.
+      if (!pinned || draftRevision.current !== revision || input.value !== value) return;
+      const next = value.slice(0, token.start) + value.slice(token.end);
+      const canRestoreFocus = () => {
+        const focused = input.ownerDocument.activeElement;
+        return focused === input || focused === input.ownerDocument.body;
+      };
+      const restoreFocus = canRestoreFocus();
+      setValue(next);
+      closeMenu();
+      if (restoreFocus) requestAnimationFrame(() => {
+        if (textarea.current !== input || draftRevision.current !== revision + 1 || input.value !== next || !canRestoreFocus()) return;
+        input.focus();
+        input.setSelectionRange(token.start, token.start);
+        setCaret(token.start);
+      });
+      return;
     }
     const next = value.slice(0, token.start) + option.value + value.slice(token.end);
     setValue(next); setDismissed(""); focusAt(token.start + option.value.length);
   };
   const stopping = running && Boolean(controls?.status.includes(t("正在停止，等待当前操作结束")));
+  const retainsTurn = controls?.retainTurnOnStop === true;
+  const checkingResume = controls?.resumeVerification === "checking";
   const [forceAvailable, setForceAvailable] = useState(false);
   useEffect(() => { setForceAvailable(false); if (!stopping) return; const timer = window.setTimeout(() => setForceAvailable(true), 15000); return () => window.clearTimeout(timer); }, [stopping]);
   useEffect(() => setSelected(0), [mentionItems]);
@@ -1850,7 +2034,7 @@ function Composer({
 
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-    if (event.key === "Enter" && stopping) { event.preventDefault(); return; }
+    if (event.key === "Enter" && (stopping || checkingResume && !event.shiftKey)) { event.preventDefault(); return; }
     if (event.key === "Enter" && event.ctrlKey && event.altKey && running) { event.preventDefault(); controls?.steer(); return; }
     if (skillBusy) { if (event.key === "Enter") event.preventDefault(); return; }
     if (menuOpen) {
@@ -1905,7 +2089,7 @@ function Composer({
     <div className="composer-shell">
       <GoalSummary />
       <TaskBar tasks={tasks} running={running} resumable={resumable && !disabled} />
-      <QueueStrip />
+      <QueueStrip key={controls && ownerKey(controls.projectRoot, controls.sessionId, controls.assistantId)} />
       {menuOpen && <ComposerSuggestions anchor={anchor} id={menuId} title={t(mentionMode ? "引用工作区文件" : token?.kind === "skill" ? "选择必须使用的 Skill" : "指令与 Skills")} hint={t(mentionMode ? "输入文件名筛选，选择后加入附件" : token?.kind === "skill" ? "固定后每轮必须使用，直到取消固定" : "选择指令填入输入框，或固定一个 Skill")} options={options} selected={selected} loading={loading} error={mentionMode ? controls?.mentionError : undefined} choose={option => void chooseCompletion(option)} select={setSelected} close={closeMenu} />}
       <div ref={anchor} className={`composer ${draggingFiles ? "dragging-files" : ""}`} onDragEnter={dragEnter} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}>
         {draggingFiles && <div className="composer-drop-overlay"><Paperclip size={20} /><strong>{t("拖放文件以添加附件")}</strong><span>{t("最多一次添加 20 个本地文件")}</span></div>}
@@ -1933,7 +2117,8 @@ function Composer({
           {controls.wstyle.busy ? <p role="status">{t("正在执行 WStyle 命令")}</p> : <pre tabIndex={0}>{controls.wstyle.output}</pre>}
         </section>}
         {controls?.error && <p className="persistent-error" role="alert">{controls.error}</p>}
-        {running && controls?.status && <p className="composer-status" role="status">{controls.status}</p>}
+        {running && controls?.status && <p className="composer-status" role="status">{stopping && retainsTurn ? t("正在暂停，等待当前请求结束") : controls.status}</p>}
+        {!running && controls?.resumeVerification === "unverified" && <p className="composer-status" role="status">{t("未确认恢复点，可重新打开此会话核对。")}</p>}
         {running && forceAvailable && <button type="button" onClick={controls?.forceStop}>{t("强制停止")}</button>}
         {controls && attachments.some(item => /\.(png|jpe?g|webp|gif|bmp)$/i.test(item.relativePath)) && controls.vision !== true && <p className="persistent-error" role="alert">{t(controls.vision === false ? "当前模型不支持图片，请切换模型或移除图片" : "图片输入能力未知，请选择明确支持图片的模型")}</p>}
         <textarea
@@ -1978,7 +2163,12 @@ function Composer({
             <ComposerAction running={running} stopping={stopping} resumable={resumable}
               canSend={Boolean(value.trim() || attachments.length) && !attachments.some(item => item.status && item.status !== "ready")}
               disabled={disabled || skillBusy || Boolean(controls?.streamSettingBusy)} send={send} pause={cancel} resume={resume}
-              labels={{send:t("发送"),pause:t("停止"),stopping:t("正在停止"),resume:t("继续任务")}} />
+              stopOnly={!retainsTurn} checkingResume={checkingResume ? t("正在核对恢复点") : undefined}
+              labels={{send:t("发送"),pause:retainsTurn?t("暂停回复"):t("停止"),stopping:retainsTurn?t("正在暂停"):t("正在停止"),resume:t("继续任务")}}
+              hints={{
+                pause: retainsTurn ? t("结束本次请求；如有已保存进度，可用「继续任务」恢复。") : t("结束当前操作，不会强制关闭核心。"),
+                stopping: retainsTurn ? t("等待本次请求结束，再确认能否继续。") : t("等待当前操作结束。"),
+              }} />
           </div>
         </div>
       </div>
@@ -2060,22 +2250,29 @@ const HistoryMessages = memo(function HistoryMessages({ messages, preferences, t
   const pendingScroll = useRef<{ height: number; top: number } | null>(null);
   const loadingEarlier = useRef(false);
   const [earlierBusy, setEarlierBusy] = useState(false);
+  const [keepEarlierFocus, setKeepEarlierFocus] = useState(false);
+  const [settledScroll, setSettledScroll] = useState<typeof pendingScroll.current>(null);
   useLayoutEffect(() => {
     readingPositions.set(readingKey, { top: 0, follow: true, ...readingPositions.get(readingKey), first });
   }, [readingKey, first]);
-  const loadEarlier = useCallback(async () => {
+  const loadEarlier = useCallback(async (button?: HTMLButtonElement) => {
     if (loadingEarlier.current) return;
     loadingEarlier.current = true;
     try {
       const container = transcript.current;
       if (container) pendingScroll.current = { height: container.scrollHeight, top: container.scrollTop };
       if (first === 0 && before && loadPage) {
+        const scroll = pendingScroll.current;
+        // Keep an explicitly focused load button reachable for a keyboard retry.
+        setKeepEarlierFocus(Boolean(button && button.ownerDocument.activeElement === button));
         setEarlierBusy(true);
-        await loadPage();
+        try { await loadPage(); }
+        finally { setSettledScroll(scroll); }
       } else setStart(Math.max(0, first - HISTORY_PAGE_SIZE));
     } finally {
       loadingEarlier.current = false;
       setEarlierBusy(false);
+      setKeepEarlierFocus(false);
     }
   }, [first, transcript, before, loadPage]);
   useLayoutEffect(() => {
@@ -2086,6 +2283,10 @@ const HistoryMessages = memo(function HistoryMessages({ messages, preferences, t
       pendingScroll.current = null;
     }
   }, [start, messages.length, transcript]);
+  useLayoutEffect(() => {
+    // A settled read may have added no rows. Drop only its own scroll anchor.
+    if (settledScroll && pendingScroll.current === settledScroll) pendingScroll.current = null;
+  }, [settledScroll]);
   useEffect(() => {
     const container = transcript.current;
     if (!container || (first === 0 && !before)) return;
@@ -2101,7 +2302,7 @@ const HistoryMessages = memo(function HistoryMessages({ messages, preferences, t
         ? <InteractiveView key={`view-${row.view.viewId || first + row.index}`} segment={row.view} />
         : <Message key={`${row.message.role}-${offset + first + row.index}`} message={row.message} preferences={preferences} thinkingStyle={thinkingStyle} live={live && first + row.index >= live.first ? live : undefined} commandOwner={commandOwner} />;
   return <>
-    {(first > 0 || before) ? <button type="button" className="history-load-earlier" disabled={earlierBusy} aria-busy={earlierBusy} onClick={() => void loadEarlier()}>{t("加载更早的消息")}</button> : null}
+    {(first > 0 || before) ? <button type="button" className="history-load-earlier" disabled={earlierBusy && !keepEarlierFocus} aria-busy={earlierBusy || undefined} aria-disabled={earlierBusy || undefined} onBlur={() => setKeepEarlierFocus(false)} onClick={event => void loadEarlier(event.currentTarget)}>{t("加载更早的消息")}</button> : null}
     {chunks.map(chunk => <HistoryChunk key={chunk.key}>
       {chunk.rows.map(renderRow)}
     </HistoryChunk>)}
@@ -2119,6 +2320,7 @@ function ChatView({
   controls,
   session,
   liveTurn,
+  waitingForReply,
   thinkingStyle,
   running,
   prompt,
@@ -2150,15 +2352,18 @@ function ChatView({
   updatePreferences,
   approval,
   resolveApproval,
+  approvalSubmitting,
   question,
   resolveQuestion,
   questionDrafts,
   contextUsage,
   loadHistoryPage,
+  discardPendingSteering,
 }: {
   controls: InputControls | null;
   session: SessionState | null;
   liveTurn: LiveTurn | null;
+  waitingForReply: boolean;
   thinkingStyle: ThinkingOutputStyle;
   running: boolean;
   prompt: string;
@@ -2190,17 +2395,27 @@ function ChatView({
   updatePreferences: (patch: Partial<UiPreferences>) => void;
   approval: Record<string, unknown> | null;
   resolveApproval: (decision: ApprovalDecision, message?: string) => void;
+  approvalSubmitting: boolean;
   question: UserInputRequest | null;
   resolveQuestion: (answer: string | undefined, cancelled: boolean, selectedOptionId?: string) => Promise<void>;
   questionDrafts: Map<string,UserQuestionDraft>;
   contextUsage: ContextUsage | null;
   loadHistoryPage?: () => Promise<void>;
+  discardPendingSteering: (id: string) => void;
 }) {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const transcript = useRef<HTMLDivElement>(null);
   const transcriptContent = useRef<HTMLDivElement>(null);
   const [exportOpen, setExportOpen] = useState(false);
-  useEffect(() => setExportOpen(false), [session?.id]);
+  const exportTrigger = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => setExportOpen(false), [controls?.projectRoot, session?.id, session?.metadata.assistant_id]);
+  const selectSessionExport = (format: "markdown" | "json", selected: HTMLButtonElement) => {
+    if (!session || sessionBusy || exporting) return;
+    // Return focus while the selected menu item still owns it; ACK never moves focus.
+    if (document.activeElement === selected) exportTrigger.current?.focus({ preventScroll: true });
+    setExportOpen(false);
+    exportSession(format);
+  };
   const recordCount = useMemo(() => visibleSessionMessages(session?.messages ?? []).length, [session?.messages]);
   const visibleMessages = useMemo(
     () => resolveToolResultNames(visibleSessionMessages(liveTurn?.historyMessageCount === undefined ? session?.messages ?? [] : (session?.messages ?? []).slice(0, liveTurn.historyMessageCount))),
@@ -2213,11 +2428,66 @@ function ChatView({
   const taskListEvent = [...(liveTurn?.events ?? [])].reverse().find(event => Array.isArray(event.task_list));
   const tasks = taskListEntries(taskListEvent?.task_list ?? session?.metadata?.task_list);
   const runState = asRecord(session?.metadata?.prompt_run).state;
-  const resumable = runState === "running" || runState === "interrupted"
-    || session?.metadata?.assistant_id === "aio" && (runState === "queued" || runState === "paused");
+  const resumable = !controls?.resumeVerification && (runState === "running" || runState === "interrupted"
+    || session?.metadata?.assistant_id === "aio" && (runState === "queued" || runState === "paused"));
   const inputOwner = controls;
   const commandOwner = useMemo(() => sessionBusy ? undefined : replyCommandOwner(session, controls), [session, sessionBusy, controls?.projectRoot, controls?.sessionId, controls?.assistantId]);
   const readingKey=ownerKey(inputOwner?.projectRoot || "",session?.id || "new");
+  const composerScope = useRef<HTMLDivElement>(null);
+  const cancelFocus = useRef<{ owner: string; request: string; button: HTMLButtonElement; closed: boolean; accepted: boolean } | null>(null);
+  const focusOwner = inputOwner && session?.id === inputOwner.sessionId && !sessionBusy
+    ? ownerKey(inputOwner.projectRoot, inputOwner.sessionId, inputOwner.assistantId) : "";
+  const questionOwner = question ? ownerKey(question.project_root, question.session_id, question.assistant_id) : "";
+  const questionRequest = question ? JSON.stringify([questionOwner, question.run_id, question.question_id]) : "";
+  const finishCancelFocus = useCallback(() => {
+    const intent = cancelFocus.current;
+    if (!intent?.closed || !intent.accepted) return;
+    cancelFocus.current = null;
+    if (intent.button.isConnected || document.activeElement !== document.body || !document.hasFocus()) return;
+    const field = composerScope.current?.querySelector<HTMLTextAreaElement>(".composer textarea");
+    if (field?.isConnected && !field.disabled) field.focus({ preventScroll: true });
+  }, []);
+  const rememberCancelFocus = (button: HTMLButtonElement, result: Promise<boolean>) => {
+    if (!focusOwner || focusOwner !== questionOwner || !questionRequest || document.activeElement !== button || !document.hasFocus()) return;
+    const intent = { owner: focusOwner, request: questionRequest, button, closed: false, accepted: false };
+    cancelFocus.current = intent;
+    void result.then(accepted => {
+      if (cancelFocus.current !== intent) return;
+      if (!accepted) { cancelFocus.current = null; return; }
+      intent.accepted = true;
+      finishCancelFocus();
+    });
+  };
+  useLayoutEffect(() => {
+    const intent = cancelFocus.current;
+    if (!intent) return;
+    if (intent.owner !== focusOwner || approval || (questionRequest && questionRequest !== intent.request)) {
+      cancelFocus.current = null;
+    } else if (!questionRequest) {
+      // The core may dismiss the question by event before its promise resolves.
+      intent.closed = true;
+      finishCancelFocus();
+    }
+  }, [approval, focusOwner, questionRequest, finishCancelFocus]);
+  useEffect(() => {
+    const abandon = () => { cancelFocus.current = null; };
+    const chooseAnother = (event: Event) => {
+      const intent = cancelFocus.current;
+      if (intent && (!(event.target instanceof Node) || !intent.button.contains(event.target))) abandon();
+    };
+    const tabAway = (event: globalThis.KeyboardEvent) => { if (event.key === "Tab") abandon(); };
+    document.addEventListener("focusin", chooseAnother);
+    document.addEventListener("pointerdown", chooseAnother, true);
+    document.addEventListener("keydown", tabAway, true);
+    window.addEventListener("blur", abandon);
+    return () => {
+      abandon();
+      document.removeEventListener("focusin", chooseAnother);
+      document.removeEventListener("pointerdown", chooseAnother, true);
+      document.removeEventListener("keydown", tabAway, true);
+      window.removeEventListener("blur", abandon);
+    };
+  }, []);
   const followOutput = useRef(true);
   const hasTranscriptContent = visibleMessages.length > 0 || Boolean(liveTurn);
   const chooseStarter = (value: string) => {
@@ -2270,10 +2540,14 @@ function ChatView({
             <div className="conversation-actions">
               <ConversationDisplay preferences={preferences} update={updatePreferences} />
               <div className="conversation-export">
-                <IconButton label={t("导出会话")} onClick={() => setExportOpen(open => !open)} disabled={!session || sessionBusy || exporting}>{exporting ? <RefreshCw className="spin" size={14} /> : <Download size={14} />}</IconButton>
+                <button type="button" ref={exportTrigger} className="icon-button" aria-label={t("导出会话")} title={t("导出会话")}
+                  aria-haspopup="dialog" aria-expanded={exportOpen} aria-busy={exporting || undefined} aria-disabled={exporting || undefined}
+                  disabled={!session || sessionBusy} onClick={() => { if (!exporting) setExportOpen(open => !open); }}>
+                  {exporting ? <RefreshCw className="spin" size={14} /> : <Download size={14} />}
+                </button>
                 {exportOpen && <FloatingMenu label={t("导出会话")} className="small-popover" close={() => setExportOpen(false)}>
-                  <button type="button" onClick={() => { setExportOpen(false); exportSession("markdown"); }}>{t("导出 Markdown")}</button>
-                  <button type="button" onClick={() => { setExportOpen(false); exportSession("json"); }}>{t("导出 JSON")}</button>
+                  <button type="button" onClick={event => selectSessionExport("markdown", event.currentTarget)}>{t("导出 Markdown")}</button>
+                  <button type="button" onClick={event => selectSessionExport("json", event.currentTarget)}>{t("导出 JSON")}</button>
                 </FloatingMenu>}
               </div>
               <IconButton label={t("重命名会话")} onClick={renameSession} disabled={!session || running || sessionBusy}><Pencil size={14} /></IconButton>
@@ -2290,15 +2564,26 @@ function ChatView({
         ) : (
           <div className="message-column" ref={transcriptContent}>
             <HistoryMessages key={`history:${readingKey}`} messages={renderedHistory} preferences={preferences} thinkingStyle={thinkingStyle} transcript={transcript} readingKey={readingKey} sessionId={session?.id ?? ""} live={inlineLive} before={session?.before} loadPage={loadHistoryPage} commandOwner={commandOwner} />
+            {waitingForReply && inlineMessages && !sessionBusy && !approval && !question && <p className="empty-row" role="status">{language === "en-US" ? "Waiting for this request to return…" : "正在等待本次请求返回…"}</p>}
             {liveTurn && !inlineMessages && <LiveMessage key={`live:${readingKey}`} turn={liveTurn} running={running} preferences={preferences} thinkingStyle={thinkingStyle} commandOwner={commandOwner} />}
           </div>
         )}
       </div>
       {hasNewContent && <button type="button" className="return-latest" onClick={() => { followLatest(); if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight; }}>{t("回到最新")}</button>}
       <InputContext.Provider value={controls}>
-      <div className="chat-input-stack">
-      {approval && <ApprovalPanel approval={approval} resolve={resolveApproval} />}
-      {question && <UserQuestionPanel key={question.question_id} question={question} resolve={resolveQuestion} drafts={questionDrafts} />}
+      <div className="chat-input-stack" ref={composerScope}>
+      {!running && !!session?.pending_steering?.length && <details className="unsent-steering">
+        <summary>{t("未发出的补充指令")} ({session.pending_steering.length})</summary>
+        {session.pending_steering.map(item => <div className="unsent-steering-item" key={item.id}>
+          <pre>{item.text}</pre>
+          <div className="unsent-steering-actions">
+            <button type="button" className="ghost-button" disabled={Boolean(prompt || attachments.length)} onClick={() => setPrompt(item.text)}>{t("复制到空草稿")}</button>
+            <button type="button" className="ghost-button" onClick={() => discardPendingSteering(item.id)}>{t("移除未发指令")}</button>
+          </div>
+        </div>)}
+      </details>}
+      {approval && <ApprovalPanel approval={approval} resolve={resolveApproval} submitting={approvalSubmitting} />}
+      {question && <UserQuestionPanel key={question.question_id} question={question} resolve={resolveQuestion} drafts={questionDrafts} onKeyboardCancel={rememberCancelFocus} />}
       <Composer
         value={prompt}
         setValue={setPrompt}
@@ -2495,6 +2780,7 @@ function SkillsView({
         {skills.invalid_count > 0 && <span className="error"><AlertCircle size={13}/>{t("无效技能")} {skills.invalid_count}</span>}
         {skills.shadowed_count > 0 && <span title={t("同名技能优先级更高，这些文件不会被加载。")}>{t("被覆盖")} {skills.shadowed_count}</span>}
       </div>
+      <SkillCatalogueDiagnostics issues={skills.errors} />
       {pinnedCount > 0 && (
         <section className="page-section">
           <div className="section-heading">
@@ -2566,28 +2852,42 @@ function SkillsView({
   );
 }
 
-function RecoveryView({ controller, rollback, busy }: { controller: ReturnType<typeof useRecovery>; rollback: (checkpointId: string) => void; busy: boolean }) {
+function RecoveryView({ controller, rollback, busy, canReadRecovery }: { controller: ReturnType<typeof useRecovery>; rollback: (checkpointId: string) => void; busy: boolean; canReadRecovery: boolean }) {
   const { language, t } = useI18n();
   const recovery: RecoveryState = controller.recovery ?? { summary: {}, checkpoints: [], operations: [] };
-  const total = Number(recovery.summary.total_operations ?? recovery.operations.length);
-  const files = (recovery.summary.modified_files as string[] | undefined) ?? [];
+  const overview = recoveryOverview(controller.recovery);
+  const legacy = controller.inspected && canReadRecovery && recovery.legacy?.session_id === controller.owner.sessionId
+    && recovery.legacy.recoverable === false ? recovery.legacy : undefined;
+  const unknown = t("未知");
+  const checkpointEmpty = !overview.hasLedger
+    ? (language==="en-US"?"Checkpoint history is unconfirmed.":"检查点历史尚未确认。")
+    : overview.checkpoints.basis==="reported"&&overview.checkpoints.value===0
+      ? t("当前工作区还没有检查点")
+      : (language==="en-US"?"No checkpoint details were returned.":"当前回执未返回检查点详情。");
+  const operationEmpty = !overview.hasLedger
+    ? (language==="en-US"?"Operation history is unconfirmed.":"操作历史尚未确认。")
+    : overview.operations.basis==="reported"&&overview.operations.value===0
+      ? t("还没有操作历史")
+      : (language==="en-US"?"No operation details were returned.":"当前回执未返回操作详情。");
   return (
     <div className="page-scroll">
       <PageHeader icon={<ArchiveRestore size={20} />} title={t("恢复与历史")} description={t("检查操作记录和自动检查点，并在明确确认后恢复会话与文件。")} />
       <div className="section-heading"><div><p>{t("磁盘恢复仅覆盖内核跟踪的文件创建与修改，不会撤销未跟踪的外部副作用。")}</p></div><button type="button" className="secondary-button" disabled={controller.loading || Boolean(controller.pending)} onClick={() => void controller.refresh()}>{t("刷新")}</button>{controller.pending && <button type="button" className="secondary-button" disabled={controller.pending.stopping} onClick={() => void controller.stop()}>{t("停止")}</button>}</div>
       {controller.loading && <div role="status">{t("正在读取恢复状态")}</div>}
       {controller.pending && <div role="status">{t(controller.pending.stopping ? "正在请求停止，等待原恢复操作结束" : "正在恢复检查点")} · {controller.pending.phase}</div>}
+      {canReadRecovery && <RecoveryLedgerNotice controller={controller} language={language} />}
       {controller.error && <div role="alert" className="persistent-error">{controller.error}</div>}
+      {controller.reviewError && <div role="alert" className="persistent-error">{controller.reviewError}</div>}
       {controller.uncertain && <div role="status">{t(controller.inspected ? "上次恢复请求结果不确定。当前状态已刷新，重试需要重新明确确认。" : "恢复请求结果不确定。请先刷新状态，不会自动重试。")}</div>}
       {recovery.diagnostic?.code && <div role="status">{recovery.diagnostic.code}</div>}
       {controller.result && <details><summary>{t("恢复结果")} · {controller.result.status}</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(controller.result, null, 2)}</pre></details>}
       <div className="metric-grid">
-        <div><Database size={16} /><span>{t("操作记录")}</span><strong>{total}</strong></div>
-        <div><FileText size={16} /><span>{t("已修改文件")}</span><strong>{files.length}</strong></div>
-        <div><RotateCcw size={16} /><span>{t("检查点")}</span><strong>{recovery.checkpoints.length}</strong></div>
+        <div><Database size={16} /><span>{overview.operations.basis==="returned"?(language==="en-US"?"Returned operations":"已返回操作记录"):t("操作记录")}</span><strong>{overview.operations.value??unknown}</strong></div>
+        <div><FileText size={16} /><span>{t("已修改文件")}</span><strong>{overview.modifiedFiles.value??unknown}</strong></div>
+        <div><RotateCcw size={16} /><span>{overview.checkpoints.basis==="returned"?(language==="en-US"?"Returned checkpoints":"已返回检查点"):t("检查点")}</span><strong>{overview.checkpoints.value??unknown}</strong></div>
       </div>
       <section className="page-section">
-        <div className="section-heading"><div><h2>{t("检查点")}</h2><p>{t("恢复会同时回退检查点之后受跟踪的文件和会话消息。")}</p></div></div>
+        <div className="section-heading"><div><h2>{t("检查点")}</h2><p>{t("这里只显示历史记录，当前文件尚未核验。")}</p></div></div>
         <div className="recovery-list">
           {recovery.checkpoints.map((checkpoint) => (
             <div className="recovery-item" key={checkpoint.id}>
@@ -2596,16 +2896,37 @@ function RecoveryView({ controller, rollback, busy }: { controller: ReturnType<t
               <button type="button" className="secondary-button danger-ghost" disabled={busy || !controller.canRestore || checkpoint.session_id !== controller.owner.sessionId} onClick={() => rollback(checkpoint.id)}><RotateCcw size={13} />{t("恢复")}</button>
             </div>
           ))}
-          {recovery.checkpoints.length === 0 && <div className="empty-row">{t("当前工作区还没有检查点")}</div>}
+          {recovery.checkpoints.length === 0 && <div className="empty-row">{checkpointEmpty}</div>}
         </div>
       </section>
+      {legacy && <section className="page-section" aria-label={t("旧版检查点（只读）")}>
+        <div className="section-heading"><div>
+          <h2>{t("旧版检查点（只读）")}</h2>
+          <p>{t("无法核实旧版文件操作记录，因此这些检查点不能用于恢复。")}</p>
+          {legacy.truncated && <p role="status">{t("旧版历史较多，此处仅显示部分检查结果。")}</p>}
+        </div></div>
+        <div className="recovery-list">
+          {legacy.checkpoints.map(checkpoint => (
+            <div className="recovery-item" key={checkpoint.id}>
+              <div className="timeline-dot"><Clock3 size={13} /></div>
+              <div>
+                <strong>{checkpoint.id}</strong>
+                <span>{formatTime(checkpoint.created_at, language)} · {t("recovery.legacyMessageCount", { messages: checkpoint.message_count })}</span>
+                {checkpoint.diagnostics.includes("legacy_message_count_mismatch")
+                  ? <span>{t("实际消息数与记录不一致。")}</span>
+                  : checkpoint.diagnostics.some(code => code.startsWith("legacy_messages_")) && <span>{t("无法核实旧版消息文件。")}</span>}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>}
       <section className="page-section">
         <div className="section-heading"><div><h2>{t("最近操作")}</h2><p>{t("内核记录的提问、工具调用和文件操作。")}</p></div></div>
         <div className="operation-list">
           {recovery.operations.slice(0, 100).map((operation) => (
             <div key={operation.id}><span className="operation-type">{operation.operation_type.replaceAll("_", " ")}</span><strong>{t(operation.description)}</strong><time>{formatTime(operation.timestamp, language)}</time></div>
           ))}
-          {recovery.operations.length === 0 && <div className="empty-row">{t("还没有操作历史")}</div>}
+          {recovery.operations.length === 0 && <div className="empty-row">{operationEmpty}</div>}
         </div>
       </section>
       {Boolean(recovery.journals?.length) && <section className="page-section"><h2>{t("恢复日志")}</h2><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(recovery.journals, null, 2)}</pre></section>}
@@ -3158,14 +3479,21 @@ function ProviderSettings({
         </div>
         <div className="settings-model-grid">
           {source.models.map((model, index) => (
-            <div className={`settings-model-card ${source.active && isSelectedModel(source, model) ? "active" : ""}`} key={model.profile_id || model.id}>
+            <div className={`settings-model-card ${source.active && isUnambiguousCatalogSelection(source, model) ? "active" : ""}`} key={model.profile_id || model.id}>
               <button type="button" className="model-card-main" disabled={refreshing.has(source.id) || model.selectable === false || source.catalog_stale === true} onClick={() => selectModel(source, model)}>
                 <div><strong>{model.display_name}</strong><span title={model.id}>{model.id}</span></div>
-                {source.active && isSelectedModel(source, model) ? <CheckCircle2 size={16} /> : <Circle size={14} />}
+                {source.active && isUnambiguousCatalogSelection(source, model) ? <CheckCircle2 size={16} /> : <Circle size={14} />}
               </button>
               <p>{t(model.description)}</p>
               {model.unavailable_reason && <p>{model.unavailable_reason}</p>}
-              <div className="tag-row"><span>{formatTokens(model.context_length)} {t("上下文")}</span>{model.vision && <span>{t("视觉")}</span>}{model.tool_calling && <span>{t("工具")}</span>}{model.reasoning.control !== "none" && <span>{t(model.reasoning.control)}</span>}</div>
+              <div className="tag-row">
+                <span>{formatTokens(model.context_length)} {t("上下文")}</span>
+                {model.vision && <span>{t("视觉")}</span>}
+                {source.id === "nvidia"
+                  ? <span>{t(nvidiaToolCallingLabel(model.tool_calling, model.tool_calling_declaration))}</span>
+                  : model.tool_calling && <span>{t("工具")}</span>}
+                {model.reasoning.control !== "none" && <span>{t(model.reasoning.control)}</span>}
+              </div>
               {source.id === "standard" && (
                 <div className="model-card-actions">
                   <button type="button" className="edit-model" onClick={() => editStandard(index, model)} aria-label={t("编辑标准模型")} title={t("编辑标准模型")}><Pencil size={13} /></button>
@@ -3238,7 +3566,11 @@ function ImageProviderSettings({
   }
   const sources = imageModels.sources;
   const source = sources.find((item) => item.id === sourceId) ?? sources[0];
-  if (!source) return null;
+  if (!source) {
+    return <div className="empty-panel compact"><Image size={22} aria-hidden="true" />{error
+      ? <p role="alert" className="persistent-error">{error}</p>
+      : <p role="status">{t("目录未返回生图模型来源。")}</p>}</div>;
+  }
   const needsKey = source.requires_api_key && !source.api_key_available;
   return (
     <div className="provider-settings">
@@ -3291,8 +3623,12 @@ function ImageProviderSettings({
   );
 }
 
+type LanguageSaveState = "saving" | "unconfirmed" | null;
+
 function SettingsView({
   state,
+  activeSessionId,
+  assistantId,
   settingsTarget,
   setSettingsTarget,
   openAiO,
@@ -3311,6 +3647,7 @@ function SettingsView({
   theme,
   setTheme,
   preferences,
+  languageSaveState,
   updatePreferences,
   selectBackground,
   clearBackground,
@@ -3320,6 +3657,8 @@ function SettingsView({
   selectImageModel,
 }: {
   state: DesktopState;
+  activeSessionId?: string;
+  assistantId?: "aio";
   settingsTarget: 'conversation' | 'workspace';
   setSettingsTarget: (target: 'conversation' | 'workspace') => void;
   openAiO: (id: string, workspace?: string) => void;
@@ -3338,7 +3677,8 @@ function SettingsView({
   theme: ThemePreference;
   setTheme: (theme: ThemePreference) => void;
   preferences: UiPreferences;
-  updatePreferences: (patch: Partial<UiPreferences>) => void;
+  languageSaveState: LanguageSaveState;
+  updatePreferences: (patch: Partial<UiPreferences>, options?: { optimistic?: boolean }) => Promise<boolean>;
   selectBackground: () => void;
   clearBackground: () => void;
   imageModels: ImageModelSourcesState | null;
@@ -3346,10 +3686,41 @@ function SettingsView({
   imageModelsError: string;
   selectImageModel: (source: string, model: ImageModelRecord) => void;
 }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
+  const desktopBuildProvenance = formatDesktopBuildProvenance(paths?.desktopBuild, language);
   const [tab, setTab] = useState<"general" | "appearance" | "conversation" | "models" | "images" | "statistics" | "about">("general");
   const [displayNameDraft, setDisplayNameDraft] = useState(preferences.userDisplayName);
-  useEffect(() => setDisplayNameDraft(preferences.userDisplayName), [preferences.userDisplayName]);
+  const [displayNameStatus, setDisplayNameStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const displayNameEdit = useRef({ revision: 0, edited: false, saving: false });
+  useEffect(() => {
+    if (!displayNameEdit.current.edited) setDisplayNameDraft(preferences.userDisplayName);
+  }, [preferences.userDisplayName]);
+  const displayNameChanged = displayNameDraft.trim() !== preferences.userDisplayName;
+  const canSaveDisplayName = displayNameStatus !== "saving" && (displayNameChanged || displayNameStatus === "error");
+  async function saveDisplayName() {
+    const work = displayNameEdit.current;
+    if (work.saving || !canSaveDisplayName) return;
+    work.saving = true;
+    const revision = work.revision;
+    const submitted = displayNameDraft;
+    setDisplayNameStatus("saving");
+    try {
+      const saved = await updatePreferences({ userDisplayName: submitted });
+      if (!saved) {
+        setDisplayNameStatus("error");
+      } else if (work.revision === revision) {
+        work.edited = false;
+        setDisplayNameDraft(submitted.trim());
+        setDisplayNameStatus("saved");
+      } else {
+        setDisplayNameStatus("idle");
+      }
+    } catch {
+      setDisplayNameStatus("error");
+    } finally {
+      work.saving = false;
+    }
+  }
   const items = state.settings.items.filter((item) => !item.key.startsWith("plugin_enabled:") && !["active_model_source", "active_model_index"].includes(item.key));
   const activeBackgroundUrl = effectiveBackgroundUrl(preferences);
   const activeBackgroundLabel = preferences.backgroundPreset === "custom"
@@ -3383,6 +3754,7 @@ function SettingsView({
                   {UI_LANGUAGE_OPTIONS.map((option) => <button type="button" key={option.id} className={preferences.language === option.id ? "active" : ""} aria-pressed={preferences.language === option.id} onClick={() => updatePreferences({ language: option.id })}>{t(option.label)}</button>)}
                 </div>
               </div>
+              {languageSaveState && <p role="status">{t(languageSaveState === "saving" ? "preferences.languageSaving" : "preferences.languageUnconfirmed")}</p>}
             </section>
             <section className="preference-section">
               <div className="preference-heading"><div><h2>{t("默认启动方式")}</h2><p>{t("选择双击 Reverie 时打开图形界面或终端界面；命令行参数仍可临时覆盖。")}</p></div></div>
@@ -3451,15 +3823,13 @@ function SettingsView({
               <div className="preference-heading"><div><h2>{t("文字与阅读宽度")}</h2><p>{t("同时调整导航、正文和技术轨迹的字号与回答行长。")}</p></div></div>
               <div className="preference-row">
                 <div><Type size={17} /><span><strong>{t("字体大小")}</strong><small>{t("选择整体界面阅读尺度")}</small></span></div>
-                <div className="segmented-control">
-                  {FONT_SIZE_OPTIONS.map((option) => <button type="button" key={option.id} className={preferences.fontSize === option.id ? "active" : ""} onClick={() => updatePreferences({ fontSize: option.id })}>{t(option.label)}</button>)}
+                <div className="segmented-control" role="group" aria-label={t("字体大小")}>
+                  {FONT_SIZE_OPTIONS.map((option) => <button type="button" key={option.id} aria-pressed={preferences.fontSize === option.id} className={preferences.fontSize === option.id ? "active" : ""} onClick={() => updatePreferences({ fontSize: option.id })}>{t(option.label)}</button>)}
                 </div>
               </div>
               <div className="preference-row">
                 <div><PanelRightOpen size={17} /><span><strong>{t("回答宽度")}</strong><small>{t("控制长回答和代码块占用的宽度")}</small></span></div>
-                <div className="segmented-control">
-                  {MESSAGE_WIDTH_OPTIONS.map((option) => <button type="button" key={option.id} className={preferences.messageWidth === option.id ? "active" : ""} onClick={() => updatePreferences({ messageWidth: option.id })}>{t(option.label)}</button>)}
-                </div>
+                <ReadingWidthPicker options={MESSAGE_WIDTH_OPTIONS} value={preferences.messageWidth} onChange={messageWidth => updatePreferences({ messageWidth })} />
               </div>
             </section>
             <section className="preference-section">
@@ -3507,7 +3877,10 @@ function SettingsView({
                 )}
               </div>
               <div className={`background-preview ${activeBackgroundUrl ? "has-image" : ""}`} style={activeBackgroundUrl ? { backgroundImage: `url("${activeBackgroundUrl}")` } : undefined}>
-                {activeBackgroundUrl ? <span>{activeBackgroundLabel}</span> : <div><Image size={22} /><strong>{t("纯净主题背景")}</strong><span>{t("选择上方背景即可立即预览")}</span></div>}
+                {activeBackgroundUrl ? <span>{activeBackgroundLabel}</span> : <div><Image size={22} />
+                  <strong>{t(preferences.backgroundPreset === "custom" ? "我的图片" : "纯净主题背景")}</strong>
+                  <span>{t(preferences.backgroundPreset === "custom" ? "已选择导入的图片，但预览不可用。你可以重新导入图片或选择其他背景。" : "选择上方背景即可立即预览")}</span>
+                </div>}
               </div>
               <div className="range-grid">
                 <label><span>{t("照片强度")} <strong>{Math.round(preferences.backgroundOpacity * 100)}%</strong></span><input type="range" min="0" max="1" step="0.01" value={preferences.backgroundOpacity} onChange={(event) => updatePreferences({ backgroundOpacity: Number(event.target.value) })} /></label>
@@ -3522,12 +3895,22 @@ function SettingsView({
             <PageHeader icon={<MessageSquare size={20} />} title={t("对话显示")} description={t("决定思考记录、模型调用、工具结果和实时活动在对话中如何呈现。")} />
             <section className="preference-section display-name-section">
               <div className="preference-heading"><div><h2>{t("用户显示名称")}</h2><p>{t("对话中只显示头像；未上传头像时使用名称的首字，留空则使用默认名称。")}</p></div></div>
-              <form onSubmit={(event) => { event.preventDefault(); updatePreferences({ userDisplayName: displayNameDraft }); }}>
+              <form onSubmit={(event) => { event.preventDefault(); void saveDisplayName(); }}>
                 <label htmlFor="user-display-name">{t("显示名称")}</label>
-                <input id="user-display-name" value={displayNameDraft} maxLength={32} onChange={(event) => setDisplayNameDraft(event.target.value)} placeholder={t("你")} />
-                <button type="submit" className="secondary-button" disabled={displayNameDraft.trim() === preferences.userDisplayName}>{t("保存")}</button>
+                <input id="user-display-name" value={displayNameDraft} maxLength={32} onChange={(event) => {
+                  displayNameEdit.current.edited = true;
+                  displayNameEdit.current.revision += 1;
+                  setDisplayNameDraft(event.target.value);
+                  if (!displayNameEdit.current.saving) setDisplayNameStatus("idle");
+                }} placeholder={t("你")} />
+                <button type="submit" className="secondary-button" disabled={displayNameStatus === "idle" && !canSaveDisplayName}
+                  aria-disabled={!canSaveDisplayName || undefined} aria-busy={displayNameStatus === "saving" || undefined}
+                  aria-describedby="display-name-save-status">{t("保存")}</button>
               </form>
-              <AvatarEditor name={preferences.userDisplayName || t("你")} url={preferences.userAvatarUrl} save={userAvatarUrl => updatePreferences({ userAvatarUrl })} />
+              <span id="display-name-save-status" className="setting-hint" role="status">
+                {displayNameStatus === "saving" ? t("正在保存设置…") : displayNameStatus === "saved" ? t("设置已保存") : displayNameStatus === "error" ? t("设置未保存") : ""}
+              </span>
+              <AvatarEditor name={preferences.userDisplayName || t("你")} url={preferences.userAvatarUrl} save={userAvatarUrl => updatePreferences({ userAvatarUrl }, { optimistic: false })} />
             </section>
             <section className="preference-section conversation-presets">
               <div className="preference-heading"><div><h2>{t("显示预设")}</h2><p>{t("选择预设后仍可单独调整每一项。")}</p></div></div>
@@ -3562,13 +3945,14 @@ function SettingsView({
             {state.settings.media ? <MediaSettings key={state.workspace.project_root} projectRoot={state.workspace.project_root} /> : <ImageProviderSettings error={imageModelsError} imageModels={imageModels} refresh={refreshImageModels} selectImageModel={selectImageModel} />}
           </>
         )}
-        {tab === "statistics" && <TokenStatistics key={state.workspace.project_root} projectRoot={state.workspace.project_root} />}
+        {tab === "statistics" && <TokenStatistics key={state.workspace.project_root} projectRoot={state.workspace.project_root} sessionId={activeSessionId} assistantId={assistantId} />}
         {tab === "about" && (
           <>
             <PageHeader icon={<Info size={20} />} title={t("关于 Reverie")} description={t("Electron 仅承载界面；所有 AI、工具和会话逻辑都由嵌入的 Reverie CLI exe 执行。")} />
             <div className="about-card"><div className="about-mark"><img src={REVERIE_MARK_URL} alt="Reverie" /></div><div><h2>Reverie {state.core.version}</h2><p>{t("核心接口")} {state.core.interface_version} · {state.core.release_status}</p></div></div>
             <p><a className="about-repository" href="https://github.com/Lin-Silver/Reverie-Cli" onClick={event => { event.preventDefault(); void window.reverie.openExternal("https://github.com/Lin-Silver/Reverie-Cli"); }}>GitHub · Lin-Silver/Reverie-Cli</a></p>
             {paths?.desktopBuild && <p>{t("界面构建")}: <code>{paths.desktopBuild.version} · {paths.desktopBuild.id}</code> · {paths.desktopBuild.builtAt}</p>}
+            {paths?.desktopBuild && <p>{desktopBuildProvenance.label}: <code>{desktopBuildProvenance.source}</code> · {desktopBuildProvenance.state}</p>}
             {paths?.desktopExecutable && <div className="path-list"><button type="button" onClick={()=>void window.reverie.reveal(paths.desktopExecutable!)}><span>{t("正在运行的应用")}</span><code>{paths.desktopExecutable}</code><FolderOpen size={14}/></button></div>}
             <div className="path-list"><button type="button" onClick={() => void window.reverie.reveal(state.workspace.config_path)}><span>{t("配置文件")}</span><code>{state.workspace.config_path}</code><FolderOpen size={14} /></button><button type="button" onClick={() => void window.reverie.reveal(state.workspace.project_data_dir)}><span>{t("工作区数据")}</span><code>{state.workspace.project_data_dir}</code><FolderOpen size={14} /></button>{paths && <button type="button" onClick={() => void window.reverie.reveal(paths.kernelPath)}><span>{t("CLI 内核")}</span><code>{paths.kernelPath}</code><FolderOpen size={14} /></button>}</div>
           </>
@@ -3581,7 +3965,8 @@ function SettingsView({
 function InspectorContent({ state, liveTurn, indexWorkspace, compactContext, compactDisabled, tab }: {
   state: DesktopState; liveTurn: LiveTurn | null; indexWorkspace: () => void; compactContext: () => void; compactDisabled: boolean; tab: "context" | "activity";
 }) {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
+  const recoveryCounts = recoveryOverview(state.recovery);
   const permission = state.settings.items.find((item) => item.key === "permission_level")?.value;
   const events = liveTurn?.events ?? [];
   const contextEngine = state.workspace.context_engine;
@@ -3590,7 +3975,7 @@ function InspectorContent({ state, liveTurn, indexWorkspace, compactContext, com
         <div className="inspector-content">
           <section><div className="inspector-heading"><span>{t("工作区")}</span><div className="inspector-actions"><button type="button" onClick={compactContext} disabled={compactDisabled} aria-label={t("压缩上下文")} title={t("压缩上下文")}><Archive size={13} /></button><button type="button" onClick={indexWorkspace} title={t("重新索引")}><RefreshCw className={contextEngine?.indexing ? "spin" : ""} size={13} /></button></div></div><div className="context-card"><Folder size={15} /><div><strong>{state.workspace.project_name}</strong><span>{state.workspace.project_root}</span></div></div><div className="context-engine-card"><div><span className="context-engine-orbit"><Sparkles size={14} /></span><span><strong>{t("上下文引擎")}</strong><small>{contextLabel}</small></span></div><div className="context-engine-metrics"><span><strong>{contextEngine?.files ?? 0}</strong> {t("文件")}</span><span><strong>{contextEngine?.symbols ?? 0}</strong> {t("符号")}</span></div>{contextEngine?.indexing && <div className="context-progress"><span style={{ width: `${Math.max(3, contextEngine.progress)}%` }} /></div>}</div></section>
           <section><div className="inspector-heading"><span>{t("运行时")}</span></div><div className="context-line"><span>{t("模型")}</span><strong>{state.models.active_model?.display_name || t("未配置")}</strong></div><div className="context-line"><span>{t("来源")}</span><strong>{expandModelSources(state.models.sources).find((item) => item.active)?.display_name}</strong></div><div className="context-line"><span>{t("模式")}</span><strong>{state.workspace.mode}</strong></div><div className="context-line"><span>{t("权限")}</span><strong>{String(permission ?? "workspace_write")}</strong></div></section>
-          <section><div className="inspector-heading"><span>{t("恢复")}</span></div><div className="context-line"><span>{t("检查点")}</span><strong>{state.recovery.checkpoints.length}</strong></div><div className="context-line"><span>{t("操作")}</span><strong>{String(state.recovery.summary.total_operations ?? state.recovery.operations.length)}</strong></div></section>
+          <section><div className="inspector-heading"><span>{t("恢复")}</span></div><div className="context-line"><span>{recoveryCounts.checkpoints.basis==="returned"?(language==="en-US"?"Returned checkpoints":"已返回检查点"):t("检查点")}</span><strong>{recoveryCounts.checkpoints.value??t("未知")}</strong></div><div className="context-line"><span>{recoveryCounts.operations.basis==="returned"?(language==="en-US"?"Returned operations":"已返回操作记录"):t("操作")}</span><strong>{recoveryCounts.operations.value??t("未知")}</strong></div></section>
           <section><div className="inspector-heading"><span>{t("快捷提示")}</span></div><div className="hint-card"><AtSign size={14} /><span><kbd>@</kbd> {t("会用 Context Engine 推荐当前任务最相关的文件。")}</span></div><div className="hint-card"><Paperclip size={14} /><span>{t("回形针可选择任意文件，并安全复制到工作区附件区。")}</span></div><div className="hint-card"><Command size={14} /><span><kbd>Ctrl K</kbd> {t("打开完整命令目录。")}</span></div></section>
         </div>
       ) : (
@@ -3602,13 +3987,14 @@ function InspectorContent({ state, liveTurn, indexWorkspace, compactContext, com
 function CommandPalette({ commands, close, choose }: { commands: CommandRecord[]; close: () => void; choose: (command: CommandRecord) => void }) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(dialogRef, close);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef, close, backdropRef);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const filtered = commands.filter((item) => `${item.command} ${item.summary} ${item.section}`.toLowerCase().includes(query.toLowerCase())).slice(0, 30);
   useEffect(() => { dialogRef.current?.querySelector(`[data-command-index="${selected}"]`)?.scrollIntoView?.({block:"nearest"}); }, [selected]);
   return (
-    <div className="modal-backdrop" onMouseDown={close}>
+    <div ref={backdropRef} className="modal-backdrop" onMouseDown={close}>
       <div ref={dialogRef} className="command-palette" role="dialog" aria-modal="true" aria-label={t("命令面板")} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
         <div className="command-search"><Search size={17} /><input autoFocus role="combobox" aria-expanded="true" aria-controls="desktop-command-list" aria-activedescendant={filtered[selected] ? `desktop-command-${selected}` : undefined} aria-label={t("搜索命令、工具和功能…")} value={query} onChange={(event) => {setQuery(event.target.value);setSelected(0);}} onKeyDown={event=>{if(event.nativeEvent.isComposing || event.nativeEvent.keyCode===229)return;if(event.key==="ArrowDown" || event.key==="ArrowUp"){event.preventDefault();setSelected(value=>filtered.length ? (value+(event.key==="ArrowDown"?1:-1)+filtered.length)%filtered.length : 0);}else if(event.key==="Enter" && filtered[selected]){event.preventDefault();choose(filtered[selected]);}}} placeholder={t("搜索命令、工具和功能…")} /><kbd>Esc</kbd></div>
         <div className="command-results" id="desktop-command-list" role="listbox" aria-label={t("命令面板")}>{filtered.map((item,index) => <button type="button" role="option" aria-selected={selected===index} tabIndex={-1} id={`desktop-command-${index}`} data-command-index={index} key={item.id} onPointerMove={()=>setSelected(index)} onClick={() => choose(item)}><div className="command-icon"><Command size={14} /></div><div><strong>{item.command}</strong><span>{t(item.summary)}</span></div><small>{desktopCommandAvailable(item.command) ? t(item.section) : t("终端参考")}</small></button>)}</div>
@@ -3618,45 +4004,144 @@ function CommandPalette({ commands, close, choose }: { commands: CommandRecord[]
   );
 }
 
-function SessionSearch({ close, openSession }: { close: () => void; openSession: (id: string) => void }) {
-  const { t } = useI18n();
+const SESSION_SEARCH_PAGE_SIZE = 50;
+type SessionSearchOwner = { projectRoot: string; query: string; offset: number; inFlight: boolean; more: boolean; seen: Set<string> };
+type SessionSearchPage = { owner: SessionSearchOwner; results: SessionSearchResult[]; pending: boolean; hasMore: boolean; error: string; overlap: boolean };
+
+function SessionSearch({ projectRoot, close, openSession }: { projectRoot: string; close: () => void; openSession: (id: string) => void }) {
+  const { t, language } = useI18n();
+  const clearLabel = t("清除搜索");
   const dialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(dialogRef, close);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const focusedResult = useRef<HTMLButtonElement | null>(null);
+  const pagingKey = useRef<HTMLButtonElement | null>(null);
+  const pageFocus = useRef<{owner:SessionSearchOwner;button:HTMLButtonElement;start:number}|null>(null);
+  useDialogFocus(dialogRef, close, backdropRef);
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Array<Record<string, unknown>>>([]);
-  const [searching, setSearching] = useState(false);
-  const [error, setError] = useState("");
-  const [completedQuery, setCompletedQuery] = useState("");
+  const normalized = query.trim();
+  const ownerRef = useRef<SessionSearchOwner | null>(null);
+  const [page, setPage] = useState<SessionSearchPage | null>(null);
+  const current = page?.owner.projectRoot === projectRoot && page.owner.query === normalized ? page : null;
+  const busy = Boolean(normalized) && (current?.pending ?? true);
+  const results = current?.results ?? [];
+
+  const loadPage = useCallback(async (owner: SessionSearchOwner) => {
+    if (ownerRef.current !== owner || owner.inFlight || !owner.more) return;
+    owner.inFlight = true;
+    const { projectRoot, query, offset } = owner;
+    setPage(value => value?.owner === owner ? { ...value, pending: true } : value);
+    try {
+      const { results: rows } = await window.reverie.request("searchSessions", { projectRoot, query, limit: SESSION_SEARCH_PAGE_SIZE, offset });
+      if (ownerRef.current !== owner) return;
+      // Conversation updates between offset reads can move an already shown
+      // message onto the next page. Still advance by all raw server rows.
+      owner.offset += rows.length;
+      const hasMore = rows.length === SESSION_SEARCH_PAGE_SIZE;
+      owner.more = hasMore;
+      const added = rows.filter(row => {
+        const key = JSON.stringify([row.session_id, row.message_index]);
+        if (owner.seen.has(key)) return false;
+        owner.seen.add(key);
+        return true;
+      });
+      setPage(value => value?.owner === owner
+        ? { owner, results: [...value.results, ...added], pending: false, hasMore, error: "", overlap: value.overlap || added.length !== rows.length }
+        : value);
+    } catch (failure) {
+      if (ownerRef.current !== owner) return;
+      const error = failure instanceof Error ? failure.message || failure.name : String(failure);
+      setPage(value => value?.owner === owner ? { ...value, pending: false, error } : value);
+    } finally { owner.inFlight = false; }
+  }, []);
+
   useEffect(() => {
-    const normalized = query.trim();
-    if (!normalized) { setResults([]); setSearching(false); setError(""); setCompletedQuery(""); return; }
-    let cancelled = false;
-    setSearching(true);
-    setError("");
-    const timer = window.setTimeout(async () => {
-      try {
-        const response = await window.reverie.request("searchSessions", { query: normalized });
-        if (!cancelled) {
-          setResults(response.results);
-          setCompletedQuery(normalized);
-        }
-      } catch (searchError) {
-        if (!cancelled) setError(searchError instanceof Error ? searchError.message : String(searchError));
-      } finally {
-        if (!cancelled) setSearching(false);
-      }
-    }, 220);
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [query]);
+    if (!normalized) { setPage(null); return; }
+    const owner: SessionSearchOwner = { projectRoot, query: normalized, offset: 0, inFlight: false, more: true, seen: new Set<string>() };
+    ownerRef.current = owner;
+    setPage({ owner, results: [], pending: true, hasMore: false, error: "", overlap: false });
+    const timer = window.setTimeout(() => { void loadPage(owner); }, 220);
+    return () => {
+      if (ownerRef.current === owner) ownerRef.current = null;
+      window.clearTimeout(timer);
+    };
+  }, [projectRoot, normalized, loadPage]);
+
+  useLayoutEffect(() => {
+    const lost = focusedResult.current;
+    if (!lost || lost.isConnected) return;
+    focusedResult.current = null;
+    const paging = pageFocus.current;
+    pageFocus.current = null;
+    // Do not take newer focus or let a different query consume a paging intent.
+    if (document.activeElement !== document.body || backdropRef.current?.inert) return;
+    const firstAdded = paging?.button === lost && current?.owner === paging.owner && current.results.length > paging.start
+      ? resultsRef.current?.querySelectorAll<HTMLButtonElement>("button[data-search-result]")[paging.start] : undefined;
+    if (firstAdded) firstAdded.focus();
+    else inputRef.current?.focus({ preventScroll: true });
+  }, [current, normalized, projectRoot]);
+
+  function clearQuery() {
+    ownerRef.current = null;
+    focusedResult.current = null;
+    pagingKey.current = null;
+    pageFocus.current = null;
+    setQuery("");
+    setPage(null);
+    inputRef.current?.focus({ preventScroll: true });
+  }
+
+  function moveResultFocus(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+        (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+    const buttons = Array.from(resultsRef.current?.querySelectorAll<HTMLButtonElement>("button[data-search-result]") ?? []);
+    if (!buttons.length) return;
+    const index = buttons.findIndex((button) => button === event.target);
+    const down = event.key === "ArrowDown";
+    const target = index >= 0
+      ? down ? buttons[Math.min(index + 1, buttons.length - 1)] : buttons[index - 1] ?? inputRef.current
+      : down && event.target === inputRef.current ? buttons[0] : null;
+    if (!target) return;
+    event.preventDefault();
+    target.focus();
+  }
+
   return (
-    <div className="modal-backdrop" onMouseDown={close}>
-      <div ref={dialogRef} className="command-palette session-search-modal" role="dialog" aria-modal="true" aria-label={t("搜索所有会话内容…")} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
-        <div className="command-search"><Search size={17} /><input autoFocus aria-label={t("搜索所有会话内容…")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索所有会话内容…")} /><button type="button" aria-label={t("关闭")} onClick={close}><X size={15} /></button></div>
-        <div className="session-search-results">
-          {searching && <div className="empty-row"><RefreshCw className="spin" size={14} />{t("正在搜索")}</div>}
-          {error && <div className="empty-row error"><AlertCircle size={14} />{error}</div>}
-          {!searching && !error && results.map((result) => <button type="button" key={`${result.session_id}-${result.message_index}`} onClick={() => { openSession(String(result.session_id)); close(); }}><MessageSquare size={14} /><div><strong>{String(result.session_name)}</strong><span>{String(result.text)}</span></div><small>{Number(result.message_index) < 0 ? t("标题") : `#${Number(result.message_index) + 1}`}</small></button>)}
-          {!searching && !error && completedQuery === query.trim() && results.length === 0 && <div className="empty-row">{t("没有匹配的会话内容")}</div>}
+    <div ref={backdropRef} className="modal-backdrop" onMouseDown={close}>
+      <div ref={dialogRef} className="command-palette session-search-modal" role="dialog" aria-modal="true" aria-label={t("搜索所有会话内容…")} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()} onKeyDown={moveResultFocus}
+        onFocusCapture={(event) => {
+          const target = event.target;
+          focusedResult.current = target instanceof HTMLButtonElement && resultsRef.current?.contains(target) ? target : null;
+        }}
+        onBlurCapture={(event) => {
+          if (event.relatedTarget && event.relatedTarget !== document.body) focusedResult.current = null;
+        }}>
+        <div className="command-search"><Search size={17} /><input ref={inputRef} autoFocus aria-label={t("搜索所有会话内容…")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索所有会话内容…")} />{query && <button type="button" aria-label={clearLabel} title={clearLabel} onClick={clearQuery} onKeyDown={event => { if ((event.key === "Enter" || event.key === " ") && (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault(); }}><Eraser size={15} aria-hidden="true" /></button>}<button type="button" aria-label={t("关闭")} onClick={close}><X size={15} /></button></div>
+        <div ref={resultsRef} className="session-search-results">
+          {busy && !results.length && <div role="status" className="empty-row"><RefreshCw className="spin" size={14} />{t("正在搜索")}</div>}
+          {results.map((result, index) => <button type="button" data-search-result key={index} onClick={() => { openSession(String(result.session_id)); close(); }}><MessageSquare size={14} /><div><strong>{String(result.session_name)}</strong><span>{sessionSearchSnippet(result)}</span></div><small>{Number(result.message_index) < 0 ? t("标题") : "#" + (Number(result.message_index) + 1)}</small></button>)}
+          {current?.overlap && <div role="status" className="empty-row">{language === "en-US"
+            ? "Duplicate results across pages were merged. Search again for the latest results."
+            : "已合并翻页时重复的结果。重新搜索可查看最新结果。"}</div>}
+          {!busy && current?.error && <div role="alert" className="empty-row error"><AlertCircle size={14} />{current.error}</div>}
+          {!busy && current && !current.error && !results.length && <div className="empty-row">{t("没有匹配的会话内容")}</div>}
+          {current && (current.hasMore || current.error) && <button type="button" aria-disabled={busy || undefined}
+            onKeyDown={event => {
+              if (event.key === "Enter" || event.key === " ") pagingKey.current = !busy && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 ? event.currentTarget : null;
+            }}
+            onPointerDown={() => { pagingKey.current = null; }} onBlur={() => { pagingKey.current = null; }}
+            onClick={event => {
+              if (busy) return;
+              const button = event.currentTarget;
+              pageFocus.current = current.hasMore && !current.error && event.detail === 0 && pagingKey.current === button && document.activeElement === button
+                ? {owner:current.owner,button,start:results.length} : null;
+              pagingKey.current = null;
+              void loadPage(current.owner);
+            }}>
+            {busy && <RefreshCw aria-hidden="true" className="spin" size={14} />}{t(current.error ? "重试" : "加载更多结果")}
+          </button>}
         </div>
       </div>
     </div>
@@ -3899,6 +4384,11 @@ function ratsConfirmationChecks(
   ];
 }
 
+const RATS_PAGE_ACTIONS = {
+  rats: ["ratsState", "ratsRegisterProvider", "ratsSetProviderEnabled", "ratsDescribe", "ratsRemoveRoot"],
+  tasks: ["ratsState", "ratsTasks", "ratsTaskStatus", "ratsTaskEvents", "ratsTaskLogs", "ratsTaskCancel"],
+} as const;
+
 function normalizeRatsState(next: RatsState): RatsState {
   if (Array.isArray(next.enabledProviders)) return next;
   const legacy = Array.isArray(next.enabledEngines) ? next.enabledEngines : [];
@@ -3912,7 +4402,7 @@ function normalizeRatsState(next: RatsState): RatsState {
   };
 }
 
-function RatsView() {
+function RatsView({ canReadCached, canEditDefinitions }: { canReadCached: boolean; canEditDefinitions: boolean }) {
   const { t } = useI18n();
   const [state, setState] = useState<RatsState | null>(null);
   const [permissionDrafts, setPermissionDrafts] = useState<Record<string, RatsPermission[]>>({});
@@ -3973,22 +4463,23 @@ function RatsView() {
   }, [acceptState]);
 
   useEffect(() => {
-    // Paint from the scan this session already did, then scan for real. Opening
-    // the page is instant, and the poll below always scans: whether the disk
-    // changed is the only question a poll is asking.
+    let disposed = false;
     void (async () => {
-      try {
-        const response = await window.reverie.request("ratsStateCached", {});
-        acceptState(response.rats);
-        setLoading(false);
-      } catch {
-        // An older core has no cached view. The scan is the answer either way.
+      if (canReadCached) {
+        try {
+          const response = await window.reverie.request("ratsStateCached", {});
+          if (disposed) return;
+          acceptState(response.rats);
+          setLoading(false);
+        } catch {
+          // A failed optional cache read is not a failure of live state.
+        }
       }
-      await load(true);
+      if (!disposed) await load(true);
     })();
-    const timer = window.setInterval(() => void load(false), 2500);
-    return () => window.clearInterval(timer);
-  }, [acceptState, load]);
+    const timer = window.setInterval(() => { if (!disposed) void load(false); }, 2500);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [acceptState, canReadCached, load]);
 
   const registerProvider = useCallback(async (providerId: string) => {
     const target = providerId.trim();
@@ -4142,7 +4633,7 @@ function RatsView() {
   const customProviders = state?.customProviders ?? [];
   // A core that never published the schema does not have the declarative layer,
   // so the define surface is hidden rather than offered and then refused.
-  const customProvidersSupported = Boolean(state?.customProviderSchema);
+  const customProvidersSupported = canEditDefinitions && Boolean(state?.customProviderSchema);
   const customProviderLimit = state?.customProviderLimit ?? 0;
   const permissionOptionsFor = (providerId: string): RatsPermission[] => {
     const declared = supportedProviders.find((provider) => provider.providerId === providerId)?.permissions ?? [];
@@ -4416,6 +4907,7 @@ function SubagentsView({ projectRoot }: { projectRoot: string }) {
   const selectedAgent = agents.find((agent) => agent.id === selectedRun?.subagent_id);
   const runStatus = selectedRun?.status.toLowerCase() ?? "";
   const runLog = loadedRunLog?.run.run_id === selectedRunId ? loadedRunLog : null;
+  const timelineEvents = Array.isArray(runLog?.events) ? runLog.events : null;
   const runOutput = selectedRun?.error || selectedRun?.summary || runLog?.run.error || runLog?.run.summary || "";
 
   return (
@@ -4496,13 +4988,18 @@ function SubagentsView({ projectRoot }: { projectRoot: string }) {
                 </div>
                 {runLog?.assignment && <div className="subagent-assignment"><span>{t("委派任务")}</span><p>{runLog.assignment}</p></div>}
                 <div className="subagent-detail-tabs" role="tablist" aria-label={t("SubAgent 日志视图")}>
-                  <button type="button" role="tab" aria-selected={detailTab === "timeline"} className={detailTab === "timeline" ? "active" : ""} onClick={() => setDetailTab("timeline")}><Activity size={14} />{t("时间线")}<span>{runLog?.events.length ?? 0}</span></button>
+                  <button type="button" role="tab" aria-selected={detailTab === "timeline"} className={detailTab === "timeline" ? "active" : ""} onClick={() => setDetailTab("timeline")}><Activity size={14} />{t("时间线")}<span>{timelineEvents?.length ?? (runLog ? t("未知") : 0)}</span></button>
                   <button type="button" role="tab" aria-selected={detailTab === "output"} className={detailTab === "output" ? "active" : ""} onClick={() => setDetailTab("output")}><FileText size={14} />{t("输出")}</button>
                 </div>
                 <div className="subagent-detail-body">
                   {logLoading ? <div className="subagent-log-loading"><RefreshCw className="spin" size={15} />{t("正在读取日志")}</div> : detailTab === "timeline" ? (
                     <div className="subagent-timeline">
-                      {runLog?.events.length ? runLog.events.map((event, index) => <ActivityItem key={`${String(event.event ?? event.message ?? "event")}-${index}`} event={event} />) : <div className="subagent-log-empty"><Activity size={22} /><span>{t("该运行没有保存结构化事件")}</span></div>}
+                      {runLog && timelineEvents === null ? <p className="subagent-timeline-status">{t(subagentTimelineLabel.unconfirmed)}</p>
+                        : runLog && timelineEvents?.length ? timelineEvents.map((event, index) => {
+                        const kind = subagentTimelineRowKind(event, selectedRun, runLog.run);
+                        if (kind !== null) return <p className="subagent-timeline-status" key={index}>{t(subagentTimelineLabel[kind])}</p>;
+                        return <ActivityItem key={`${String(event.event ?? event.message ?? "event")}-${index}`} event={event} />;
+                      }) : <div className="subagent-log-empty"><Activity size={22} /><span>{t("该运行没有保存结构化事件")}</span></div>}
                     </div>
                   ) : (
                     <div className={`subagent-output ${selectedRun.error ? "error" : ""}`}>
@@ -4903,6 +5400,8 @@ function RtpTasksView({ preferences, updatePreferences }: {
     void poll(true);
     return () => {
       stopped = true;
+      // An old state reply must not start detail requests after leaving this host.
+      requestSequence.current += 1;
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [load]);
@@ -5063,14 +5562,19 @@ function RtpTasksView({ preferences, updatePreferences }: {
 // actions: 拒绝 (deny), 我想额外说点 (message = deny this call + send text to the
 // model), 同意 (allow). 同意 is two-tier: the primary button allows just this
 // call (once) and a small adjacent entry allows the tool for the whole session.
-function ApprovalPanel({ approval, resolve }: { approval: Record<string, unknown>; resolve: (decision: ApprovalDecision, message?: string) => void }) {
+function ApprovalPanel({ approval, resolve, submitting }: {
+  approval: Record<string, unknown>;
+  resolve: (decision: ApprovalDecision, message?: string) => void;
+  submitting: boolean;
+}) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement>(null);
   const [message, setMessage] = useState("");
   const [showReply, setShowReply] = useState(false);
-  const [submitting,setSubmitting]=useState(false);
-  const submit=(decision:ApprovalDecision,reply?:string)=>{if(submitting)return;setSubmitting(true);resolve(decision,reply);};
-  useEffect(()=>{setSubmitting(false);setMessage("");setShowReply(false);},[approval.approval_id]);
+  const submit = (decision: ApprovalDecision, reply?: string) => {
+    if (!submitting) resolve(decision, reply);
+  };
+  useEffect(() => { setMessage(""); setShowReply(false); }, [approval.approval_id]);
   useDialogFocus(dialogRef);
   const risk = String(approval.risk ?? "").trim();
   const concerns = Array.isArray(approval.concerns) ? approval.concerns.map(String) : [];
@@ -5079,7 +5583,7 @@ function ApprovalPanel({ approval, resolve }: { approval: Record<string, unknown
   const riskClass = riskLabel ? `risk-badge risk-${riskLabel}` : "risk-badge";
   const panelClass = riskLabel ? `approval-panel risk-edge-${riskLabel}` : "approval-panel";
   return (
-    <div ref={dialogRef} className={panelClass} role="alertdialog" aria-labelledby="approval-title" aria-describedby="approval-message" tabIndex={-1}>
+    <div ref={dialogRef} className={panelClass} role="alertdialog" aria-labelledby="approval-title" aria-describedby="approval-message" aria-busy={submitting} tabIndex={-1}>
       <div className="approval-header">
         <div className="confirm-icon"><ShieldCheck size={18} /></div>
         <div>
@@ -5101,16 +5605,18 @@ function ApprovalPanel({ approval, resolve }: { approval: Record<string, unknown
       {reviewer && reviewer !== "policy" && <div className="approval-reviewer"><Sparkles size={12} />{t("审查")}: {reviewer}</div>}
       {showReply ? (
         <div className="approval-reply">
-          <textarea autoFocus rows={2} value={message} onChange={(e) => setMessage(e.target.value)} placeholder={t("写给 Reverie，例如：先解释清楚再执行……（将拒绝本次调用）")} />
+          <textarea autoFocus rows={2} value={message} disabled={submitting} onChange={(e) => setMessage(e.target.value)} placeholder={t("写给 Reverie，例如：先解释清楚再执行……（将拒绝本次调用）")} />
           <div className="approval-actions">
-            <button type="button" className="secondary-button" onClick={() => setShowReply(false)}>{t("返回")}</button>
+            <button type="button" className="secondary-button" disabled={submitting} onClick={() => setShowReply(false)}>{t("返回")}</button>
             <button type="button" className="primary-button" disabled={submitting || !message.trim()} onClick={() => submit("message", message.trim())}>{t("发送并拒绝本次")}</button>
           </div>
         </div>
       ) : (
-        <div className="approval-actions">
-          <button type="button" className="danger-button" disabled={submitting} onClick={() => submit("deny")}>{t("拒绝")}</button>
-          <button type="button" className="secondary-button" onClick={() => setShowReply(true)}>{t("我想额外说点")}</button>
+        <div className="approval-actions approval-actions-split">
+          <div className="approval-secondary-actions">
+            <button type="button" className="danger-button" disabled={submitting} onClick={() => submit("deny")}>{t("拒绝")}</button>
+            <button type="button" className="secondary-button" disabled={submitting} onClick={() => setShowReply(true)}>{t("我想额外说点")}</button>
+          </div>
           <div className="approval-allow">
             <button type="button" className="primary-button" disabled={submitting} onClick={() => submit("once")}>{t("同意")}</button>
             {(!Array.isArray(approval.scopes) || approval.scopes.includes("session")) && <button type="button" className="approval-allow-session" disabled={submitting} onClick={() => submit("session")}>{t("本会话允许")}</button>}
@@ -5123,16 +5629,36 @@ function ApprovalPanel({ approval, resolve }: { approval: Record<string, unknown
   );
 }
 
+function approvalSubmissionKey(approval: Record<string, unknown>, projectRoot: string, sessionId: string) {
+  return JSON.stringify([
+    normalizeProjectRoot(String(approval.project_root || projectRoot)),
+    String(approval.session_id || sessionId),
+    approval.assistant_id === "aio" ? "aio" : "",
+    approval.approval_id,
+  ]);
+}
+
 function Toasts({ items, onDismiss }: { items: Toast[]; onDismiss: (id: number) => void }) {
   const { t } = useI18n();
   return <div className="toast-stack">{items.map((toast) => <div className={`toast ${toast.kind}`} role={toast.kind === "error" ? "alert" : "status"} key={toast.id}>{toast.kind === "success" ? <CheckCircle2 size={15} /> : toast.kind === "error" ? <AlertCircle size={20} /> : <Info size={15} />}<span>{toast.message}</span>{toast.kind === "error" && <button className="icon-button toast-dismiss" aria-label={t("关闭")} onClick={() => onDismiss(toast.id)}><X size={16} /></button>}</div>)}</div>;
+}
+
+// Conversation configuration carries workspace-scoped presentation data; unlike
+// the shared AiO execution key, its cache identity must include the workspace.
+function conversationViewKey(root: string, sessionId: string, assistantId?: "aio") {
+  return JSON.stringify([normalizeProjectRoot(root), sessionId, assistantId ?? null]);
 }
 
 export default function App() {
   const [state, setState] = useState<DesktopState | null>(null);
   const [desktopPaths, setDesktopPaths] = useState<DesktopPaths | null>(null);
   const [bootError, setBootError] = useState("");
-  const [view, setView] = useState<ViewId>("chat");
+  const [view, updateView] = useState<ViewId>("chat");
+  const viewIntent = useRef(0);
+  const setView = useCallback((next: ViewId) => {
+    viewIntent.current += 1;
+    updateView(next);
+  }, []);
   const markets=useMarkets(view==='markets');
   const [contextDrafts,setContextDrafts]=useState<Record<string,ContextResourceDraft>>({});
   const [settingsTarget,setSettingsTarget]=useState<'conversation'|'workspace'>('conversation');
@@ -5141,6 +5667,15 @@ export default function App() {
   const [sessionExportBusy, setSessionExportBusy] = useState(false);
   const sessionExportPending = useRef(false);
   const [workspaceReady, setWorkspaceReady] = useState(false);
+  // The shell/catalog can finish even when a newer navigation superseded the
+  // initial transcript. Enable the composer only after an actual draft restore.
+  const [composerBootstrapReady, setComposerBootstrapReady] = useState(false);
+  // A workspace change may leave the old sidebar painted until the new shell
+  // response arrives. Its callbacks must not acquire a session in the new root.
+  const bootstrapShellRoot = useRef<string | null>(null);
+  // A later sidebar intent retires an earlier cross-project creation's right
+  // to display, even if the later read fails without ever changing the page.
+  const projectSessionCreationIntent = useRef(0);
   const [prompt, setPrompt] = useState("");
   const [running, setRunning] = useState(false);
   const [liveTurn, setLiveTurn] = useState<LiveTurn | null>(null);
@@ -5149,7 +5684,7 @@ export default function App() {
   const liveBatchTimer = useRef<number | null>(null);
   const acceptLiveEvents = useRef(false);
   const [sidebarPreferenceCollapsed, setSidebarPreferenceCollapsed] = useState(() =>
-    normalizeSidebarCollapsed(localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY)),
+    normalizeSidebarCollapsed(readPresentationCache(SIDEBAR_COLLAPSED_STORAGE_KEY)),
   );
   const [compactViewport, setCompactViewport] = useState(() =>
     window.matchMedia(SIDEBAR_AUTO_COLLAPSE_QUERY).matches,
@@ -5198,8 +5733,11 @@ export default function App() {
   // not part of DesktopState and lives here until the settings tab asks for it.
   const [imageModels, setImageModels] = useState<ImageModelSourcesState | null>(null);
   const [imageModelsError, setImageModelsError] = useState("");
+  const imageCatalogRefreshSequence = useRef(0);
   const [renameSessionTarget, setRenameSessionTarget] = useState<{ id: string; name: string; projectRoot?:string; assistantId?:'aio' } | null>(null);
   const [approval, setApproval] = useState<Record<string, unknown> | null>(null);
+  const inFlightApprovals = useRef(new Set<string>());
+  const [pendingApprovals, setPendingApprovals] = useState<ReadonlySet<string>>(new Set());
   const [question, setQuestion] = useState<UserInputRequest | null>(null);
   const questionDrafts = useRef(new Map<string,UserQuestionDraft>());
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
@@ -5212,8 +5750,12 @@ export default function App() {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [draftError, setDraftError] = useState("");
   const [composerError, setComposerError] = useState("");
-  const [wstyleResult, setWstyleResult] = useState<{owner:string;output:string} | null>(null);
+  const [modelSendWaitOwner, setModelSendWaitOwner] = useState<string | null>(null);
+  const [wstyleResult, setWstyleResult] = useState<{owner:string;output:string;pending?:{token:symbol;view:number}} | null>(null);
   const [wstyleBusy, setWstyleBusy] = useState(false);
+  const composerDraftRevision = useRef(0);
+  useLayoutEffect(() => { composerDraftRevision.current += 1; }, [prompt]);
+  const [wstyleCatalogError, setWstyleCatalogError] = useState<{owner:string;message:string} | null>(null);
   const [controlStatus, setControlStatus] = useState("");
   const [streamSettingBusy, setStreamSettingBusy] = useState(false);
   const streamSettingPending = useRef(false);
@@ -5222,14 +5764,25 @@ export default function App() {
   const [sendBehavior, setSendBehavior] = useState<"queue" | "steer">("queue");
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
   const [queuePaused, setQueuePaused] = useState(true);
-  const queueStarting = useRef(new Set<string>());
+  const [queueError, setQueueError] = useState("");
+  const queueStarting = useRef(new Map<string, string>());
+  const queueEdits = useRef(new Map<string, Pick<QueuedMessage, "id" | "text" | "attachments">>());
+  const submissionPending = useRef(new Map<string, { edited: boolean; blocked: boolean }>());
+  const latestComposer = useRef({ text: prompt, attachments });
+  latestComposer.current = { text: prompt, attachments };
   const authorizedQueues = useRef(new Map<string, {projectRoot:string;sessionId:string;assistantId?:'aio'}>());
+  // A configuration request can outlive several runs in the same conversation.
+  const pauseQueue = useCallback((key: string) => {
+    authorizedQueues.current.delete(key);
+    const pending = submissionPending.current.get(key);
+    if (pending) pending.blocked = true;
+  }, []);
   const draftOwner = useRef<{root:string;id:string;assistantId?:'aio'}>({ root: "", id: NEW_SESSION_DRAFT_ID });
   const [gitStatus, setGitStatus] = useState<GitWorkspaceStatus | null>(null);
   const [gitBusy, setGitBusy] = useState(false);
   const [confirmation, setConfirmation] = useState<{ title: string; message: string; label: string; danger?: boolean; action: () => void } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [theme, setTheme] = useState<ThemePreference>(() => normalizeTheme(localStorage.getItem(THEME_STORAGE_KEY)));
+  const [theme, setTheme] = useState<ThemePreference>(() => normalizeTheme(readPresentationCache(THEME_STORAGE_KEY)));
   const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
   const [uiPreferences, setUiPreferences] = useState<UiPreferences>(DEFAULT_UI_PREFERENCES);
   usePaneMotion(shellRef, sidebarCollapsed, layoutReady, uiPreferences.uiVariant, paneResizing);
@@ -5239,17 +5792,34 @@ export default function App() {
   );
   const toastId = useRef(0);
   const sessionRequestSequence = useRef(0);
+  // Reuse the sequence at ordinary selection intent, not history/turn bookkeeping.
+  const settingNavigationSequence = useRef(0);
   const pendingSessionId = useRef("");
   const mentionRequestSequence = useRef(0);
   const initializeSequence = useRef(0);
   const gitStatusSequence = useRef(0);
   const themeRequestSequence = useRef(0);
   const uiPreferenceRequestSequence = useRef(0);
+  const languageWriteSequence = useRef(0);
+  const [languageSaveState, setLanguageSaveState] = useState<LanguageSaveState>(null);
+  const avatarWriteSequence = useRef(0);
   const drafts = useRef<Record<string, string>>({});
   const sessionCache = useRef(new SessionCache());
+  const committedResumeSession = useRef<{owner:string;session:SessionState}|null>(null);
   const conversationViews = useRef(new Map<string, Pick<DesktopState,"models"|"workspace"|"settings">>());
   const configurationRequestSequence = useRef(0);
-  const pendingModelWrites = useRef(new Set<string>());
+  const providerCatalogGeneration = useRef<{ owner: string; sequence: number } | null>(null);
+  const pendingModelWrites = useRef(new ModelWriteQueue());
+  const runModelWrite = useCallback(async <T,>(owner: string, write: () => Promise<T>) => {
+    try {
+      return await pendingModelWrites.current.run(owner, write);
+    } finally {
+      // Keep the guidance only while this owner still has a pending write.
+      if (!pendingModelWrites.current.has(owner)) {
+        setModelSendWaitOwner(current => current === owner ? null : current);
+      }
+    }
+  }, []);
 
   // Feeding the cache from the rendered session covers every path that can
   // produce one -- open, create, prompt, compact, fork, rewind -- so no call
@@ -5270,7 +5840,7 @@ export default function App() {
   const assistantId:'aio'|undefined = session?.metadata.assistant_id==='aio'?'aio':undefined;
   const acceptPlugins=useCallback((plugins:PluginsState,settings:SettingsState|undefined,root:string)=>{
     if(draftOwner.current.root!==root)return;
-    if(settings)conversationViews.current.delete(ownerKey(root,draftOwner.current.id,draftOwner.current.assistantId));
+    if(settings)conversationViews.current.delete(conversationViewKey(root,draftOwner.current.id,draftOwner.current.assistantId));
     setState(current=>current&&current.workspace.project_root===root?{...current,plugins,...(settings?{settings}:{})}:current);
   },[]);
   const connectors=useConnectors(view==='connectors',projectRoot,true);
@@ -5278,22 +5848,37 @@ export default function App() {
   const acceptRecovery=useCallback((recovery:RecoveryState,owner:RecoveryOwner)=>{
     setState(current=>current&&current.workspace.project_root===owner.projectRoot&&draftOwner.current.root===owner.projectRoot&&draftOwner.current.id===owner.sessionId&&draftOwner.current.assistantId===owner.assistantId?{...current,recovery}:current);
   },[]);
-  const recoveryManager=useRecovery(view==='recovery',{projectRoot,sessionId:session?.id||'',...(assistantId?{assistantId}:{})},state?.capabilities?.actions.includes('getRecovery')===true,acceptRecovery);
+  const recoveryManager=useRecovery(view==='recovery',{projectRoot,sessionId:session?.id||'',...(assistantId?{assistantId}:{})},state?.capabilities?.actions.includes('getRecovery')===true,acceptRecovery,uiPreferences.language);
   const editingWstyle=/^\/wstyle(?:\s|$)/i.test(prompt);
+  const wstyleCatalogOwner=ownerKey(projectRoot,session?.id ?? NEW_SESSION_DRAFT_ID,assistantId);
+  const wstyleViewRevision=useRef(0);
+  useLayoutEffect(()=>{
+    // Re-selecting the already visible chat does not end this ownership lifetime.
+    const previous=wstyleViewRevision.current++;
+    setWstyleResult(current=>current?.pending?.view===previous?null:current);
+  },[view,wstyleCatalogOwner]);
+  const activeWstyleCatalogError=editingWstyle && state?.workspace.mode==='writer' && wstyleCatalogError?.owner===wstyleCatalogOwner ? wstyleCatalogError.message : "";
   useEffect(()=>{
+    setWstyleCatalogError(null);
     if (!projectRoot || state?.workspace.mode!=='writer' || !editingWstyle || wstyleBusy) return;
     let cancelled=false;
     void window.reverie.request('listCommands',{projectRoot,sessionId:session?.id,...(assistantId==='aio'?{assistantId:'aio' as const}:{})}).then(response=>{
       if(!cancelled)setState(current=>current?{...current,commands:response.commands}:current);
-    }).catch(error=>{if(!cancelled)setComposerError(String(error));});
+    }).catch(error=>{if(!cancelled)setWstyleCatalogError({owner:wstyleCatalogOwner,message:String(error)});});
     return()=>{cancelled=true;};
-  },[projectRoot,session?.id,state?.workspace.mode,editingWstyle,wstyleBusy,assistantId]);
+  },[projectRoot,session?.id,state?.workspace.mode,editingWstyle,wstyleBusy,assistantId,wstyleCatalogOwner]);
   draftOwner.current = { root: projectRoot, id: session?.id ?? NEW_SESSION_DRAFT_ID,assistantId };
+  useLayoutEffect(() => {
+    committedResumeSession.current = session ? {owner:ownerKey(projectRoot,session.id,assistantId),session} : null;
+  }, [projectRoot, session, assistantId]);
   useEffect(() => {
     if (!projectRoot || !session?.id) return;
-    const key = ownerKey(projectRoot,session.id,assistantId);
+    const key = conversationViewKey(projectRoot, session.id, assistantId);
+    const root = normalizeProjectRoot(projectRoot);
     const sequence = ++configurationRequestSequence.current;
     let cancelled = false;
+    const isCurrent = () => !cancelled && sequence === configurationRequestSequence.current
+      && conversationViewKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === key;
     if(view==='settings' && settingsTarget==='workspace'){
       void window.reverie.request('getWorkspaceConfig',{projectRoot}).then(response=>{
         if(cancelled || sequence!==configurationRequestSequence.current)return;
@@ -5301,38 +5886,73 @@ export default function App() {
       }).catch(error=>{if(!cancelled)setComposerError(String(error));});
       return ()=>{cancelled=true;};
     }
+    const publish = (view: Pick<DesktopState, "models" | "workspace" | "settings">) => {
+      setState(current => current && isCurrent() && normalizeProjectRoot(current.workspace.project_root) === root
+        ? { ...current, models: view.models, settings: view.settings, workspace: {
+          ...current.workspace,
+          mode: view.workspace.mode,
+          active_source: view.workspace.active_source,
+          active_model: view.workspace.active_model,
+        } } : current);
+    };
     const cached = conversationViews.current.get(key);
-    if (cached) setState(current => current ? {...current,...cached} : current);
+    if (cached) publish(cached);
     void window.reverie.request("getConversationConfig", {projectRoot,sessionId:session.id,...(session.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{})}).then(response => {
-      if (cancelled || sequence !== configurationRequestSequence.current || ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) !== key) return;
+      if (!isCurrent() || normalizeProjectRoot(response.workspace.project_root) !== root) return;
       const view = {models:response.models,workspace:response.workspace,settings:response.settings};
       conversationViews.current.delete(key); conversationViews.current.set(key,view);
       while (conversationViews.current.size > 12) conversationViews.current.delete(conversationViews.current.keys().next().value!);
-      setState(current => current ? {...current,...view} : current);
-      setSession(current => current?.id === session.id ? {...current, config_error:response.error, metadata:{...current.metadata,runtime_config:response.configuration}} : current);
+      publish(view);
+      setSession(current => isCurrent() && current?.id === session.id && current.metadata.assistant_id === session.metadata.assistant_id
+        ? {...current, config_error:response.error, metadata:{...current.metadata,runtime_config:response.configuration}} : current);
       contextDirty.current = true;
       if (response.error) setComposerError(response.error);
     }).catch(error => {
-      if (!cancelled && sequence === configurationRequestSequence.current && ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === key) {
-        setSession(current=>current?{...current,config_error:String(error)}:current);
+      if (isCurrent()) {
+        setSession(current=>isCurrent() && current?.id === session.id && current.metadata.assistant_id === session.metadata.assistant_id
+          ? {...current,config_error:String(error)}:current);
         setComposerError(String(error));
       }
     });
     return () => { cancelled = true; };
   }, [projectRoot,session?.id,view==='settings' && settingsTarget==='workspace',standardInventoryRevision,assistantId]);
-  useEffect(() => {
-    setQueue(loadQueue(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID,assistantId));
-    setQueuePaused(!authorizedQueues.current.has(ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID,assistantId)));
+  const readQueue = useCallback((root: string, id: string, assistant?: 'aio') => {
+    try { return loadQueue(root, id, assistant); }
+    catch {
+      const key = ownerKey(root, id, assistant);
+      pauseQueue(key);
+      const view = draftOwner.current;
+      if (key === ownerKey(view.root, view.id, view.assistantId)) {
+        setQueuePaused(true);
+        setQueueError("无法读取队列，已保留原记录。");
+      }
+      return null;
+    }
+  }, [pauseQueue]);
+  useLayoutEffect(() => {
+    setQueueError("");
+    setQueue(readQueue(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId) ?? []);
+    setQueuePaused(!authorizedQueues.current.has(ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId)));
     setComposerError("");
     setControlStatus("");
-  }, [projectRoot, session?.id]);
+  }, [projectRoot, session?.id, assistantId, readQueue]);
   const updateQueue = useCallback((items: QueuedMessage[]) => {
     const owner = draftOwner.current;
-    const error = saveQueue(owner.root, owner.id, items,owner.assistantId);
-    if (error) { setComposerError(`${t("队列未保存")}: ${error}`); return false; }
+    const current = readQueue(owner.root, owner.id, owner.assistantId);
+    if (!current) return false;
+    if (JSON.stringify(current) !== JSON.stringify(queue)) {
+      pauseQueue(ownerKey(owner.root, owner.id, owner.assistantId));
+      setQueuePaused(true);
+      setQueue(current);
+      setQueueError("队列已更改，请核对后重试。");
+      return false;
+    }
+    const error = saveQueue(owner.root, owner.id, items, owner.assistantId);
+    setQueueError(error ? `${t("队列未保存")}: ${error}` : "");
+    if (error) return false;
     setQueue(items);
     return true;
-  }, [t]);
+  }, [queue, readQueue, pauseQueue, t]);
   const refreshGitStatus = useCallback(async () => {
     const sequence = ++gitStatusSequence.current;
     try {
@@ -5354,6 +5974,8 @@ export default function App() {
     };
   }, [projectRoot, refreshGitStatus]);
   useEffect(() => {
+    // Do not cache or persist transitional UI under a provisional owner.
+    if (!composerBootstrapReady) return;
     const draftId = session?.id ?? NEW_SESSION_DRAFT_ID;
     drafts.current[ownerKey(projectRoot,draftId,assistantId)] = prompt;
     if (projectRoot && workspaceReady && !sessionBusy) {
@@ -5361,7 +5983,7 @@ export default function App() {
       const error = saveStructuredDraft(projectRoot, draftId, { text: prompt, attachments },assistantId);
       setDraftError(error ? `${t("草稿未保存")}: ${error}` : "");
     }
-  }, [prompt, attachments, session?.id, projectRoot, workspaceReady, sessionBusy, t,assistantId]);
+  }, [prompt, attachments, session?.id, projectRoot, workspaceReady, sessionBusy, t,assistantId, composerBootstrapReady]);
 
   const toggleSidebar = useCallback(() => {
     if (compactViewport) {
@@ -5378,16 +6000,14 @@ export default function App() {
 
   useEffect(() => {
     applyTheme(theme, systemDark);
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
   }, [systemDark, theme]);
 
   useEffect(() => {
     applyUiPreferences(uiPreferences);
   }, [uiPreferences]);
 
-  useEffect(() => {
-    localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(sidebarPreferenceCollapsed));
-  }, [sidebarPreferenceCollapsed]);
+  usePresentationCacheMirror(THEME_STORAGE_KEY, theme);
+  usePresentationCacheMirror(SIDEBAR_COLLAPSED_STORAGE_KEY, String(sidebarPreferenceCollapsed));
 
   useEffect(() => {
     const media = window.matchMedia(SIDEBAR_AUTO_COLLAPSE_QUERY);
@@ -5400,6 +6020,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let mounted = true;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const updateSystemTheme = (event: MediaQueryListEvent) => setSystemDark(event.matches);
     media.addEventListener("change", updateSystemTheme);
@@ -5409,16 +6030,21 @@ export default function App() {
     });
     const requestSequence = themeRequestSequence.current;
     void window.reverie.appearance().then((appearance) => {
-      if (requestSequence !== themeRequestSequence.current) return;
+      if (!mounted || requestSequence !== themeRequestSequence.current) return;
       setTheme(normalizeTheme(appearance.theme));
       setSystemDark(appearance.resolved === "dark");
+    }).catch(() => {
+      if (mounted && requestSequence === themeRequestSequence.current) console.warn("Initial appearance read unavailable; keeping current appearance.");
     });
     const preferenceSequence = uiPreferenceRequestSequence.current;
     void window.reverie.uiPreferences().then((preferences) => {
-      if (preferenceSequence !== uiPreferenceRequestSequence.current) return;
+      if (!mounted || preferenceSequence !== uiPreferenceRequestSequence.current) return;
       setUiPreferences(normalizeUiPreferences(preferences));
+    }).catch(() => {
+      if (mounted && preferenceSequence === uiPreferenceRequestSequence.current) console.warn("Initial preferences read unavailable; keeping current preferences.");
     });
     return () => {
+      mounted = false;
       media.removeEventListener("change", updateSystemTheme);
       stopAppearanceEvents();
     };
@@ -5445,27 +6071,48 @@ export default function App() {
     });
   }, [theme, toast, uiPreferences.uiVariant]);
 
-  const updateUiPreferences = useCallback((patch: Partial<UiPreferences>) => {
+  const updateUiPreferences = useCallback((patch: Partial<UiPreferences>, options?: { optimistic?: boolean }): Promise<boolean> => {
+    if (options?.optimistic === false) {
+      const { userAvatarUrl } = patch;
+      if (typeof userAvatarUrl !== "string" || Object.keys(patch).length !== 1) return Promise.resolve(false);
+      const revision = ++avatarWriteSequence.current;
+      // An avatar acknowledgement owns only that field, never a whole preference snapshot.
+      return window.reverie.setUiPreferences({ userAvatarUrl }).then(preferences => {
+        if (revision !== avatarWriteSequence.current || preferences.userAvatarUrl !== userAvatarUrl) return false;
+        setUiPreferences(current => normalizeUiPreferences({ ...current, userAvatarUrl: preferences.userAvatarUrl }));
+        return true;
+      }).catch(error => {
+        if (revision === avatarWriteSequence.current) toast(error instanceof Error ? error.message : String(error), "error");
+        return false;
+      });
+    }
     const requestSequence = ++uiPreferenceRequestSequence.current;
+    const languageRevision = patch.language === undefined ? null : ++languageWriteSequence.current;
+    const isLatestLanguageWrite = () => languageRevision !== null && languageRevision === languageWriteSequence.current;
+    if (languageRevision !== null) setLanguageSaveState("saving");
     if (patch.uiVariant) ++themeRequestSequence.current;
     setUiPreferences((current) => normalizeUiPreferences({ ...current, ...patch }));
     const changesAppearance = ["accent", "backgroundPreset", "backgroundOpacity", "backgroundBlur", "backgroundDim"].some(key => Object.hasOwn(patch, key));
     const save = changesAppearance
       ? window.reverie.setUiPreferences(patch, uiPreferences.uiVariant)
       : window.reverie.setUiPreferences(patch);
-    void save.then((preferences) => {
-      if (requestSequence !== uiPreferenceRequestSequence.current) return;
-      setUiPreferences(normalizeUiPreferences(preferences));
+    return save.then((preferences) => {
+      if (isLatestLanguageWrite()) setLanguageSaveState(preferences.language === patch.language ? null : "unconfirmed");
+      if (requestSequence === uiPreferenceRequestSequence.current) setUiPreferences(current => normalizeUiPreferences({ ...preferences, userAvatarUrl: current.userAvatarUrl }));
+      return true;
     }).catch((error) => {
-      if (requestSequence !== uiPreferenceRequestSequence.current) return;
+      // A fallback read can update what is displayed, but cannot confirm this write.
+      if (isLatestLanguageWrite()) setLanguageSaveState("unconfirmed");
+      if (requestSequence !== uiPreferenceRequestSequence.current) return false;
       void window.reverie.uiPreferences().then((preferences) => {
         if (requestSequence !== uiPreferenceRequestSequence.current) return;
-        setUiPreferences(normalizeUiPreferences(preferences));
+        setUiPreferences(current => normalizeUiPreferences({ ...preferences, userAvatarUrl: current.userAvatarUrl }));
       }).catch((readError) => {
         if (requestSequence !== uiPreferenceRequestSequence.current) return;
         toast(readError instanceof Error ? readError.message : String(readError), "error");
       });
       toast(error instanceof Error ? error.message : String(error), "error");
+      return false;
     });
   }, [toast, uiPreferences.uiVariant]);
 
@@ -5485,6 +6132,14 @@ export default function App() {
     setPaneWidthDraft((current) => ({ ...current, inspector: undefined }));
     updateUiPreferences({ inspectorWidth: width });
   }, [updateUiPreferences]);
+  // Cancel removes only local draft geometry. In a compact window the
+  // displayed width can be clamped below the saved preference.
+  const cancelSidebarWidth = useCallback(() => {
+    setPaneWidthDraft((current) => current.sidebar === undefined ? current : { ...current, sidebar: undefined });
+  }, []);
+  const cancelInspectorWidth = useCallback(() => {
+    setPaneWidthDraft((current) => current.inspector === undefined ? current : { ...current, inspector: undefined });
+  }, []);
   const previewSidebarWidth = useCallback((width: number) => {
     setPaneWidthDraft((current) => (current.sidebar === width ? current : { ...current, sidebar: width }));
   }, []);
@@ -5516,22 +6171,29 @@ export default function App() {
 
   const initialize = useCallback(async (projectRoot?: string) => {
     const requestSequence = ++initializeSequence.current;
-    const sessionSequence = ++sessionRequestSequence.current;
+    let sessionSequence = ++sessionRequestSequence.current;
+    const previousShellRoot = normalizeProjectRoot(draftOwner.current.root);
+    bootstrapShellRoot.current = projectRoot ? normalizeProjectRoot(projectRoot) : null;
     pendingSessionId.current = "";
     setSessionBusy(false);
     setWorkspaceReady(false);
+    setComposerBootstrapReady(false);
+    const ownsInitialSelection = () => sessionSequence === sessionRequestSequence.current;
     setBootError("");
     // Transcripts are per project, and switching projects re-enters this path.
     try {
       const [paths, preferences] = await Promise.all([
         window.reverie.paths(),
-        window.reverie.uiPreferences(),
+        window.reverie.uiPreferences().catch(() => null),
       ]);
       if (requestSequence !== initializeSequence.current) return;
       setDesktopPaths(paths);
-      setUiPreferences(normalizeUiPreferences(preferences));
+      if (preferences !== null) setUiPreferences(normalizeUiPreferences(preferences));
+      else console.warn("Workspace start preferences read unavailable; keeping current preferences.");
+      const requestedRoot = projectRoot ?? paths.projectRoot;
+      bootstrapShellRoot.current = normalizeProjectRoot(requestedRoot);
       const response = await window.reverie.request("initialize", {
-        projectRoot: projectRoot ?? paths.projectRoot,
+        projectRoot: requestedRoot,
         deferPayloads: true,
       });
       if (requestSequence !== initializeSequence.current) return;
@@ -5541,29 +6203,54 @@ export default function App() {
       // so the persistence effect and the prompt restore below both read the
       // text that survived the last quit. Keep other workspaces' cached drafts.
       const resolvedRoot = nextState.workspace.project_root;
+      bootstrapShellRoot.current = normalizeProjectRoot(resolvedRoot);
+      if (previousShellRoot !== bootstrapShellRoot.current && !ownsInitialSelection()) {
+        // Before this ACK no session selection in the previous workspace may
+        // own the new shell (even if the two projects share a session ID).
+        sessionSequence = ++sessionRequestSequence.current;
+        pendingSessionId.current = "";
+        setSessionBusy(false);
+        setComposerBootstrapReady(false);
+      }
       for(const [id,text] of Object.entries(loadProjectDrafts(resolvedRoot)))drafts.current[ownerKey(resolvedRoot,id)] ??= text;
       setSessionStates(current=>{const next={...current};for(const id of nextState.sessions.unread_session_ids || [])next[ownerKey(resolvedRoot,id)]='unread';return next;});
       // Paint the workspace shell from the compact bootstrap response before
       // loading a transcript or the large provider/tool catalogs.
-      setState(nextState);
-      setSession(null);
+      setState(current => current && !ownsInitialSelection()
+        ? { ...nextState, sessions: current.sessions } : nextState);
+      if (ownsInitialSelection()) setSession(null);
       const currentId = nextState.sessions.current_session_id || nextState.sessions.items[0]?.id;
-      if (currentId) {
+      if (currentId && ownsInitialSelection()) {
         const cached = sessionCache.current.get(currentId, resolvedRoot);
+        // A cached transcript may be painted early. It is not an editable
+        // composer until the selected session and its draft have been restored.
         if (cached) { setSession(cached); nextSession = cached; }
-        const sessionResponse = await window.reverie.request("getSession", { sessionId: currentId, projectRoot: resolvedRoot });
-        const refreshed = await refreshSessionWindow(cached,sessionResponse.session,async before=>(await window.reverie.request('getSession',{projectRoot:resolvedRoot,sessionId:currentId,before,select:false})).session);
-        if (requestSequence !== initializeSequence.current) return;
-        nextSession = refreshed;
-        nextState = { ...nextState, sessions: sessionResponse.sessions };
-        setState(nextState);
-        setSession(nextSession);
+        try {
+          const sessionResponse = await window.reverie.request("getSession", { sessionId: currentId, projectRoot: resolvedRoot });
+          if (requestSequence !== initializeSequence.current) return;
+          if (ownsInitialSelection()) {
+            const refreshed = await refreshSessionWindow(cached,sessionResponse.session,async before=>(await window.reverie.request('getSession',{projectRoot:resolvedRoot,sessionId:currentId,before,select:false})).session);
+            if (requestSequence !== initializeSequence.current) return;
+            if (ownsInitialSelection()) {
+              nextSession = refreshed;
+              nextState = { ...nextState, sessions: sessionResponse.sessions };
+              setState(nextState);
+              setSession(nextSession);
+            }
+          }
+        } catch (error) {
+          if (requestSequence !== initializeSequence.current) return;
+          if (ownsInitialSelection()) throw error;
+          // A superseded transcript read cannot replace the newer page with
+          // its error. Workspace catalog hydration is independent and continues.
+        }
       }
-      // Re-open the composer exactly where it was left for the restored session
-      // (or the pre-session placeholder when the workspace has none yet).
-      const restoredDraft = loadStructuredDraft(resolvedRoot, nextSession?.id ?? NEW_SESSION_DRAFT_ID,nextSession?.metadata.assistant_id==='aio'?'aio':undefined);
-      setPrompt(restoredDraft.text);
-      setAttachments(restoredDraft.attachments);
+      if (ownsInitialSelection()) {
+        const restoredDraft = loadStructuredDraft(resolvedRoot, nextSession?.id ?? NEW_SESSION_DRAFT_ID,nextSession?.metadata.assistant_id==='aio'?'aio':undefined);
+        setPrompt(restoredDraft.text);
+        setAttachments(restoredDraft.attachments);
+        setComposerBootstrapReady(true);
+      }
       if (response.deferred === true) {
         try {
           const hydrated = await window.reverie.request("getState", {});
@@ -5579,6 +6266,7 @@ export default function App() {
         : nextState);
       if (sessionSequence === sessionRequestSequence.current) setSession(nextSession);
       setWorkspaceReady(true);
+      return { root: resolvedRoot, generation: requestSequence };
     } catch (error) {
       if (requestSequence === initializeSequence.current) setBootError(error instanceof Error ? error.message : String(error));
     }
@@ -5648,7 +6336,7 @@ export default function App() {
       const eventOwner = ownerKey(String(event.project_root || draftOwner.current.root), String(event.session_id || draftOwner.current.id),event.assistant_id==='aio'?'aio':undefined);
       const currentOwner = ownerKey(draftOwner.current.root, draftOwner.current.id,draftOwner.current.assistantId);
       let runtime = runtimeViews.current.get(eventOwner);
-      if(type==='run.started' && !runtime){
+      if(type==='run.started' && (!runtime || (runtime.hostOwned && runtime.refreshingHistory))){
         runtime={running:true,approval:null,hostOwned:true,runId:String(event.run_id || ''),live:{userText:String(event.prompt || ''),assistantText:'',reasoningText:'',events:[],segments:[],error:'',startedAt:Date.now()}};
         runtimeViews.current.set(eventOwner,runtime);
         setSessionStates(current=>({...current,[eventOwner]:'running'}));
@@ -5663,9 +6351,19 @@ export default function App() {
         return;
       }
       if(type==='conversation.saved'){
-        if(runtime?.hostOwned){
+        if (runtime?.hostOwned && !runtime.refreshingHistory) {
+          if (event.run_id && runtime.runId && event.run_id !== runtime.runId) return;
+          const finished = runtime;
+          if (event.state !== "completed") {
+            pauseQueue(eventOwner);
+            if (eventOwner === currentOwner) setQueuePaused(true);
+          }
           const retained=sessionCache.current.get(String(event.session_id),String(event.project_root),event.assistant_id==='aio'?'aio':undefined);
-          runtimeViews.current.delete(eventOwner);
+          finished.running = false;
+          finished.refreshingHistory = true;
+          finished.live = null;
+          finished.approval = null;
+          finished.question = null;
           sessionCache.current.delete(String(event.session_id),event.assistant_id==='aio'?'assistant:aio':String(event.project_root));
           setSessionStates(current=>({...current,[eventOwner]:event.state==='completed'?'unread':event.state==='cancelled'?'':'failed'}));
           if(eventOwner===currentOwner){
@@ -5673,18 +6371,32 @@ export default function App() {
             const sequence=++sessionRequestSequence.current;
             void window.reverie.request('getSession',{projectRoot:String(event.project_root),sessionId:String(event.session_id),select:false,markRead:true,...(event.assistant_id==='aio'?{assistantId:'aio' as const}:{})}).then(async response=>{
               const refreshed=await refreshSessionWindow(retained,response.session,async before=>(await window.reverie.request('getSession',{projectRoot:String(event.project_root),sessionId:String(event.session_id),before,select:false,...(event.assistant_id==='aio'?{assistantId:'aio' as const}:{})})).session);
+              if (runtimeViews.current.get(eventOwner) !== finished) return;
               sessionCache.current.set(refreshed,String(event.project_root));
               if(sequence!==sessionRequestSequence.current || ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==eventOwner)return;
               setSession(refreshed);setSessionStates(current=>({...current,[eventOwner]:''}));
-            }).catch(error=>setComposerError(String(error)));
-          }
+            }).catch(error => {
+              if (runtimeViews.current.get(eventOwner) !== finished) return;
+              pauseQueue(eventOwner);
+              if (ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === eventOwner) {
+                setQueuePaused(true);
+                setComposerError(String(error));
+              }
+            }).finally(() => {
+              if (runtimeViews.current.get(eventOwner) === finished) runtimeViews.current.delete(eventOwner);
+            });
+          } else runtimeViews.current.delete(eventOwner);
         }
         return;
       }
       if (type === "view.run") {
         const active = event.state === "running";
-        if (active) runtimeViews.current.set(eventOwner, { running: true, live: null, approval: null });
-        else if (runtime) { runtime.running = false; runtime.approval = null; }
+        if (active) runtimeViews.current.set(eventOwner, { running: true, live: null, approval: null, runId: String(event.run_id || "") });
+        else if (runtime) {
+          if (event.run_id && runtime.runId && event.run_id !== runtime.runId) return;
+          runtime.running = false;
+          runtime.approval = null;
+        }
         setSessionStates(current => ({ ...current, [eventOwner]: active ? "running" : "" }));
         if (eventOwner === currentOwner) { setRunning(active); setApproval(null); acceptLiveEvents.current = active; }
         return;
@@ -5801,7 +6513,7 @@ export default function App() {
       unsubscribe();
       resetLiveBatch();
     };
-  }, [flushLiveBatch, resetLiveBatch, t]);
+  }, [flushLiveBatch, pauseQueue, resetLiveBatch, t]);
 
   useEffect(() => {
     const shortcuts = (event: globalThis.KeyboardEvent) => {
@@ -5831,9 +6543,11 @@ export default function App() {
     return () => window.removeEventListener("keydown", shortcuts);
   });
 
-  const contextSnapshot = useRef<Record<string, unknown>>({});
-  const contextInFlight = useRef(false);
+  const contextSnapshot = useRef<{ key: string; payload: Record<string, unknown> }>({ key: "", payload: {} });
   const contextOwner = ownerKey(projectRoot, session?.id || NEW_SESSION_DRAFT_ID,assistantId);
+  useEffect(() => {
+    setModelSendWaitOwner(current => current === contextOwner ? current : null);
+  }, [contextOwner]);
   const contextModel = useMemo(() => {
     const sources = state?.models;
     const source = sources?.sources.find(item => item.id === sources.active_source);
@@ -5845,10 +6559,14 @@ export default function App() {
     contextRevision.current += 1;
     contextDirty.current = true;
   }, [contextModel]);
+  const contextUsageScope = JSON.stringify([contextOwner, contextModel]);
   contextSnapshot.current = {
-    projectRoot,
-    ...(session?.id ? { sessionId: session.id } : {}),
-    ...(assistantId === "aio" ? { assistantId } : {}),
+    key: contextUsageScope,
+    payload: {
+      projectRoot,
+      ...(session?.id ? { sessionId: session.id } : {}),
+      ...(assistantId === "aio" ? { assistantId } : {}),
+    },
   };
   useEffect(() => {
     setContextUsage(null);
@@ -5865,19 +6583,22 @@ export default function App() {
     }
     if (!workspaceReady || !session?.id || sessionBusy || running || !state?.workspace.active_model || state.capabilities && !state.capabilities.actions.includes("getContextUsage")) return;
     let cancelled = false;
+    let inFlight = false;
     let retryEmpty = true;
     contextDirty.current = true;
     // Saved history is read when idle; active runs publish their own usage events.
+    // An abandoned read belongs only to this effect, not the next selection.
     const timer = window.setInterval(async () => {
-      if (!contextDirty.current || contextInFlight.current) return;
+      const snapshot = contextSnapshot.current;
+      if (cancelled || snapshot.key !== contextUsageScope || !contextDirty.current || inFlight) return;
       contextDirty.current = false;
-      contextInFlight.current = true;
+      inFlight = true;
       const revision = contextRevision.current;
+      const stillCurrent = () => !cancelled && revision === contextRevision.current && contextSnapshot.current.key === snapshot.key;
       try {
-        const snapshot = contextSnapshot.current;
-        const response = await window.reverie.request("getContextUsage", snapshot);
-        if (!cancelled && revision === contextRevision.current) {
-          if (response.usage?.session_id && response.usage.session_id !== snapshot.sessionId) return;
+        const response = await window.reverie.request("getContextUsage", snapshot.payload);
+        if (stillCurrent()) {
+          if (response.usage?.session_id && response.usage.session_id !== snapshot.payload.sessionId) return;
           setContextUsage(response.usage ?? null);
           if (!response.usage && retryEmpty) {
             retryEmpty = false;
@@ -5885,28 +6606,106 @@ export default function App() {
           }
         }
       } catch {
-        if (!cancelled && revision === contextRevision.current) setContextUsage(null);
+        if (stillCurrent()) setContextUsage(null);
       } finally {
-        contextInFlight.current = false;
+        inFlight = false;
       }
     }, 250);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [workspaceReady, contextOwner, sessionBusy, running, contextModel, modelPickerOpen, state?.capabilities]);
+  }, [workspaceReady, contextUsageScope, sessionBusy, running, modelPickerOpen, state?.capabilities]);
+
+  const beginResumeCheck = useCallback((root: string, id: string, assistant?: "aio") => {
+    const key = ownerKey(root, id, assistant);
+    const runtime = runtimeViews.current.get(key);
+    const check = runtime?.resumeCheck;
+    if (!runtime || !check) return null;
+    const token = Symbol();
+    check.request = token;
+    check.verified = undefined;
+    const sameRun = () => runtimeViews.current.get(key) === runtime;
+    const ownsRead = () => sameRun() && runtime.resumeCheck === check && check.request === token;
+    const ownsView = () => ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === key;
+    const isRequestedSession = (candidate: SessionState) => candidate.id === id
+      && (candidate.metadata.assistant_id === "aio" ? "aio" : undefined) === assistant
+      && (typeof candidate.metadata.workspace_path !== "string" || !candidate.metadata.workspace_path
+        || normalizeProjectRoot(candidate.metadata.workspace_path) === normalizeProjectRoot(root));
+    const snapshots = () => {
+      const committed = committedResumeSession.current;
+      const visible = committed?.owner === key ? committed.session : undefined;
+      return {visible,cached:sessionCache.current.get(id,root,assistant)};
+    };
+    const accepts = (candidate: SessionState, replaceTranscript: boolean) => {
+      if (!ownsRead() || !isRequestedSession(candidate) || !isResumeRevision(candidate.revision)) return false;
+      const {visible,cached} = snapshots();
+      return [visible,cached].every(snapshot => !snapshot || canApplyResumeRevision(candidate,snapshot,replaceTranscript));
+    };
+    const finish = (candidate: SessionState, replaceTranscript: boolean) => {
+      // Do not clear uncertainty until this exact checkpoint is actually published.
+      if (!accepts(candidate,replaceTranscript) || !isResumeRevision(candidate.revision)
+        || asRecord(candidate.metadata.prompt_run).state === "running") return false;
+      check.verified = {revision:candidate.revision,promptRun:candidate.metadata.prompt_run};
+      return true;
+    };
+    const release = () => {
+      if (!ownsRead()) return;
+      check.request = undefined;
+      if (ownsView()) setSessionStates(current => ({...current}));
+    };
+    return { sameRun, ownsRead, ownsView, isRequestedSession, snapshots, accepts, finish, release };
+  }, []);
+
+  const verifyResumeCheckpoint = useCallback(async (root: string, id: string, assistant?: "aio") => {
+    const read = beginResumeCheck(root, id, assistant);
+    if (!read) return;
+    if (read.ownsView()) setSessionStates(current => ({...current}));
+    try {
+      // This read can finish after navigation; never select or mark the owner as read.
+      const response = await window.reverie.request("getSession", {projectRoot:root,sessionId:id,select:false,...(assistant?{assistantId:assistant}:{})});
+      const {visible,cached} = read.snapshots();
+      const previous = visible ?? cached;
+      const replaceTranscript = previous?.revision !== response.session.revision;
+      if (!read.accepts(response.session,replaceTranscript)) return;
+      const verifiedSession = replaceTranscript ? await refreshSessionWindow(previous,response.session,async before=>
+        (await window.reverie.request("getSession",{projectRoot:root,sessionId:id,before,select:false,...(assistant?{assistantId:assistant}:{})})).session)
+        : response.session;
+      if (!read.finish(verifiedSession,replaceTranscript)) return;
+      const applyCheckpoint = (current: SessionState): SessionState => current.revision === verifiedSession.revision
+        ? { ...current, metadata: { ...current.metadata, prompt_run: verifiedSession.metadata.prompt_run } } : verifiedSession;
+      const latest = read.snapshots().cached;
+      if (canApplyResumeRevision(verifiedSession,latest,replaceTranscript)) {
+        sessionCache.current.set(latest ? applyCheckpoint(latest) : verifiedSession, root);
+      }
+      if (read.ownsView()) setSession(current => current && read.sameRun() && read.ownsView() && read.isRequestedSession(current)
+        && canApplyResumeRevision(verifiedSession,current,replaceTranscript) ? applyCheckpoint(current) : current);
+    } catch {
+      // Keep the checkpoint unconfirmed. The owner can reopen the chat to retry.
+    } finally {
+      read.release();
+    }
+  }, [beginResumeCheck]);
 
   const openSession = useCallback(async (id: string,ownerAssistantId?:'aio',reload=false) => {
+    if (bootstrapShellRoot.current !== normalizeProjectRoot(projectRoot)) return false;
+    projectSessionCreationIntent.current += 1;
     // Re-selecting the conversation already in view is just a jump back to its
     // chat content, so honour it even mid-run: without this, clicking (or
     // double-clicking) the active conversation while parked on Settings or any
     // other view did nothing. Switching to a different session still waits for
     // the current turn, whose live output belongs to the session on screen.
-    if (!reload && ((id === session?.id && ownerAssistantId===assistantId && !pendingSessionId.current) || id === pendingSessionId.current)) {
+    if (!reload && ((composerBootstrapReady && id === session?.id && ownerAssistantId===assistantId && !pendingSessionId.current) || id === pendingSessionId.current)) {
       setView("chat");
+      const check = runtimeViews.current.get(ownerKey(projectRoot,id,ownerAssistantId))?.resumeCheck;
+      if (check && !check.request && id === session?.id && ownerAssistantId === assistantId) {
+        void verifyResumeCheckpoint(projectRoot,id,ownerAssistantId);
+      }
       return true;
     }
     pendingSessionId.current = id;
     resetLiveBatch();
-    if (session) drafts.current[ownerKey(projectRoot,session.id,assistantId)] = prompt;
+    if (composerBootstrapReady && session) drafts.current[ownerKey(projectRoot,session.id,assistantId)] = prompt;
     const requestSequence = ++sessionRequestSequence.current;
+    if (id !== session?.id || ownerAssistantId !== assistantId) settingNavigationSequence.current = requestSequence;
+    const openedFromIntent = viewIntent.current;
     // A transcript already read in this window cannot have changed unless this
     // window changed it, so paint it now and let the core reconcile behind us.
     // Without this the chat area shows a spinner on every switch, including the
@@ -5922,28 +6721,67 @@ export default function App() {
       const restoredDraft = loadStructuredDraft(projectRoot, id,ownerAssistantId);
       setPrompt(drafts.current[ownerKey(projectRoot,id,ownerAssistantId)] ?? restoredDraft.text);
       setAttachments(restoredDraft.attachments);
+      setComposerBootstrapReady(true);
       setMentionOpen(false);
       setSessionBusy(false);
     } else {
       setSessionBusy(true);
     }
+    const pendingSteeringAtSelection = cached?.pending_steering;
+    const resumeRead = beginResumeCheck(projectRoot,id,ownerAssistantId);
     try {
       const response = await window.reverie.request("getSession", { sessionId: id, projectRoot,...(ownerAssistantId==='aio'?{assistantId:'aio' as const}:{}) });
-      if (requestSequence !== sessionRequestSequence.current) return false;
-      const nextSession = cached?.revision && cached.revision === response.session.revision
-        ? cached
+      if (requestSequence !== sessionRequestSequence.current || resumeRead && (!resumeRead.ownsRead() || !resumeRead.isRequestedSession(response.session))) return false;
+      const sameRevision = cached?.revision && cached.revision === response.session.revision;
+      if (resumeRead && !resumeRead.accepts(response.session,!sameRevision)) return false;
+      const nextSession = sameRevision
+        ? null
         : await refreshSessionWindow(cached,response.session,async before=>(await window.reverie.request('getSession',{projectRoot,sessionId:id,before,select:false,...(ownerAssistantId==='aio'?{assistantId:'aio' as const}:{})})).session);
-      if (requestSequence !== sessionRequestSequence.current) return false;
-      setSession(nextSession);
+      if (requestSequence !== sessionRequestSequence.current || resumeRead && !resumeRead.accepts(response.session,!sameRevision)) return false;
+      const recoveryConfirmed = resumeRead?.finish(response.session,!sameRevision) === true;
+      if (sameRevision) {
+        const requestedRoot = normalizeProjectRoot(projectRoot);
+        const returnedAssistant = response.session.metadata.assistant_id === 'aio' ? 'aio' : undefined;
+        if (response.session.id !== id || returnedAssistant !== ownerAssistantId) return true;
+        // The transcript revision does not order run receipts. A terminal
+        // receipt may already have updated the live snapshot while we read.
+        setSession(current => {
+          if (!current || requestSequence !== sessionRequestSequence.current
+            || normalizeProjectRoot(draftOwner.current.root) !== requestedRoot
+            || current.id !== id
+            || (current.metadata.assistant_id === 'aio' ? 'aio' : undefined) !== ownerAssistantId) return current;
+          // Only a read begun for a settled, uncertain generation can update its checkpoint.
+          const matchesRevision = current.revision === response.session.revision;
+          const applyCheckpoint = matchesRevision && recoveryConfirmed && resumeRead?.sameRun();
+          const applySteering = matchesRevision && current.pending_steering === pendingSteeringAtSelection;
+          if (!applyCheckpoint && !applySteering) return current;
+          return { ...current,
+            ...(applyCheckpoint ? {metadata:{...current.metadata,prompt_run:response.session.metadata.prompt_run}} : {}),
+            ...(applySteering ? {pending_steering:response.session.pending_steering} : {}),
+          };
+        });
+      } else if (resumeRead && nextSession) {
+        setSession(current => {
+          if (requestSequence !== sessionRequestSequence.current || !resumeRead.sameRun()) return current;
+          if (current && resumeRead.ownsView() && resumeRead.isRequestedSession(current)
+            && !canApplyResumeRevision(nextSession,current,true)) return current;
+          return nextSession;
+        });
+      } else {
+        setSession(nextSession);
+      }
       setState((current) => current ? { ...current, sessions: response.sessions, skills: response.skills ?? current.skills } : current);
-      setView("chat");
+      // A cached session already navigated to chat. A first visit must not
+      // override a page the user chose while the native read was in flight.
+      if (!cached && viewIntent.current === openedFromIntent) setView("chat");
       setLiveTurn(runtimeViews.current.get(ownerKey(projectRoot, id,ownerAssistantId))?.live ?? null);
       // The draft was already restored for the optimistic paint; re-applying it
       // here would discard anything typed while the request was in flight.
-      if (!cached) {
+      if (!cached && nextSession) {
         const restoredDraft = loadStructuredDraft(projectRoot, nextSession.id,nextSession.metadata.assistant_id==='aio'?'aio':undefined);
         setPrompt(drafts.current[ownerKey(projectRoot,nextSession.id,nextSession.metadata.assistant_id==='aio'?'aio':undefined)] ?? restoredDraft.text);
         setAttachments(restoredDraft.attachments);
+        setComposerBootstrapReady(true);
         setMentionOpen(false);
       }
       return true;
@@ -5951,20 +6789,22 @@ export default function App() {
       if (requestSequence === sessionRequestSequence.current) toast(error instanceof Error ? error.message : String(error), "error");
       return false;
     } finally {
+      resumeRead?.release();
       if (requestSequence === sessionRequestSequence.current) {
         pendingSessionId.current = "";
         setSessionBusy(false);
       }
     }
-  }, [prompt, running, session, projectRoot, toast, resetLiveBatch]);
+  }, [prompt, running, session, projectRoot, toast, resetLiveBatch, beginResumeCheck, verifyResumeCheckpoint, assistantId, composerBootstrapReady]);
 
   const createSession = useCallback(async (force = false) => {
-    if (sessionBusy) return;
-    if (!force && !running && session && sessionIsEmpty(session) && !prompt.trim() && !attachments.length) {
+    if (sessionBusy || bootstrapShellRoot.current !== normalizeProjectRoot(projectRoot)) return;
+    projectSessionCreationIntent.current += 1;
+    if (composerBootstrapReady && !force && !running && session && sessionIsEmpty(session) && !prompt.trim() && !attachments.length) {
       setView("chat");
       return;
     }
-    if (session) drafts.current[ownerKey(projectRoot,session.id,assistantId)] = prompt;
+    if (composerBootstrapReady && session) drafts.current[ownerKey(projectRoot,session.id,assistantId)] = prompt;
     const requestSequence = ++sessionRequestSequence.current;
     setSessionBusy(true);
     try {
@@ -5978,31 +6818,52 @@ export default function App() {
       const restoredDraft = loadStructuredDraft(projectRoot, nextSession.id,nextSession.metadata.assistant_id==='aio'?'aio':undefined);
       setPrompt(drafts.current[ownerKey(projectRoot,nextSession.id,nextSession.metadata.assistant_id==='aio'?'aio':undefined)] ?? restoredDraft.text);
       setAttachments(restoredDraft.attachments);
+      setComposerBootstrapReady(true);
       setMentionOpen(false);
     } catch (error) {
       if (requestSequence === sessionRequestSequence.current) toast(error instanceof Error ? error.message : String(error), "error");
     } finally {
       if (requestSequence === sessionRequestSequence.current) setSessionBusy(false);
     }
-  }, [prompt, attachments.length, running, session, sessionBusy, projectRoot, toast,assistantId]);
+  }, [prompt, attachments.length, running, session, sessionBusy, projectRoot, toast,assistantId, composerBootstrapReady]);
 
   const historyLoading = useRef(new Set<string>());
   const loadHistoryPage = useCallback(async () => {
     if (!session?.before) return;
-    const key = ownerKey(projectRoot,session.id,assistantId);
+    const scope = { projectRoot, sessionId: session.id, ...(assistantId === "aio" ? { assistantId } : {}) };
+    const key = JSON.stringify([scope.projectRoot, scope.sessionId, scope.assistantId]);
     if (historyLoading.current.has(key)) return;
     historyLoading.current.add(key);
+    const sequence = sessionRequestSequence.current;
+    const stillCurrent = () => {
+      const active = draftOwner.current;
+      return sequence === sessionRequestSequence.current && active.root === scope.projectRoot
+        && active.id === scope.sessionId && active.assistantId === scope.assistantId;
+    };
+    const matchesCursor = (current: SessionState | null) => stillCurrent() && current?.id === scope.sessionId
+      && current.before === session.before && current.revision === session.revision;
     try {
-      const response = await window.reverie.request("getSession",{projectRoot,sessionId:session.id,before:session.before,select:false,...(session.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{})});
-      if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) !== key) return;
+      const response = await window.reverie.request("getSession", { ...scope, before: session.before, select: false });
+      if (!stillCurrent()) return;
       if (response.session.revision !== session.revision) {
-        const current = await window.reverie.request("getSession",{projectRoot,sessionId:session.id,select:false,...(assistantId==='aio'?{assistantId:'aio' as const}:{})});
-        const refreshed=await refreshSessionWindow(session,current.session,async before=>(await window.reverie.request('getSession',{projectRoot,sessionId:session.id,before,select:false,...(assistantId==='aio'?{assistantId:'aio' as const}:{})})).session);
-        if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === key) setSession(refreshed);
-      } else setSession(current => current?.id === session.id && current.before === session.before ? {...current,before:response.session.before,messages:[...response.session.messages,...current.messages]} : current);
-    } catch (error) { toast(String(error),"error"); }
-    finally { historyLoading.current.delete(key); }
-  }, [projectRoot,session,toast]);
+        const current = await window.reverie.request("getSession", { ...scope, select: false });
+        if (!stillCurrent()) return;
+        const refreshed = await refreshSessionWindow(session, current.session, async before => {
+          if (!stillCurrent()) throw new Error("History read superseded.");
+          return (await window.reverie.request("getSession", { ...scope, before, select: false })).session;
+        });
+        setSession(current => matchesCursor(current) ? refreshed : current);
+      } else {
+        setSession(current => current && matchesCursor(current) ? {
+          ...current, before: response.session.before, messages: [...response.session.messages, ...current.messages],
+        } : current);
+      }
+    } catch (error) {
+      if (stillCurrent()) toast(String(error), "error");
+    } finally {
+      historyLoading.current.delete(key);
+    }
+  }, [projectRoot, session, assistantId, toast]);
 
   useEffect(() => {
     const runtime = runtimeViews.current.get(ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID,assistantId));
@@ -6100,9 +6961,19 @@ export default function App() {
       const response = await window.reverie.request("refreshSkills", {projectRoot:owner.root,...(owner.id===NEW_SESSION_DRAFT_ID?{draft:true}:{sessionId:owner.id}),...(owner.assistantId==='aio'?{assistantId:'aio' as const}:{})});
       if(ownerKey(owner.root,owner.id,owner.assistantId)!==ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId))return;
       setState((current) => current ? { ...current, skills: response.skills } : current);
-      toast(t("技能目录已刷新"), "success");
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [t, toast]);
+      // Native appends this reserved diagnostic only when plugin discovery falls back to local skills.
+      const partial = Array.isArray(response.skills.errors) && response.skills.errors.some(issue =>
+        issue?.name === "Extensions" && issue.scope === "Plugin" && issue.root === ".reverie/extensions/installations");
+      if (partial) {
+        toast(uiPreferences.language === "en-US"
+          ? "Only local skills were refreshed. The plugin skill catalog could not be verified."
+          : "仅刷新了本地技能，插件技能目录未能核验。", "info");
+      } else toast(t("技能目录已刷新"), "success");
+    } catch (error) {
+      if(ownerKey(owner.root,owner.id,owner.assistantId)!==ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId))return;
+      toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [t, toast, uiPreferences.language]);
 
   // Pinning is session state on the core side, so every mutation answers with the
   // whole pin set: the composer chip and the Skills page can never drift apart.
@@ -6110,7 +6981,8 @@ export default function App() {
     const owner = { ...draftOwner.current };
     try {
       const response = await window.reverie.request("pinSkill", { skill: name,projectRoot:owner.root,...(owner.id===NEW_SESSION_DRAFT_ID?{draft:true}:{sessionId:owner.id}),...(owner.assistantId==='aio'?{assistantId:'aio' as const}:{}) });
-      if (owner.root !== draftOwner.current.root || owner.id !== draftOwner.current.id) return false;
+      const active = draftOwner.current;
+      if (owner.root !== active.root || owner.id !== active.id || owner.assistantId !== active.assistantId) return false;
       setState((current) => current ? { ...current, skills: response.skills } : current);
       if (response.status === "full") {
         toast(t("skill.pin.full", { max: String(response.skills.pinned.max) }), "error");
@@ -6146,7 +7018,16 @@ export default function App() {
     } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
   }, [t, toast]);
 
+  const settingOwnerKey = JSON.stringify([projectRoot, configurationSessionId ?? null, configurationSessionId ? assistantId ?? null : null]);
+  const settingOwner = useRef({ key: settingOwnerKey });
+  if (settingOwner.current.key !== settingOwnerKey) settingOwner.current = { key: settingOwnerKey };
   const updateSetting = useCallback(async (key: string, value: unknown) => {
+    const sessionScoped = Boolean(configurationSessionId);
+    const submittedOwner = settingOwner.current;
+    const submittedWorkspace = initializeSequence.current;
+    const submittedNavigation = settingNavigationSequence.current;
+    const canPresent = () => !sessionScoped || (settingOwner.current === submittedOwner
+      && initializeSequence.current === submittedWorkspace && settingNavigationSequence.current === submittedNavigation);
     const outputMode = key === "stream_responses";
     if (outputMode && streamSettingPending.current) return false;
     const previous = state?.settings.items.find(item => item.key === key)?.value;
@@ -6162,11 +7043,16 @@ export default function App() {
       }
       const response = await window.reverie.request("setSetting", { key, value, projectRoot, sessionId: configurationSessionId,...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}) });
       if (response.success === false) throw new Error(String(response.message ?? t("设置未保存")));
-      setState((current) => current ? { ...current, settings: response.settings, models: response.models ?? current.models, workspace: response.workspace ?? current.workspace } : current);
+      // A successful write still belongs to the submitted owner, not the newly displayed settings or composer.
+      if (!canPresent()) return false;
+      setState((current) => current && canPresent() && (!sessionScoped || current.workspace.project_root === projectRoot)
+        ? { ...current, settings: response.settings, models: response.models ?? current.models, workspace: response.workspace ?? current.workspace }
+        : current);
       if (!outputMode) toast(t("设置已保存"), "success");
       return true;
     } catch (error) {
-      if (outputMode) setState(current => current ? { ...current, settings: { ...current.settings, items: current.settings.items.map(item => item.key === key ? { ...item, value: previous } : item) } } : current);
+      if (!(key === "mode" && value === "aio") && !canPresent()) return false;
+      if (outputMode) setState(current => canPresent() && current ? { ...current, settings: { ...current.settings, items: current.settings.items.map(item => item.key === key ? { ...item, value: previous } : item) } } : current);
       toast(error instanceof Error ? error.message : String(error), "error"); return false;
     }
     finally { if (outputMode) { streamSettingPending.current = false; setStreamSettingBusy(false); } }
@@ -6176,15 +7062,16 @@ export default function App() {
   // can reuse the exact same path after cancelling the in-flight turn. Assumes
   // the composer control commands (/skill, /compact) have already been handled
   // and the prompt slot cleared by the caller.
-  const runPromptText = useCallback(async (text: string, resume = false, inputAttachments: ComposerAttachment[] = [], runType = "prompt", queuedOwner?: {projectRoot:string;sessionId:string;assistantId?:'aio';configuration?:Record<string,unknown>}, onResult?: (output:string)=>void) => {
+  const runPromptText = useCallback(async (text: string, resume = false, inputAttachments: ComposerAttachment[] = [], runType = "prompt", queuedOwner?: {projectRoot:string;sessionId:string;assistantId?:'aio';configuration?:Record<string,unknown>}, onResult?: (output:string)=>void, displaySource?: "composer") => {
     const activeState = state;
     const runRoot = queuedOwner?.projectRoot || (session?.metadata.assistant_id==='aio' && session.metadata.task_id?String(session.metadata.workspace_path || projectRoot):projectRoot);
     const runSessionId = queuedOwner?.sessionId || session?.id || NEW_SESSION_DRAFT_ID;
     const runAssistantId = queuedOwner ? queuedOwner.assistantId : assistantId;
-    const startsInView = ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===ownerKey(runRoot,runSessionId,runAssistantId);
-    if (!activeState || streamSettingPending.current || (resume && !session)) return false;
-    if (pendingModelWrites.current.has(ownerKey(runRoot,runSessionId,runAssistantId))) {
-      if (startsInView) setComposerError(t("model.savingPending"));
+    const runOwner = ownerKey(runRoot, runSessionId, runAssistantId);
+    const startsInView = ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===runOwner;
+    if (!activeState || streamSettingPending.current || (resume && (!session || runtimeViews.current.get(runOwner)?.resumeCheck))) return false;
+    if (pendingModelWrites.current.has(runOwner)) {
+      if (startsInView) setModelSendWaitOwner(runOwner);
       return false;
     }
     // A cached transcript is usable while its read reconciles. Once a turn
@@ -6194,11 +7081,18 @@ export default function App() {
     if (startsInView) setRunning(true);
     setSessionStates(current => ({ ...current, [ownerKey(runRoot, runSessionId,runAssistantId)]: "running" }));
     if (startsInView) { setComposerError(""); setControlStatus(""); resetLiveBatch(); acceptLiveEvents.current = true; }
-    const runtime: ConversationRuntime = { live: { userText: resume ? "" : text, historyMessageCount: startsInView ? session?.messages.length ?? 0 : undefined, attachments: resume ? [] : inputAttachments.map(item => ({ ...item })), resumed: resume, assistantText: "", reasoningText: "", events: [], segments: [], error: "", startedAt: Date.now() }, running: true, approval: null, question: null, operation: "prompt" };
+    const runtime: ConversationRuntime = { live: { ...(displaySource === "composer" && startsInView && session?.id && !queuedOwner && !runAssistantId && !resume && runType === "prompt" && !inputAttachments.length ? newComposerWaitReceipt(runRoot, session.id) : {}), userText: resume ? "" : text, historyMessageCount: startsInView ? session?.messages.length ?? 0 : undefined, attachments: resume ? [] : inputAttachments.map(item => ({ ...item })), resumed: resume, assistantText: "", reasoningText: "", events: [], segments: [], error: "", startedAt: Date.now() }, running: true, approval: null, question: null, operation: "prompt" };
     let runtimeKey = ownerKey(runRoot, runSessionId,runAssistantId);
     runtimeViews.current.set(runtimeKey, runtime);
     if (startsInView) setLiveTurn(runtime.live);
     const ownsView = () => ownerKey(draftOwner.current.root, draftOwner.current.id,draftOwner.current.assistantId) === runtimeKey && runtimeViews.current.get(runtimeKey) === runtime;
+    let submittedSessionId: string | undefined;
+    const markUnverifiedCheckpoint = () => {
+      if (!submittedSessionId || runAssistantId || runType !== "prompt" || (!resume && !runtime.composerStopAttempted)
+        || runtimeViews.current.get(runtimeKey) !== runtime) return;
+      runtime.resumeCheck = {root:runRoot,sessionId:submittedSessionId};
+      if (ownsView()) void verifyResumeCheckpoint(runRoot,submittedSessionId);
+    };
     try {
       let activeSession = queuedOwner ? {id:queuedOwner.sessionId} as SessionState : session;
       if (!activeSession && !resume) {
@@ -6221,6 +7115,7 @@ export default function App() {
       // both the saved slot and the pre-session placeholder that a brand-new
       // conversation was drafted under, so neither lingers to be restored.
       if (!activeSession) return;
+      submittedSessionId = activeSession.id;
       const response = await window.reverie.request(resume ? "resumePrompt" : "runPrompt", {
         ...(!resume ? { prompt: text } : {}),
         sessionId: activeSession.id,
@@ -6232,6 +7127,8 @@ export default function App() {
       });
       const result = response.result;
       const stopped = result.state ? result.state === "cancelled" || (result.state === "interrupted" && runtime.stopRequested) : isStoppedPrompt(result.error);
+      // A deliberate pause has already persisted the prompt for Continue.
+      const accepted = result.success || (result.state === "interrupted" && runtime.stopRequested && runType === "prompt" && runAssistantId !== "aio");
       const outputText = result.output_text === result.error ? "" : result.output_text;
       const assistantText = (streamed: string) => outputText || (result.error && streamed.endsWith(result.error) ? streamed.slice(0, -result.error.length).trimEnd() : streamed);
       onResult?.(result.output_text || "");
@@ -6240,8 +7137,9 @@ export default function App() {
       runtime.question = null;
       if (ownsView()) setQuestion(null);
       runtime.live = result.success ? null : { ...runtime.live!, assistantText: assistantText(runtime.live?.assistantText || ""), reasoningText: result.thinking_text || runtime.live?.reasoningText || "", error: stopped ? "" : result.error, stopped };
-      if (!result.success) authorizedQueues.current.delete(runtimeKey);
-      if (!ownsView()) { setSessionStates(current => ({ ...current, [runtimeKey]: result.success ? "unread" : stopped ? "" : "failed" })); return result.success; }
+      if (!result.success) { runtime.queueBlocked = true; pauseQueue(runtimeKey); }
+      runtime.refreshingHistory = true;
+      if (!ownsView()) { markUnverifiedCheckpoint(); setSessionStates(current => ({ ...current, [runtimeKey]: result.success ? "unread" : stopped ? "" : "failed" })); return accepted; }
       acceptLiveEvents.current = false;
       if (liveBatchTimer.current !== null) window.clearTimeout(liveBatchTimer.current);
       flushLiveBatch();
@@ -6258,14 +7156,41 @@ export default function App() {
         sessions: response.sessions,
         recovery: response.recovery,
       } : current);
-      const refreshed = await window.reverie.request("getSession", { sessionId: result.session_id || activeSession.id, projectRoot:runRoot, select:false,markRead:true,...(runAssistantId==='aio'?{assistantId:'aio' as const}:{}) });
-      const refreshedWindow=await refreshSessionWindow(sessionCache.current.get(activeSession.id,runRoot,runAssistantId),refreshed.session,async before=>(await window.reverie.request('getSession',{projectRoot:runRoot,sessionId:refreshed.session.id,before,select:false,...(runAssistantId==='aio'?{assistantId:'aio' as const}:{})})).session);
-      if (!ownsView()) return result.success;
-      // A JSON snapshot recreates every object even when only the new turn was
-      // appended. Keep unchanged message identities so memoized history does
-      // not parse and render the entire loaded conversation again at completion.
-      setSession(refreshedWindow);
-      setState((current) => current ? { ...current, sessions: refreshed.sessions } : current);
+      const history = await (async (sessionId: string) => {
+        const refreshed = await window.reverie.request("getSession", { sessionId: result.session_id || sessionId, projectRoot:runRoot, select:false,markRead:true,...(runAssistantId==='aio'?{assistantId:'aio' as const}:{}) });
+        const session = await refreshSessionWindow(sessionCache.current.get(sessionId,runRoot,runAssistantId),refreshed.session,async before=>(await window.reverie.request('getSession',{projectRoot:runRoot,sessionId:refreshed.session.id,before,select:false,...(runAssistantId==='aio'?{assistantId:'aio' as const}:{})})).session);
+        return { session, sessions: refreshed.sessions };
+      })(activeSession.id).catch((error: unknown) => {
+        if (result.success) {
+          // The turn is committed. A failed read must not requeue it or restore its draft.
+          runtime.queueBlocked = true;
+          pauseQueue(runtimeKey);
+          if (ownsView()) {
+            setQueuePaused(true);
+            toast(error instanceof Error ? error.message : String(error), "error");
+          }
+          return null;
+        }
+        if (!stopped) throw error;
+        // A history read can fail after Stop already returned a terminal result.
+        // Do not report that read failure as a failed turn or restore the sent draft.
+        if (ownsView()) toast(error instanceof Error ? error.message : String(error), "error");
+        return null;
+      });
+      if (!ownsView()) { markUnverifiedCheckpoint(); return accepted; }
+      if (history) {
+        // Keep unchanged message identities when applying the fresh snapshot.
+        setSession(history.session);
+        setState((current) => current ? { ...current, sessions: history.sessions } : current);
+      } else if (result.state) {
+        // Until the next successful read, the explicit stop receipt is the
+        // authoritative state for the composer (including Continue).
+        const id = activeSession.id;
+        const state = result.state;
+        setSession(current => current?.id === id ? {
+          ...current, metadata: { ...current.metadata, prompt_run: { ...asRecord(current.metadata.prompt_run), state } },
+        } : current);
+      }
       if (!result.success) {
         setSessionStates(current => ({ ...current, [ownerKey(runRoot, activeSession.id,runAssistantId)]: stopped ? "" : "failed" }));
         setQueuePaused(true);
@@ -6277,14 +7202,16 @@ export default function App() {
         setSessionStates(current => ({ ...current, [ownerKey(runRoot, activeSession.id,runAssistantId)]: document.hasFocus() ? "" : "unread" }));
         setLiveTurn(null);
       }
-      return result.success;
+      return accepted;
     } catch (error) {
-      authorizedQueues.current.delete(runtimeKey);
+      runtime.queueBlocked = true;
+      pauseQueue(runtimeKey);
       runtime.running = false;
       runtime.approval = null;
       const message = error instanceof Error ? error.message : String(error);
       const stopped = isStoppedPrompt(message);
       runtime.live = runtime.live ? { ...runtime.live, error: stopped ? "" : message, stopped } : null;
+      markUnverifiedCheckpoint();
       if (!ownsView()) { setSessionStates(current => ({ ...current, [runtimeKey]: stopped ? "" : "failed" })); return false; }
       acceptLiveEvents.current = false;
       setQueuePaused(true);
@@ -6299,12 +7226,17 @@ export default function App() {
       }
       return false;
     } finally {
+      runtime.refreshingHistory = false;
       if (ownsView()) { setRunning(false); setControlStatus(""); }
-      if(!runtime.live)runtimeViews.current.delete(runtimeKey);
-      const inactive=[...runtimeViews.current].filter(([,value])=>!value.running);
-      for(const [key] of inactive.slice(0,Math.max(0,inactive.length-12)))runtimeViews.current.delete(key);
+      if (!runtime.live && !runtime.resumeCheck && runtimeViews.current.get(runtimeKey) === runtime) runtimeViews.current.delete(runtimeKey);
+      const activeOwner = ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId);
+      const inactive=[...runtimeViews.current].filter(([key,value])=>key!==activeOwner && !value.running);
+      for(const [key,value] of inactive.slice(0,Math.max(0,inactive.length-12))) {
+        if (value.resumeCheck) sessionCache.current.delete(value.resumeCheck.sessionId,value.resumeCheck.root);
+        runtimeViews.current.delete(key);
+      }
     }
-  }, [flushLiveBatch, projectRoot, resetLiveBatch, session, state, t]);
+  }, [flushLiveBatch, pauseQueue, projectRoot, resetLiveBatch, session, state, t, toast, verifyResumeCheckpoint]);
 
   useEffect(() => {
     const followup = (event: Event) => {
@@ -6324,22 +7256,35 @@ export default function App() {
     const text = prompt;
     const commandText = text.trim();
     if ((!commandText && !attachments.length) || sessionBusy || wstyleBusy || streamSettingPending.current || !state) return;
-    if (runtimeViews.current.get(ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId))?.operation === "compaction") { setComposerError(t("请等待上下文压缩完成后发送；草稿会保留。")); return; }
+    const composerOwnerKey = ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId);
+    if (submissionPending.current.has(composerOwnerKey)) return;
+    if (runtimeViews.current.get(composerOwnerKey)?.operation === "compaction") { setComposerError(t("请等待上下文压缩完成后发送；草稿会保留。")); return; }
     const targetView = COMMAND_VIEWS[commandText.toLowerCase()];
     if (targetView && !/^\/skills?$/i.test(commandText)) { setView(targetView); setPrompt(""); return; }
     const command = desktopCommand(commandText);
     if (command?.kind === "wstyle") {
       if (running) { setComposerError(t("请先停止当前任务再修改运行设置")); return; }
       const owner=ownerKey(projectRoot,session?.id ?? NEW_SESSION_DRAFT_ID,assistantId);
-      setComposerError("");setWstyleBusy(true);setWstyleResult({owner,output:""});
+      const submittedView=wstyleViewRevision.current,submittedDraft=composerDraftRevision.current;
+      const pendingToken=Symbol();
+      const canPresent=()=>ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===owner
+        &&wstyleViewRevision.current===submittedView;
+      setComposerError("");setWstyleBusy(true);setWstyleResult({owner,output:"",pending:{token:pendingToken,view:submittedView}});
       try {
         const response=await window.reverie.request("wstyleCommand",{args:command.args,projectRoot,sessionId:session?.id,...(assistantId==='aio'?{assistantId:'aio' as const}:{})});
-        if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==owner) return;
+        if (!canPresent()) return;
         setWstyleResult({owner,output:response.success?response.output:response.error});
-        if (response.success) {setPrompt(current=>current.trim()===commandText?"":current);setMentionItems([]);setMentionOpen(false);}
+        // Identical text may be a newly typed draft, not the one that was submitted.
+        if (response.success&&composerDraftRevision.current===submittedDraft) {
+          setPrompt(current=>canPresent()&&composerDraftRevision.current===submittedDraft&&current.trim()===commandText?"":current);
+          setMentionItems([]);setMentionOpen(false);
+        }
       } catch(error) {
-        if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===owner) setWstyleResult({owner,output:String(error)});
-      } finally {setWstyleBusy(false);}
+        if (canPresent()) setWstyleResult({owner,output:String(error)});
+      } finally {
+        setWstyleResult(current=>current?.pending?.token===pendingToken?null:current);
+        setWstyleBusy(false);
+      }
       return;
     }
     if (command?.kind === "setting") {
@@ -6390,21 +7335,71 @@ export default function App() {
     if (/^\/[a-z][\w-]*(?:\s|$)/i.test(commandText)) { setComposerError(t("此终端指令不能在桌面输入框执行，请使用对应页面或 Reverie TUI。")); return; }
     if (running) {
       if (!session) return;
-      if ((behaviorOverride ?? sendBehavior) === "steer") {
-        try {
-          await window.reverie.request("steerPrompt", { projectRoot, sessionId: session.id, prompt: text, attachments,...(assistantId==='aio'?{assistantId:'aio' as const}:{}) });
-          setControlStatus(t("等待安全点接收补充"));
-        } catch (error) { setComposerError(error instanceof Error ? error.message : String(error)); return; }
-      } else {
-        let fixed;
-        try{fixed = await window.reverie.request("getConversationConfig", {projectRoot,sessionId:session.id,...(session.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{})});}
-        catch(error){setComposerError(String(error));return;}
-        if (fixed.error) { setComposerError(fixed.error); return; }
-        const next = [...queue, { id: crypto.randomUUID(), projectRoot, sessionId: session.id, assistantId, text, attachments: [...attachments], createdAt: Date.now(), configuration:fixed.configuration, configurationRevision:fixed.revision }];
-        if (!updateQueue(next)) return;
-        authorizedQueues.current.set(ownerKey(projectRoot,session.id,assistantId),{projectRoot,sessionId:session.id,assistantId});
-        setQueuePaused(false);
+      const sentSession = session.id;
+      const runtime = runtimeViews.current.get(composerOwnerKey);
+      if (runtime?.stopRequested) return;
+      const ownsComposer = () => {
+        const view = draftOwner.current;
+        return ownerKey(view.root, view.id, view.assistantId) === composerOwnerKey;
+      };
+      const submission = { edited: false, blocked: Boolean(runtime?.queueBlocked) };
+      submissionPending.current.set(composerOwnerKey, submission);
+      try {
+        if ((behaviorOverride ?? sendBehavior) === "steer") {
+          const receipt = await window.reverie.request("steerPrompt", {
+            projectRoot, sessionId: sentSession, prompt: text, attachments,
+            ...(runtime?.runId ? { runId: runtime.runId } : {}),
+            ...(assistantId === "aio" ? { assistantId } : {}),
+          });
+          if (receipt.state !== "waiting" || !receipt.message_id || (runtime?.runId && receipt.run_id !== runtime.runId)) {
+            throw new Error(t("补充指令回执未确认，草稿已保留。"));
+          }
+          if (ownsComposer() && runtime?.running && !runtime.stopRequested && runtimeViews.current.get(composerOwnerKey) === runtime) {
+            setControlStatus(t("等待安全点接收补充"));
+          }
+        } else {
+          const owner = { projectRoot, sessionId: sentSession, assistantId };
+          const fixed = await window.reverie.request("getConversationConfig", owner);
+          if (fixed.error) throw new Error(fixed.error);
+          // The queue head may already have completed while configuration was loading.
+          const next = readQueue(projectRoot, sentSession, assistantId);
+          if (!next) return;
+          next.push({ ...owner, id: crypto.randomUUID(), text, attachments: [...attachments], createdAt: Date.now(),
+            configuration: fixed.configuration, configurationRevision: fixed.revision });
+          const error = saveQueue(projectRoot, sentSession, next, assistantId);
+          if (error) {
+            if (ownsComposer()) setQueueError(`${t("队列未保存")}: ${error}`);
+            return;
+          }
+          // A delayed configuration must never resume a paused or failed queue.
+          if (!submission.blocked && next.length === 1) authorizedQueues.current.set(composerOwnerKey, owner);
+          if (ownsComposer()) {
+            setQueueError("");
+            setQueue(next);
+            setQueuePaused(!authorizedQueues.current.has(composerOwnerKey));
+          }
+        }
+        // Only retire the submitted draft. A late receipt must never clear
+        // newer text/chips or set status in the conversation now on screen.
+        if (submission.edited) return;
+        const visible = ownsComposer();
+        const current = visible ? latestComposer.current : loadStructuredDraft(projectRoot, sentSession, assistantId);
+        if (current.text !== text || (!visible && drafts.current[composerOwnerKey] !== text) ||
+            JSON.stringify(current.attachments) !== JSON.stringify(attachments)) return;
+        clearDraft(projectRoot, sentSession, assistantId);
+        drafts.current[composerOwnerKey] = "";
+        if (visible) {
+          setPrompt("");
+          setAttachments([]);
+          setMentionItems([]);
+          setMentionOpen(false);
+        }
+      } catch (error) {
+        if (ownsComposer()) setComposerError(error instanceof Error ? error.message : String(error));
+      } finally {
+        submissionPending.current.delete(composerOwnerKey);
       }
+      return;
     }
     clearDraft(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID,assistantId);
     setPrompt("");
@@ -6413,48 +7408,71 @@ export default function App() {
     setAttachments([]);
     setMentionItems([]);
     setMentionOpen(false);
-    if (running) return;
-    const success = await runPromptText(text, false, attachments);
+    const success = await runPromptText(text, false, attachments, undefined, undefined, undefined, "composer");
     if (!success && draftOwner.current.root === projectRoot && (!session || draftOwner.current.id === session.id)) {
       setPrompt(current => current || text);
       setAttachments(current => current.length ? current : attachments);
     }
-  }, [clearPinnedSkills, compactContext, pinSkill, prompt, attachments, queue, sendBehavior, running, runPromptText, sessionBusy, wstyleBusy, session, projectRoot, state, unpinSkill, updateQueue, updateSetting, t, assistantId]);
+  }, [clearPinnedSkills, compactContext, pinSkill, prompt, attachments, sendBehavior, running, runPromptText, readQueue, sessionBusy, wstyleBusy, session, projectRoot, state, unpinSkill, updateSetting, t, assistantId]);
 
   useEffect(() => {
     const pump = () => {
       if (sessionBusy || streamSettingBusy) return;
       for (const [key, owner] of authorizedQueues.current) {
-        if (runtimeViews.current.get(key)?.running || queueStarting.current.has(key)) continue;
-        const item = loadQueue(owner.projectRoot, owner.sessionId,owner.assistantId)[0];
+        const runtime = runtimeViews.current.get(key);
+        if (runtime?.running || runtime?.refreshingHistory || queueStarting.current.has(key)) continue;
+        const item = readQueue(owner.projectRoot, owner.sessionId, owner.assistantId)?.[0];
         if (!item) { authorizedQueues.current.delete(key); continue; }
-        queueStarting.current.add(key);
-        void runPromptText(item.text, false, item.attachments, "prompt", {...owner,configuration:item.configuration}).then(success => {
-          if (success) {
-            const next = loadQueue(owner.projectRoot,owner.sessionId,owner.assistantId).filter(message=>message.id!==item.id);
-            const error = saveQueue(owner.projectRoot,owner.sessionId,next,owner.assistantId);
-            if (ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===key) { setQueue(next); if(error)setComposerError(error); }
-            if(error)authorizedQueues.current.delete(key);
-          } else { authorizedQueues.current.delete(key); if(ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)===key)setQueuePaused(true); }
-        }).finally(()=>queueStarting.current.delete(key));
+        if (queueEdits.current.get(key)?.id === item.id) continue;
+        queueStarting.current.set(key, item.id);
+        // AiO can share a queue across projects. Resolve each attachment in the
+        // workspace selected when that individual message was queued.
+        void runPromptText(item.text, false, item.attachments, "prompt", { ...owner, projectRoot: item.projectRoot, configuration: item.configuration }).then(success => {
+          const view = draftOwner.current;
+          const visible = ownerKey(view.root, view.id, view.assistantId) === key;
+          if (!success) {
+            pauseQueue(key);
+            if (visible) setQueuePaused(true);
+            return;
+          }
+          // Only a confirmed read can retire a completed head on disk. Preserve
+          // unreadable rows and record the receipt separately until a later save.
+          const current = readQueue(owner.projectRoot, owner.sessionId, owner.assistantId);
+          const next = current?.filter(message => message.id !== item.id);
+          const error = next && saveQueue(owner.projectRoot, owner.sessionId, next, owner.assistantId);
+          if (!next || error) {
+            rememberCompletedHead(key, item.id);
+            pauseQueue(key);
+          }
+          if (visible) {
+            setQueue(previous => next ?? previous.filter(message => message.id !== item.id));
+            if (error) { setQueuePaused(true); setQueueError(error); }
+          }
+        }).finally(() => queueStarting.current.delete(key));
       }
     };
-    pump();const timer=window.setInterval(pump,500);return()=>window.clearInterval(timer);
-  }, [queue, queuePaused, running, sessionBusy, streamSettingBusy, runPromptText]);
+    pump();
+    const timer = window.setInterval(pump, 500);
+    return () => window.clearInterval(timer);
+  }, [queue, queuePaused, running, sessionBusy, streamSettingBusy, runPromptText, readQueue, pauseQueue]);
 
   const cancelPrompt = useCallback(async () => {
     if (!running) return;
     const runtimeKey = ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId);
     const runtime = runtimeViews.current.get(runtimeKey);
     if (runtime?.stopRequested || (!session && !runtime)) return;
-    if (runtime) runtime.stopRequested = true;
-    authorizedQueues.current.delete(runtimeKey);
+    if (runtime) { runtime.stopRequested = true; runtime.composerStopAttempted = true; }
+    pauseQueue(runtimeKey);
     setQueuePaused(true);
     setControlStatus(t("正在停止，等待当前操作结束"));
     setApproval(null);
     if (!session) return;
     try {
-      await window.reverie.request("stopPrompt", { projectRoot, sessionId: session.id, ...(runtime?.runId ? { runId: runtime.runId } : {}), ...(assistantId==='aio'?{assistantId:'aio' as const}:runtime?.operation === "prompt"?{retainForResume:true}:{}) });
+      const receipt = await window.reverie.request("stopPrompt", { projectRoot, sessionId: session.id, ...(runtime?.runId ? { runId: runtime.runId } : {}), ...(assistantId==='aio'?{assistantId:'aio' as const}:retainsTurnOnComposerStop(runtime,assistantId)?{retainForResume:true}:{}) });
+      if (runtime?.running && runtimeViews.current.get(runtimeKey) === runtime && !runtime.runId
+          && receipt?.type === "run.control" && receipt.state === "stopping" && typeof receipt.run_id === "string" && receipt.run_id) {
+        runtime.runId = receipt.run_id;
+      }
     } catch (error) {
       if (runtime) runtime.stopRequested = false;
       if (ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === runtimeKey && runtimeViews.current.get(runtimeKey) === runtime) {
@@ -6465,7 +7483,37 @@ export default function App() {
         setComposerError(error instanceof Error ? error.message : String(error));
       }
     }
-  }, [projectRoot, running, session, t, assistantId]);
+  }, [pauseQueue, projectRoot, running, session, t, assistantId]);
+
+  const discardPendingSteering = useCallback((messageId: string) => {
+    if (running || assistantId || !session?.pending_steering?.some(item => item.id === messageId)) return;
+    const id = session.id;
+    const owner = ownerKey(projectRoot, id);
+    const ownsView = () => ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === owner;
+    setConfirmation({
+      title: t("移除这条未发指令？"),
+      message: t("只移除未发出的文字，不影响草稿或对话历史。"),
+      label: t("移除未发指令"),
+      danger: true,
+      action: async () => {
+        if (!ownsView()) return;
+        try {
+          const response = await window.reverie.request("discardPendingSteering", {
+            projectRoot, sessionId: id, messageId, confirmed: true,
+          });
+          if (response.session_id !== id || response.message_id !== messageId) {
+            throw new Error(t("对话已变更，请刷新后重试。"));
+          }
+          sessionCache.current.delete(id, projectRoot);
+          if (ownsView()) setSession(current => current?.id === id ? {
+            ...current, pending_steering: current.pending_steering?.filter(item => item.id !== messageId),
+          } : current);
+        } catch (error) {
+          if (ownsView()) toast(error instanceof Error ? error.message : String(error), "error");
+        }
+      },
+    });
+  }, [assistantId, projectRoot, running, session, t, toast]);
 
   const renameSession = useCallback(async (name: string) => {
     if (!renameSessionTarget || running || sessionBusy) return;
@@ -6478,7 +7526,7 @@ export default function App() {
         setSession(current=>ownerKey(targetRoot,renameSessionTarget.id,targetAssistant)===viewedOwner && current?{...current,name}:current);
         setState((current) => current ? { ...current, sessions: response.sessions } : current);
       }
-      setRenameSessionTarget(current=>current?.id===renameSessionTarget.id?null:current);
+      setRenameSessionTarget(current=>current===renameSessionTarget?null:current);
       toast(t("会话标题已更新"), "success");
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
@@ -6539,23 +7587,32 @@ export default function App() {
     if (!session || running || sessionBusy) return;
     const messageCount = previousTurnBoundary(session.messages);
     if (messageCount === null) return;
+    const viewedOwner = ownerKey(projectRoot, session.id, assistantId);
+    const confirmationSequence = sessionRequestSequence.current;
+    const ownsView = () => viewedOwner === ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId);
     setConfirmation({
       title: t("回退上一轮对话？"),
       message: t("上一轮用户消息、回答及工具活动会从当前会话移除；完整记录仍由内核归档，可通过恢复功能找回。"),
       label: t("确认回退"),
       danger: true,
       action: () => { void (async () => {
+        if (confirmationSequence !== sessionRequestSequence.current || !ownsView()) return;
+        const sequence = ++sessionRequestSequence.current;
         setSessionBusy(true);
         try {
           const response = await window.reverie.request("rewindSession", { sessionId: session.id, revision: Number(session.revision), projectRoot,...(assistantId==='aio'?{assistantId:'aio' as const}:{}), messageCount: (session.total ?? session.messages.length) - session.messages.length + messageCount, confirmed: true });
+          if (sequence !== sessionRequestSequence.current || !ownsView()) {
+            sessionCache.current.delete(session.id, projectRoot, assistantId);
+            return;
+          }
           setSession(response.session);
           setState((current) => current ? { ...current, sessions: response.sessions } : current);
           setLiveTurn(null);
           toast(t("已回退上一轮对话"), "success");
         } catch (error) {
-          toast(error instanceof Error ? error.message : String(error), "error");
+          if (sequence === sessionRequestSequence.current && ownsView()) toast(error instanceof Error ? error.message : String(error), "error");
         } finally {
-          setSessionBusy(false);
+          if (sequence === sessionRequestSequence.current) setSessionBusy(false);
         }
       })(); },
     });
@@ -6659,26 +7716,40 @@ export default function App() {
     });
   }, [running, sessionBusy, state, t, toast, uiPreferences.archivedSessions, updateUiPreferences,assistantId]);
 
+  const approvalSubmitting = approval !== null
+    && pendingApprovals.has(approvalSubmissionKey(approval, projectRoot, session?.id ?? ""));
   const resolveApproval = useCallback(async (decision: ApprovalDecision, message?: string) => {
     if (!approval) return;
+    const targetRoot = String(approval.project_root || projectRoot);
+    const targetSession = String(approval.session_id || session?.id || "");
+    const targetAssistant = approval.assistant_id === "aio" ? "aio" : undefined;
+    const key = approvalSubmissionKey(approval, targetRoot, targetSession);
+    // A conversation switch remounts the panel. Lock before IPC at the owner that survives it.
+    if (inFlightApprovals.current.has(key)) return;
+    inFlightApprovals.current.add(key);
+    setPendingApprovals(new Set(inFlightApprovals.current));
     try {
       await window.reverie.request("resolveApproval", {
         approvalId: approval.approval_id,
-        projectRoot: String(approval.project_root || projectRoot), sessionId: String(approval.session_id || session?.id || ""),
-        ...(approval.assistant_id==='aio'?{assistantId:'aio' as const}:{}),
+        projectRoot: targetRoot, sessionId: targetSession,
+        ...(targetAssistant ? { assistantId: targetAssistant } : {}),
         decision,
         ...(decision === "message" && message ? { message } : {}),
       });
-      const owner = runtimeViews.current.get(ownerKey(String(approval.project_root || projectRoot), String(approval.session_id || session?.id || ""), approval.assistant_id === "aio" ? "aio" : undefined));
-      if (owner?.approval?.approval_id === approval.approval_id && owner) owner.approval = null;
-      setApproval(current => current?.approval_id === approval.approval_id ? null : current);
+      const owner = runtimeViews.current.get(ownerKey(targetRoot, targetSession, targetAssistant));
+      if (owner?.approval && approvalSubmissionKey(owner.approval, targetRoot, targetSession) === key) owner.approval = null;
+      setApproval(current =>
+        current && approvalSubmissionKey(current, targetRoot, targetSession) === key ? null : current);
       toast(
         t(decision === "deny" ? "已拒绝工具执行" : decision === "message" ? "已发送个性化回复给模型" : "权限已授予"),
         decision === "deny" ? "info" : "success"
       );
     } catch (error) {
-      setApproval(null);
+      // A late failure must neither dismiss another approval nor replay this one.
       toast(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      inFlightApprovals.current.delete(key);
+      setPendingApprovals(new Set(inFlightApprovals.current));
     }
   }, [approval, projectRoot, session?.id, t, toast]);
 
@@ -6687,10 +7758,17 @@ export default function App() {
     const questionAssistantId = question.assistant_id === "aio" ? "aio" : undefined;
     const key = ownerKey(question.project_root,question.session_id,questionAssistantId);
     await window.reverie.request("resolveUserInput", { questionId: question.question_id, projectRoot: question.project_root, sessionId: question.session_id, runId: question.run_id, ...(questionAssistantId ? {assistantId:questionAssistantId} : {}), ...(cancelled ? {cancelled:true} : {answer,...(selectedOptionId ? {selectedOptionId} : {})}) });
+    const matchesQuestion = (current: UserInputRequest | null | undefined) =>
+      current?.question_id === question.question_id && current.run_id === question.run_id
+      && current.project_root === question.project_root && current.session_id === question.session_id
+      && current.assistant_id === question.assistant_id;
     const runtime = runtimeViews.current.get(key);
-    if (runtime?.question?.question_id === question.question_id) runtime.question = null;
-    setQuestion(current => current?.question_id === question.question_id ? null : current);
-    setSessionStates(current => ({...current,[key]:"running"}));
+    if (runtime && matchesQuestion(runtime.question)) {
+      // An event may already have moved this run or replaced the question before the receipt.
+      runtime.question = null;
+      setSessionStates(current => current[key] === "question" ? { ...current, [key]: "running" } : current);
+    }
+    setQuestion(current => matchesQuestion(current) ? null : current);
   }, [question]);
 
   const openModelPicker = useCallback(() => {
@@ -6698,29 +7776,54 @@ export default function App() {
   }, []);
 
   const refreshModelCatalog = useCallback(async (source: string) => {
-    if (modelCatalogRequests.current.has(source)) return;
+    const owner = ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId);
+    if (modelCatalogRequests.current.has(source) || pendingModelWrites.current.has(owner)) return;
     modelCatalogRequests.current.add(source);
     setModelCatalogRefreshing(new Set(modelCatalogRequests.current));
-    const owner = ownerKey(projectRoot, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId);
+    // These named refreshes return a whole snapshot captured at request start,
+    // but only the requested source's catalog was refreshed by the core.
+    const catalogSource = source === "nvidia" || source === "modelscope"
+      ? state?.models.sources.find(item => item.id === source)
+      : undefined;
     const sequence = ++configurationRequestSequence.current;
+    const prior = providerCatalogGeneration.current;
+    // Adjacent source-scoped reads for the same owner can coexist. Every request
+    // still advances the global generation; a full read or configuration change
+    // invalidates the previous group and can never be accepted as a source patch.
+    const generation = catalogSource
+      ? prior?.owner === owner && prior.sequence === sequence - 1 ? prior : { owner, sequence }
+      : null;
+    if (generation) generation.sequence = sequence;
+    providerCatalogGeneration.current = generation;
+    const canApply = () => (generation
+      ? providerCatalogGeneration.current === generation && generation.sequence === configurationRequestSequence.current
+      : sequence === configurationRequestSequence.current)
+      && ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === owner;
     try {
       const response = await window.reverie.request(source === 'standard' ? 'getModelSources' : 'refreshModelSources', {
         projectRoot, sessionId: configurationSessionId,
         ...(["nvidia", "modelscope", "opencode"].includes(source) ? { source } : {}),
         ...(configurationSessionId && assistantId === "aio" ? { assistantId } : {}),
       });
-      if (sequence !== configurationRequestSequence.current ||
-          ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) !== owner) return;
+      if (!canApply()) return;
       conversationViews.current.clear();
-      setState((current) => current ? { ...current, models: response.models } : current);
+      setState((current) => {
+        if (!canApply() || !current) return current;
+        if (catalogSource) {
+          return current.workspace.project_root === projectRoot
+            ? applyProviderCatalogRefresh(current, catalogSource, response.models)
+            : current;
+        }
+        return { ...current, models: response.models };
+      });
       if ('catalog_error' in response && typeof response.catalog_error === 'string' && response.catalog_error) toast(response.catalog_error, "error");
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), "error");
+      if (!catalogSource || canApply()) toast(error instanceof Error ? error.message : String(error), "error");
     } finally {
       modelCatalogRequests.current.delete(source);
       setModelCatalogRefreshing(new Set(modelCatalogRequests.current));
     }
-  }, [projectRoot, session?.id, assistantId, configurationSessionId, toast]);
+  }, [projectRoot, session?.id, assistantId, configurationSessionId, state?.models.sources, toast]);
 
   const selectReasoning = useCallback(async (reasoning: string) => {
     if (!state) return;
@@ -6729,17 +7832,21 @@ export default function App() {
     const source = expandModelSources(state.models.sources).find((item) => item.active);
     if (!source) return;
     const owner=ownerKey(projectRoot,session?.id || NEW_SESSION_DRAFT_ID,assistantId);
+    // Reasoning refers to the displayed model; don't write its stale identity over a pending selection.
+    if (pendingModelWrites.current.has(owner)) { toast(t("model.savingPending"), "info"); return; }
     const sequence=++configurationRequestSequence.current;
     try {
-      const response = await window.reverie.request("selectModel", { source: coreSourceId(source), modelId: source.selected_model_id, profileId: source.selected_profile_id ?? undefined, reasoning, compact: true, projectRoot, sessionId:configurationSessionId,...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}) });
-      conversationViews.current.delete(owner);
+      const response = await runModelWrite(owner, () => window.reverie.request("selectModel", { source: coreSourceId(source), modelId: source.selected_model_id, profileId: source.selected_profile_id ?? undefined, ...(source.custom_provider_id ? {providerId:source.custom_provider_id} : {}), reasoning, compact: true, projectRoot, sessionId:configurationSessionId,...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}) }));
+      conversationViews.current.delete(conversationViewKey(projectRoot, session?.id || NEW_SESSION_DRAFT_ID, assistantId));
       if(sequence!==configurationRequestSequence.current || ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==owner)return;
       setState((current) => applyModelSelection(current, response));
       setSession(current=>current?{...current,config_error:''}:current);
       setComposerError('');
       toast(t("思考设置已更新"), "success");
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [state, t, toast,projectRoot,session?.id,configurationSessionId]);
+    } catch (error) {
+      if (sequence === configurationRequestSequence.current && ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === owner) toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [state, t, toast,projectRoot,session?.id,session?.metadata.assistant_id,configurationSessionId,assistantId,runModelWrite]);
 
   const revealSecret = useCallback<RevealSecret>(async (params) => {
     const response = await window.reverie.request("revealProviderSecret", {
@@ -6864,8 +7971,9 @@ export default function App() {
     }
     const owner=ownerKey(projectRoot,session?.id || NEW_SESSION_DRAFT_ID,assistantId);
     const sequence=++configurationRequestSequence.current;
+    toast(t("model.saving", { name: model.display_name }), "info");
     try {
-      const response = await window.reverie.request("selectCustomProviderModel", {
+      const response = await runModelWrite(owner, () => window.reverie.request("selectCustomProviderModel", {
         projectRoot, sessionId:configurationSessionId,
         ...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}),
         providerId: provider.id,
@@ -6873,16 +7981,20 @@ export default function App() {
         compact: true,
         ...(contextLimit === undefined ? {} : { contextLimit }),
         ...(reasoning === undefined ? {} : { reasoning }),
-      });
-      conversationViews.current.delete(owner);
+      }));
+      conversationViews.current.delete(conversationViewKey(projectRoot, session?.id || NEW_SESSION_DRAFT_ID, assistantId));
       if(sequence!==configurationRequestSequence.current || ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==owner)return;
       setSession(current=>current?{...current,config_error:''}:current);
       setComposerError('');
       setState((current) => applyModelSelection(current, response));
-      setContextLimitModal(null);
-      toast(t("model.switched", { name: model.display_name }), "success");
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [t, toast,projectRoot,session?.id,configurationSessionId]);
+      setContextLimitModal(current => current?.provider.id === provider.id && current.model.id === model.id ? null : current);
+      toast(contextLimit === undefined
+        ? t("model.switched", { name: model.display_name })
+        : t("provider.contextSaved", { name: model.display_name, tokens: contextLimit.toLocaleString() }), "success");
+    } catch (error) {
+      if (sequence === configurationRequestSequence.current && ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === owner) toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [t, toast,projectRoot,session?.id,session?.metadata.assistant_id,configurationSessionId,assistantId,runModelWrite]);
 
   /** The stored record behind a synthetic `custom:<id>` picker entry. */
   const customProviderById = useCallback((providerId: string): CustomProviderRecord | null => {
@@ -6906,11 +8018,6 @@ export default function App() {
       return;
     }
     const owner=ownerKey(projectRoot,session?.id || NEW_SESSION_DRAFT_ID,assistantId);
-    if (pendingModelWrites.current.has(owner)) {
-      toast(t("model.savingPending"), "info");
-      return;
-    }
-    pendingModelWrites.current.add(owner);
     const sequence=++configurationRequestSequence.current;
     setModelPickerOpen(false);
     toast(t("model.saving", { name: model.display_name }), "info");
@@ -6921,8 +8028,8 @@ export default function App() {
           ? capability.value
           : capability.options[0]?.id
       );
-      const response = await window.reverie.request("selectModel", { source: source.id, modelId: model.id, profileId: model.profile_id, compact: true, projectRoot, sessionId:configurationSessionId,...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}), ...(reasoning ? { reasoning } : {}) });
-      conversationViews.current.delete(owner);
+      const response = await runModelWrite(owner, () => window.reverie.request("selectModel", { source: source.id, modelId: model.id, profileId: model.profile_id, compact: true, projectRoot, sessionId:configurationSessionId,...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}), ...(reasoning ? { reasoning } : {}) }));
+      conversationViews.current.delete(conversationViewKey(projectRoot, session?.id || NEW_SESSION_DRAFT_ID, assistantId));
       if(sequence!==configurationRequestSequence.current || ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==owner)return;
       setSession(current=>current?{...current,config_error:''}:current);
       setComposerError('');
@@ -6932,15 +8039,18 @@ export default function App() {
       if (sequence === configurationRequestSequence.current && ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId) === owner) {
         toast(error instanceof Error ? error.message : String(error), "error");
       }
-    } finally { pendingModelWrites.current.delete(owner); }
-  }, [customProviderById, selectCustomProviderModel, t, toast,projectRoot,session?.id,session?.metadata.assistant_id,configurationSessionId,assistantId]);
+    }
+  }, [customProviderById, selectCustomProviderModel, t, toast,projectRoot,session?.id,session?.metadata.assistant_id,configurationSessionId,assistantId,runModelWrite]);
 
   const refreshImageModels = useCallback(async () => {
+    const sequence = ++imageCatalogRefreshSequence.current;
     setImageModelsError("");
     try {
       const response = await window.reverie.request("refreshImageModelSources", {});
-      setImageModels(response.imageModels);
-    } catch (error) { setImageModelsError(error instanceof Error ? error.message : String(error)); }
+      if (sequence === imageCatalogRefreshSequence.current) setImageModels(response.imageModels);
+    } catch (error) {
+      if (sequence === imageCatalogRefreshSequence.current) setImageModelsError(error instanceof Error ? error.message : String(error));
+    }
   }, []);
 
   const selectImageModel = useCallback(async (source: string, model: ImageModelRecord) => {
@@ -6951,34 +8061,12 @@ export default function App() {
     } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
   }, [t, toast]);
 
-  const saveCustomProviderContextLimit = useCallback(async (
+  const saveCustomProviderContextLimit = useCallback((
     provider: CustomProviderRecord,
     model: CustomProviderModel,
     limit: number,
     reasoning?: string,
-  ) => {
-    // Reuse the selection call: it both stores the limit and pins the model, so
-    // confirming a limit can never leave the two out of step.
-    const owner=ownerKey(projectRoot,session?.id || NEW_SESSION_DRAFT_ID,assistantId);
-    const sequence=++configurationRequestSequence.current;
-    try {
-      const response = await window.reverie.request("selectCustomProviderModel", {
-        projectRoot,sessionId:configurationSessionId,...(configurationSessionId && session?.metadata.assistant_id==='aio'?{assistantId:'aio' as const}:{}),
-        providerId: provider.id,
-        modelId: model.id,
-        contextLimit: limit,
-        compact: true,
-        ...(reasoning === undefined ? {} : { reasoning }),
-      });
-      conversationViews.current.delete(owner);
-      if(sequence!==configurationRequestSequence.current || ownerKey(draftOwner.current.root,draftOwner.current.id,draftOwner.current.assistantId)!==owner)return;
-      setSession(current=>current?{...current,config_error:''}:current);
-      setComposerError('');
-      setState((current) => applyModelSelection(current, response));
-      setContextLimitModal(null);
-      toast(t("provider.contextSaved", { name: model.display_name, tokens: limit.toLocaleString() }), "success");
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
-  }, [t, toast,projectRoot,session?.id,configurationSessionId]);
+  ) => selectCustomProviderModel(provider, model, limit, reasoning), [selectCustomProviderModel]);
 
   const setCustomProviderThinking = useCallback(async (provider: CustomProviderRecord, enabled: boolean) => {
     try {
@@ -7030,7 +8118,7 @@ export default function App() {
 
   const rollback = useCallback((checkpointId: string) => {
     const reviewed=recoveryManager.review(checkpointId);if(!reviewed)return;
-    const message=[t("Reverie 将恢复会话消息，并回退该检查点之后被操作历史跟踪的文件。建议先提交当前改动。"),t("磁盘恢复仅覆盖内核跟踪的文件创建与修改，不会撤销未跟踪的外部副作用。"),reviewed.owner.projectRoot,reviewed.owner.sessionId,reviewed.owner.assistantId||'reverie',`${reviewed.checkpoint.description} · revision ${reviewed.revision}`,...reviewed.paths].join('\n');
+    const message=[t("这里只显示历史记录，当前文件尚未核验。确认后将检查能否恢复。恢复成功后会回退会话消息和已跟踪的文件，建议先备份当前改动。"),t("磁盘恢复仅覆盖内核跟踪的文件创建与修改，不会撤销未跟踪的外部副作用。"),reviewed.owner.projectRoot,reviewed.owner.sessionId,reviewed.owner.assistantId||'reverie',`${reviewed.checkpoint.description} · revision ${reviewed.revision}`,...reviewed.paths].join('\n');
     setConfirmation({title:t("恢复到这个检查点？"),message,label:t("确认恢复"),danger:true,action:()=>{void(async()=>{
       if(await recoveryManager.restore(reviewed)&&recoveryManager.isCurrent(reviewed.owner)){if(await openSession(reviewed.owner.sessionId,reviewed.owner.assistantId,true)&&recoveryManager.isCurrent(reviewed.owner))toast(t("检查点恢复完成"),"success");}
     })();}});
@@ -7155,7 +8243,7 @@ export default function App() {
     if (sessionBusy) return;
     setSessionBusy(true);
     try {
-      if (session) drafts.current[ownerKey(projectRoot,session.id,assistantId)] = prompt;
+      if (composerBootstrapReady && session) drafts.current[ownerKey(projectRoot,session.id,assistantId)] = prompt;
       const selectedRoot = await window.reverie.selectWorkspace();
       if (selectedRoot) {
         sessionRequestSequence.current += 1;
@@ -7169,46 +8257,84 @@ export default function App() {
     } finally {
       setSessionBusy(false);
     }
-  }, [initialize, prompt, running, session, sessionBusy, toast,projectRoot,assistantId]);
+  }, [initialize, prompt, running, session, sessionBusy, toast,projectRoot,assistantId, composerBootstrapReady]);
 
-  const switchWorkspace = useCallback(async (projectRoot: string): Promise<boolean> => {
+  const switchWorkspace = useCallback(async (projectRoot: string): Promise<false | { shell?: { root: string; generation: number } }> => {
     if (sessionBusy || projectRoot.toLowerCase() === state?.workspace.project_root.toLowerCase()) return false;
     try {
-      if (session) drafts.current[ownerKey(draftOwner.current.root,session.id,assistantId)] = prompt;
+      if (composerBootstrapReady && session) drafts.current[ownerKey(draftOwner.current.root,session.id,assistantId)] = prompt;
       setSessionBusy(true);
-      sessionRequestSequence.current += 1;
+      settingNavigationSequence.current = ++sessionRequestSequence.current;
       const selectedRoot = await window.reverie.switchWorkspace(projectRoot);
       if (!selectedRoot) return false;
       sessionRequestSequence.current += 1;
       setPrompt("");
       setAttachments([]);
       setMentionOpen(false);
-      await initialize(selectedRoot);
-      return true;
+      // Switching succeeded even when loading its shell did not. Keep the
+      // optional positive receipt separate from whether the switch occurred.
+      return { shell: await initialize(selectedRoot) };
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
       return false;
     } finally {
       setSessionBusy(false);
     }
-  }, [initialize, prompt, running, session, sessionBusy, state?.workspace.project_root, toast,assistantId]);
+  }, [initialize, prompt, running, session, sessionBusy, state?.workspace.project_root, toast,assistantId, composerBootstrapReady]);
 
   const createSessionForProject = useCallback(async (projectRoot: string) => {
     if (sessionBusy) return;
+    const creationIntent = ++projectSessionCreationIntent.current;
+    const requestedFromView = viewIntent.current;
     const activeRoot = state?.workspace.project_root ?? "";
     if (activeRoot && activeRoot.toLowerCase() === projectRoot.toLowerCase()) {
       await createSession(true);
       return;
     }
-    if (await switchWorkspace(projectRoot)) { const response=await window.reverie.request("createSession",{projectRoot}); setSession(response.session); setState(current=>current?{...current,sessions:response.sessions,skills:response.skills??current.skills}:current); const draft=loadStructuredDraft(projectRoot,response.session.id);setPrompt(draft.text);setAttachments(draft.attachments);setView("chat"); }
+    const switched = await switchWorkspace(projectRoot);
+    if (switched) {
+      const targetRoot = normalizeProjectRoot(projectRoot);
+      const workspaceGeneration = initializeSequence.current;
+      const sessionGeneration = sessionRequestSequence.current;
+      const wasTarget = !!switched.shell && switched.shell.generation === workspaceGeneration
+        && normalizeProjectRoot(switched.shell.root) === targetRoot
+        && bootstrapShellRoot.current === targetRoot && !pendingSessionId.current;
+      const response = await window.reverie.request("createSession", {projectRoot});
+      // The creation is complete. Only its original, still-displayed workspace
+      // can present the result; never move another conversation's composer.
+      if (!wasTarget || creationIntent !== projectSessionCreationIntent.current
+        || requestedFromView !== viewIntent.current || workspaceGeneration !== initializeSequence.current
+        || sessionGeneration !== sessionRequestSequence.current || pendingSessionId.current
+        || bootstrapShellRoot.current !== targetRoot) return;
+      setSession(response.session);
+      setState(current => current ? {...current, sessions: response.sessions, skills: response.skills ?? current.skills} : current);
+      const draft = loadStructuredDraft(projectRoot, response.session.id);
+      setPrompt(draft.text);
+      setAttachments(draft.attachments);
+      setComposerBootstrapReady(true);
+      setView("chat");
+    }
   }, [createSession, running, sessionBusy, state?.workspace.project_root, switchWorkspace]);
 
   const navigateToSession = useCallback(async (root: string, id: string,ownerAssistantId?:'aio') => {
     if (root.toLowerCase() === projectRoot.toLowerCase()) { if (id) await openSession(id,ownerAssistantId); else await createSession(true); return; }
-    if (!await switchWorkspace(root)) return;
-    const sequence=++sessionRequestSequence.current;
+    // Opening an existing session and creating one share the same navigation
+    // surface. A newer choice retires this result before *or* after its read.
+    const intent = ++projectSessionCreationIntent.current;
+    const fromView = viewIntent.current;
+    const switched = await switchWorkspace(root);
+    if (!switched) return;
+    const target = normalizeProjectRoot(root);
+    const shell = switched.shell;
+    const canPresent = () => !!shell && shell.generation === initializeSequence.current
+      && normalizeProjectRoot(shell.root) === target && bootstrapShellRoot.current === target
+      && intent === projectSessionCreationIntent.current && fromView === viewIntent.current
+      && !pendingSessionId.current;
+    // Preserve the requested core operation. An already retired navigation
+    // must not invalidate the session request which superseded it.
+    const sequence = canPresent() ? ++sessionRequestSequence.current : undefined;
     const response = id ? await window.reverie.request("getSession", { sessionId: id, projectRoot:root, ...(ownerAssistantId==='aio'?{assistantId:'aio' as const}:{}) }) : await window.reverie.request("createSession", {projectRoot:root});
-    if(sequence!==sessionRequestSequence.current)return;
+    if (sequence === undefined || sequence !== sessionRequestSequence.current || !canPresent()) return;
     setSession(response.session);
     setState(current => current ? { ...current, sessions: response.sessions, skills: response.skills ?? current.skills } : current);
     const draft = loadStructuredDraft(root, response.session.id,ownerAssistantId);
@@ -7264,6 +8390,7 @@ export default function App() {
 
   const selectCoreData = useCallback(async () => {
     if (running || sessionBusy) return;
+    setSessionBusy(true);
     try {
       const coreAppRoot = await window.reverie.selectCoreData();
       if (!coreAppRoot) return;
@@ -7273,7 +8400,14 @@ export default function App() {
       setSession(null);
       setPrompt("");
       await initialize(desktopPaths?.projectRoot);
-    } catch (error) { toast(error instanceof Error ? error.message : String(error), "error"); }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+      // The host restarts the bridge before returning. An error may occur
+      // after that point, so refresh capabilities instead of reusing the old view.
+      await initialize(desktopPaths?.projectRoot);
+    } finally {
+      setSessionBusy(false);
+    }
   }, [desktopPaths?.projectRoot, initialize, running, sessionBusy, toast]);
 
   const chooseCommand = useCallback((command: CommandRecord) => {
@@ -7324,21 +8458,68 @@ export default function App() {
   const streaming = streamRequired || streamSetting?.value !== false;
   // Only the sidebar and input controls consume this context. Keeping it out
   // of the transcript avoids propagating every keystroke through rich history.
+  const activeComposerRuntime = runtimeViews.current.get(contextOwner);
+  const waitingForReply = Boolean(running && session?.id && !assistantId && !controlStatus && !activeComposerRuntime?.controlStatus && showComposerReplyWait(activeComposerRuntime, liveTurn, projectRoot, session.id));
+  const activeResumeCheck = activeComposerRuntime?.resumeCheck;
+  const verifiedResume = activeResumeCheck?.verified;
+  const checkpointPublished = Boolean(verifiedResume && session
+    && verifiedResume.revision === session.revision && verifiedResume.promptRun === session.metadata.prompt_run);
+  useLayoutEffect(() => {
+    if (checkpointPublished && activeComposerRuntime?.resumeCheck === activeResumeCheck && activeComposerRuntime) {
+      activeComposerRuntime.resumeCheck = undefined;
+    }
+  }, [checkpointPublished, activeComposerRuntime, activeResumeCheck]);
+  const composerControlStatus = activeComposerRuntime?.running && activeComposerRuntime.stopRequested
+    ? t("正在停止，等待当前操作结束") : controlStatus;
   const inputControls: InputControls | null = state ? {
       projectRoot, sessionId: session?.id ?? "", assistantId, behavior: sendBehavior, setBehavior: setSendBehavior,
       streaming, streamReady: Boolean(streamSetting), streamSettingBusy, streamRequired, toggleStreaming: () => void updateSetting("stream_responses", !streaming),
       paste: () => void pasteImage(), retryAttachment: (item, copy) => void retryAttachment(item, copy),
       commands: state.commands.items, skills: state.skills, pinSkill, mentionError,
       mode: state.workspace.mode, setMode: mode => void updateSetting("mode", mode),
-      closeMentions: () => { mentionRequestSequence.current += 1; setMentionOpen(false); setMentionLoading(false); }, error: [draftError, composerError].filter(Boolean).join(" · "), status: controlStatus,
+      closeMentions: () => { mentionRequestSequence.current += 1; setMentionOpen(false); setMentionLoading(false); }, error: [draftError, composerError, queueError && t(queueError), activeWstyleCatalogError, modelSendWaitOwner === contextOwner ? t("model.savingPending") : ""].filter(Boolean).join(" · "), status: composerControlStatus,
       wstyle: wstyleResult?.owner===ownerKey(projectRoot,session?.id ?? NEW_SESSION_DRAFT_ID,assistantId)?{output:wstyleResult.output,busy:wstyleBusy,close:()=>setWstyleResult(null)}:undefined,
       moveAttachment: (index, direction) => setAttachments(current => { const next = [...current]; const target = Math.max(0, Math.min(next.length - 1, index + direction)); const [item] = next.splice(index, 1); next.splice(target, 0, item); return next; }),
-      queue, queuePaused, resumeQueue: () => { if(session)authorizedQueues.current.set(ownerKey(projectRoot,session.id,assistantId),{projectRoot,sessionId:session.id,assistantId}); setQueuePaused(false); },
-      editQueue: (index, text, items) => { updateQueue(queue.map((item, i) => i === index ? { ...item, text, attachments: items } : item)); },
+      queue, queuePaused, activeQueueId: queueStarting.current.get(contextOwner),
+      queueEdit: queueEdits.current.get(contextOwner),
+      onQueueEdit: edit => {
+        if (edit) queueEdits.current.set(contextOwner, edit);
+        else queueEdits.current.delete(contextOwner);
+      },
+      resumeQueue: () => {
+        if (!session || !updateQueue(queue)) return;
+        authorizedQueues.current.set(contextOwner, { projectRoot, sessionId: session.id, assistantId });
+        setQueuePaused(false);
+      },
+      editQueue: (index, text, items) => updateQueue(queue.map((item, i) => i === index ? { ...item, text, attachments: items } : item)),
       moveQueue: (index, direction) => { const next = [...queue]; const [item] = next.splice(index, 1); next.splice(index + direction, 0, item); updateQueue(next); },
       deleteQueue: index => { updateQueue(queue.filter((_, i) => i !== index)); },
-      forceStop: () => { setConfirmation({ title: t("强制停止核心？"), message: t("当前操作可能尚未完成；只保存最后持久化记录，队列保持暂停。"), label: t("强制停止"), danger: true, action: () => { setQueuePaused(true); void window.reverie.cancel({projectRoot:state.workspace.project_root,sessionId:session?.id || ""}); } }); },
+      forceStop: () => {
+        const runtime = activeComposerRuntime;
+        const runId = runtime?.runId;
+        if (!runtime?.running || !runtime.stopRequested || !session || !runId) {
+          setComposerError(t("无法确认当前任务，已取消强制停止。"));
+          return;
+        }
+        const ownsRun = () => runtimeViews.current.get(contextOwner) === runtime && runtime.running && runtime.stopRequested
+          && runtime.runId === runId && ownerKey(draftOwner.current.root, draftOwner.current.id, draftOwner.current.assistantId) === contextOwner;
+        setConfirmation({
+          title: t("强制停止核心？"), message: t("当前操作可能尚未完成；只保存最后持久化记录，队列保持暂停。"), label: t("强制停止"), danger: true,
+          action: async () => {
+            if (!ownsRun()) return;
+            pauseQueue(contextOwner);
+            setQueuePaused(true);
+            try {
+              await window.reverie.cancel({ projectRoot, sessionId: session.id, runId, ...(assistantId ? { assistantId } : {}) });
+            } catch (error) {
+              if (ownsRun()) setComposerError(error instanceof Error ? error.message : String(error));
+            }
+          },
+        });
+      },
       vision: selectedModelSource?.models.find(model => isSelectedModel(selectedModelSource, model))?.vision,
+      retainTurnOnStop: Boolean(session) && retainsTurnOnComposerStop(activeComposerRuntime, assistantId),
+      resumeVerification: activeResumeCheck && !checkpointPublished ? activeResumeCheck.request ? "checking" : "unverified" : undefined,
       running, approval: Boolean(approval), sessionStates, steer: () => void sendPrompt("steer"),
   } : null;
 
@@ -7346,21 +8527,42 @@ export default function App() {
   const page = useMemo(() => {
     if (!state) return null;
     if (view === "tools") return <ToolsView mode={state.workspace.mode} />;
-    if (view === "rats") return <RatsView />;
-    if (view === "tasks") return <RtpTasksView preferences={uiPreferences} updatePreferences={updateUiPreferences} />;
+    if (view === "rats" || view === "tasks") {
+      if (!workspaceReady || sessionBusy) return <div className="page-loading" role="status">{t("正在连接 Reverie 内核")}</div>;
+      const actions = state.capabilities?.actions;
+      if (!Array.isArray(actions) || !RATS_PAGE_ACTIONS[view].every(action => actions.includes(action))) {
+        return <div className="page-scroll rats-capability-unavailable">
+          <PageHeader icon={view === "rats" ? <Database size={20} /> : <Clock3 size={20} />} title={view === "rats" ? "RATS" : t("RTP 任务")} description={t("不可用")} />
+          <p className="empty-row" role="status">{t("当前内核未提供此页面所需的 RATS/RTP 接口。")}</p>
+        </div>;
+      }
+      const key = state.workspace.project_root;
+      if (view === "rats") return <RatsView key={key} canReadCached={actions.includes("ratsStateCached")} canEditDefinitions={actions.includes("ratsDefineCustomProvider") && actions.includes("ratsRemoveCustomProvider")} />;
+      return <RtpTasksView key={key} preferences={uiPreferences} updatePreferences={updateUiPreferences} />;
+    }
     if (view === "subagents") return <SubagentsView key={state.workspace.project_root} projectRoot={state.workspace.project_root} />;
-    if(view==='context')return <ContextEngineView key={state.workspace.project_root} projectRoot={state.workspace.project_root} engine={state.workspace.context_engine} draft={contextDrafts[state.workspace.project_root]??DEFAULT_CONTEXT_DRAFT} updateDraft={draft=>setContextDrafts(current=>({...current,[state.workspace.project_root]:draft}))} updateEngine={engine=>setState(current=>current?.workspace.project_root===state.workspace.project_root?{...current,workspace:{...current.workspace,context_engine:engine,index_ready:engine.ready}}:current)}/>;
+    if(view==='context')return <ContextEngineView key={state.workspace.project_root} projectRoot={state.workspace.project_root} engine={state.workspace.context_engine} draft={contextDrafts[state.workspace.project_root]??DEFAULT_CONTEXT_DRAFT} updateDraft={draft=>setContextDrafts(current=>({...current,[state.workspace.project_root]:draft}))} updateEngine={(engine,resolveAgainstCurrent)=>setState(current=>{
+      if(!current||current.workspace.project_root!==state.workspace.project_root)return current;
+      const next=resolveAgainstCurrent?resolveAgainstCurrent(current.workspace.context_engine):engine;
+      return {...current,workspace:{...current.workspace,context_engine:next,index_ready:next.ready}};
+    })}/>;
     if(view==='connectors')return <ConnectorsView mcpOnly controller={connectors} onOpenPlugin={id=>{pluginManager.patch({pluginId:id});setView('plugins');}}/>;
     if(view==='markets')return <MarketsView controller={markets} pluginBusy={Boolean(pluginManager.pending)||pluginManager.loading} preparePlugin={(entry,endpoint)=>{setView('plugins');void pluginManager.prepare({kind:'market',entry_id:entry.id,...(endpoint?{location:endpoint}:{})},entry.name);}}/>;
     const requiredAction = {skills:"listSkills",plugins:"listPlugins",recovery:"getRecovery"}[view as "skills"|"plugins"|"recovery"];
     if (requiredAction && state.capabilities && !state.capabilities.actions.includes(requiredAction)) return <div className="empty-row" role="status">{t("这个功能正在迁移到 Rust 内核，完成后会在这里启用。")}</div>;
     if (view === "skills") return <SkillsView key={ownerKey(state.workspace.project_root, session?.id ?? NEW_SESSION_DRAFT_ID, assistantId)} readerOwner={{projectRoot:state.workspace.project_root,...(session?.id?{sessionId:session.id}:{}),...(assistantId==='aio'?{assistantId:'aio' as const}:{})}} canRead={state.capabilities?.actions.includes("lookupSkill") ?? true} skills={state.skills} pinSkill={(name) => void pinSkill(name)} unpinSkill={(name) => void unpinSkill(name)} clearPinned={() => void clearPinnedSkills()} refresh={() => void refreshSkills()} />;
     if (view === "plugins") return <PluginsView controller={pluginManager} actions={state.capabilities?.actions}/>;
-    if (view === "recovery") return <RecoveryView controller={recoveryManager} rollback={rollback} busy={running || sessionBusy} />;
-    if (view === "settings") return <SettingsView state={state} refreshModels={refreshModelCatalog} refreshingModels={modelCatalogRefreshing} settingsTarget={settingsTarget} setSettingsTarget={setSettingsTarget} openAiO={(id,root)=>void (root?navigateToSession(root,id,'aio'):openSession(id,'aio'))} updateSetting={updateSetting} selectModel={selectModel} saveProvider={saveProvider} revealSecret={revealSecret} addStandard={() => setStandardModelForm({ target: null })} editStandard={(index, model) => setStandardModelForm({ target: { index, model } })} deleteStandard={deleteStandard} customProviders={customProviderControls} paths={desktopPaths} selectCoreData={() => void selectCoreData()} theme={theme} setTheme={changeTheme} preferences={uiPreferences} updatePreferences={updateUiPreferences} selectBackground={() => void selectBackground()} clearBackground={() => void clearBackground()} imageModels={imageModels} imageModelsError={imageModelsError} refreshImageModels={refreshImageModels} selectImageModel={(source, model) => void selectImageModel(source, model)} />;
-    return <ChatView thinkingStyle={state.settings.items.find(item => item.key === "thinking_output_style")?.value === "hidden" ? "hidden" : state.settings.items.find(item => item.key === "thinking_output_style")?.value === "compact" ? "compact" : "full"} controls={inputControls} session={session} liveTurn={liveTurn} running={running} prompt={prompt} setPrompt={setPrompt} send={() => void sendPrompt()} cancel={() => void cancelPrompt()} resume={() => void runPromptText("", true)} mentionItems={mentionItems} mentionOpen={mentionOpen} mentionLoading={mentionLoading} requestMentions={(query) => void requestMentions(query)} chooseMention={chooseStructuredMention} attachments={attachments} selectAttachment={() => void selectAttachment()} importDroppedFiles={(files) => void importDroppedFiles(files)} removeAttachment={removeAttachment} pinnedSkills={pinnedSkills} unresolvedSkills={unresolvedSkills} unpinSkill={(name) => void unpinSkill(name)} modelName={state.models.active_model?.display_name ?? "Reverie"} sessionBusy={sessionBusy} renameSession={() => { if (session) setRenameSessionTarget({ id: session.id, name: session.name, projectRoot, assistantId }); }} forkSession={() => void forkActiveSession()} rewindSession={rewindActiveSession} exportSession={format => void exportActiveSession(format)} exporting={sessionExportBusy} deleteSession={() => { if (session) deleteSession(session); }} preferences={uiPreferences}
-        updatePreferences={updateUiPreferences} approval={approval} resolveApproval={resolveApproval} question={question} resolveQuestion={resolveQuestion} questionDrafts={questionDrafts.current} contextUsage={contextUsage} loadHistoryPage={loadHistoryPage} />;
-  }, [connectors, markets, pluginManager, recoveryManager, contextDrafts, inputControls, state, view, settingsTarget, rollback, updateSetting, selectModel, saveProvider, revealSecret, deleteStandard, customProviderControls, desktopPaths, selectCoreData, theme, changeTheme, uiPreferences, updateUiPreferences, selectBackground, clearBackground, imageModels, imageModelsError, refreshImageModels, selectImageModel, session, liveTurn, running, prompt, mentionItems, mentionOpen, mentionLoading, attachments, selectAttachment, importDroppedFiles, removeAttachment, pinnedSkills, unresolvedSkills, pinSkill, unpinSkill, clearPinnedSkills, refreshSkills, sendPrompt, cancelPrompt, runPromptText, requestMentions, chooseStructuredMention, sessionBusy, sessionExportBusy, exportActiveSession, forkActiveSession, rewindActiveSession, deleteSession, approval, resolveApproval, question, resolveQuestion, contextUsage, t]);
+    if (view === "recovery") return <RecoveryView controller={recoveryManager} rollback={rollback} busy={running || sessionBusy} canReadRecovery={state.capabilities?.actions.includes("getRecovery") === true} />;
+    if (view === "settings") return <SettingsView state={state} activeSessionId={activeSessionId} assistantId={assistantId} refreshModels={refreshModelCatalog} refreshingModels={modelCatalogRefreshing} settingsTarget={settingsTarget} setSettingsTarget={setSettingsTarget} openAiO={(id,root)=>void (root?navigateToSession(root,id,'aio'):openSession(id,'aio'))} updateSetting={updateSetting} selectModel={selectModel} saveProvider={saveProvider} revealSecret={revealSecret} addStandard={() => setStandardModelForm({ target: null })} editStandard={(index, model) => setStandardModelForm({ target: { index, model } })} deleteStandard={deleteStandard} customProviders={customProviderControls} paths={desktopPaths} selectCoreData={() => void selectCoreData()} theme={theme} setTheme={changeTheme} preferences={uiPreferences} languageSaveState={languageSaveState} updatePreferences={updateUiPreferences} selectBackground={() => void selectBackground()} clearBackground={() => void clearBackground()} imageModels={imageModels} imageModelsError={imageModelsError} refreshImageModels={refreshImageModels} selectImageModel={(source, model) => void selectImageModel(source, model)} />;
+    if (workspaceReady && !composerBootstrapReady && !sessionBusy) return <p className="empty-row" role="status">{t("请先创建或选择会话")}</p>;
+    return <ChatView waitingForReply={waitingForReply} discardPendingSteering={discardPendingSteering} thinkingStyle={state.settings.items.find(item => item.key === "thinking_output_style")?.value === "hidden" ? "hidden" : state.settings.items.find(item => item.key === "thinking_output_style")?.value === "compact" ? "compact" : "full"} controls={inputControls} session={session} liveTurn={liveTurn} running={running} prompt={prompt} setPrompt={value => {
+      const owner = draftOwner.current;
+      const pending = submissionPending.current.get(ownerKey(owner.root, owner.id, owner.assistantId));
+      if (pending) pending.edited = true;
+      setPrompt(value);
+    }} send={() => void sendPrompt()} cancel={() => void cancelPrompt()} resume={() => void runPromptText("", true)} mentionItems={mentionItems} mentionOpen={mentionOpen} mentionLoading={mentionLoading} requestMentions={(query) => void requestMentions(query)} chooseMention={chooseStructuredMention} attachments={attachments} selectAttachment={() => void selectAttachment()} importDroppedFiles={(files) => void importDroppedFiles(files)} removeAttachment={removeAttachment} pinnedSkills={pinnedSkills} unresolvedSkills={unresolvedSkills} unpinSkill={(name) => void unpinSkill(name)} modelName={state.models.active_model?.display_name ?? "Reverie"} sessionBusy={sessionBusy || !workspaceReady || !composerBootstrapReady} renameSession={() => { if (session) setRenameSessionTarget({ id: session.id, name: session.name, projectRoot, assistantId }); }} forkSession={() => void forkActiveSession()} rewindSession={rewindActiveSession} exportSession={format => void exportActiveSession(format)} exporting={sessionExportBusy} deleteSession={() => { if (session) deleteSession(session); }} preferences={uiPreferences}
+        updatePreferences={updateUiPreferences} approval={approval} resolveApproval={resolveApproval} approvalSubmitting={approvalSubmitting} question={question} resolveQuestion={resolveQuestion} questionDrafts={questionDrafts.current} contextUsage={contextUsage} loadHistoryPage={loadHistoryPage} />;
+  }, [connectors, markets, pluginManager, recoveryManager, contextDrafts, inputControls, state, view, settingsTarget, waitingForReply, workspaceReady, composerBootstrapReady, rollback, updateSetting, selectModel, saveProvider, revealSecret, deleteStandard, customProviderControls, desktopPaths, selectCoreData, theme, changeTheme, uiPreferences, languageSaveState, updateUiPreferences, selectBackground, clearBackground, imageModels, imageModelsError, refreshImageModels, selectImageModel, session, liveTurn, running, prompt, mentionItems, mentionOpen, mentionLoading, attachments, selectAttachment, importDroppedFiles, removeAttachment, pinnedSkills, unresolvedSkills, pinSkill, unpinSkill, clearPinnedSkills, refreshSkills, sendPrompt, cancelPrompt, runPromptText, requestMentions, chooseStructuredMention, sessionBusy, sessionExportBusy, exportActiveSession, forkActiveSession, rewindActiveSession, deleteSession, approval, resolveApproval, approvalSubmitting, question, resolveQuestion, contextUsage, discardPendingSteering, t]);
 
   if (bootError) return <I18nProvider language={uiPreferences.language}><ErrorScreen error={bootError} retry={() => void retryInitialization()} /></I18nProvider>;
   if (!state) return <I18nProvider language={uiPreferences.language}><LoadingScreen /></I18nProvider>;
@@ -7381,12 +8583,12 @@ export default function App() {
       <main className={`main-area ${gitStatus ? "with-git-status" : ""}`}>
         <Topbar state={state} view={view} sidebarCollapsed={sidebarCollapsed} toggleSidebar={toggleSidebar} openModelPicker={openModelPicker} selectReasoning={(value) => void selectReasoning(value)} inspectorOpen={uiPreferences.inspectorOpen} toggleInspector={() => updateUiPreferences({ inspectorOpen: !uiPreferences.inspectorOpen })} openCommands={() => setCommandOpen(true)} theme={theme} setTheme={changeTheme} uiVariant={uiPreferences.uiVariant} setUiVariant={uiVariant => updateUiPreferences({ uiVariant })} />
         <div className="content-area">{page}</div>
-        {gitStatus && <GitBranchPicker status={gitStatus} busy={running || sessionBusy || gitBusy} refresh={() => void refreshGitStatus()} switchBranch={(name, remote) => void switchBranch(name, remote)} createBranch={(name) => void createBranch(name)} />}
+        {gitStatus && <GitBranchPicker status={gitStatus} busy={running || sessionBusy || gitBusy} refresh={() => void refreshGitStatus()} switchBranch={(name, remote) => void switchBranch(name, remote)} createBranch={(name) => void createBranch(name)} sessionId={activeSessionId} projectRoot={projectRoot} assistantId={assistantId} revision={state.recovery} onOpenChanges={() => { updateUiPreferences({ inspectorOpen: true }); window.dispatchEvent(new CustomEvent("reverie:workbench", { detail: { tab: "changes" } })); }} />}
       </main>
       <Workbench root={projectRoot} sessionId={activeSessionId} assistantId={assistantId} running={running} open={uiPreferences.inspectorOpen} onOpenChange={setWorkbenchOpen}
         onDraft={value => { setPrompt(current => current ? `${current}\n\n${value}` : value); setView("chat"); }}
         onReview={async text => { let output = ""; const success = await runPromptText(text, false, [], "review", undefined, value => { output = value; }); if (!success) throw new Error(t("审查未完成，请检查运行记录")); return output; }}
-        changesPanel={<FileChanges sessionId={activeSessionId} running={running} revision={state.recovery} />}
+        changesPanel={<FileChanges sessionId={activeSessionId} projectRoot={projectRoot} assistantId={assistantId} running={running} revision={state.recovery} />}
         contextPanel={<InspectorContent state={state} liveTurn={liveTurn} indexWorkspace={() => void indexWorkspace()} compactContext={() => void compactContext()} compactDisabled={running || sessionBusy} tab="context" />}
         activityPanel={<InspectorContent state={state} liveTurn={liveTurn} indexWorkspace={() => void indexWorkspace()} compactContext={() => void compactContext()} compactDisabled={running || sessionBusy} tab="activity" />}>
         <SessionWorkbench root={projectRoot} sessionId={activeSessionId} assistantId={assistantId} running={running} state={state} onDraft={value => setPrompt(current => current ? `${current}\n\n${value}` : value)} onNavigate={(root, id,ownerAssistantId) => void navigateToSession(root, id,ownerAssistantId).catch(error => toast(String(error), "error"))} />
@@ -7405,6 +8607,7 @@ export default function App() {
         opposite={uiPreferences.inspectorOpen ? inspectorWidth : 0}
         preview={previewSidebarWidth}
         commit={commitSidebarWidth}
+        cancel={cancelSidebarWidth}
       />
       <PaneResizer
         edge="right"
@@ -7419,10 +8622,11 @@ export default function App() {
         opposite={sidebarCollapsed ? 0 : sidebarWidth}
         preview={previewInspectorWidth}
         commit={commitInspectorWidth}
+        cancel={cancelInspectorWidth}
       />
       {modelPickerOpen && <ModelPicker state={state} onSelect={selectModel} refresh={(source) => void refreshModelCatalog(source)} refreshing={modelCatalogRefreshing} close={() => setModelPickerOpen(false)} />}
       {commandOpen && <CommandPalette commands={state.commands.items} close={() => setCommandOpen(false)} choose={chooseCommand} />}
-      {sessionSearchOpen && <SessionSearch close={() => setSessionSearchOpen(false)} openSession={(id) => void openOwnedSession(id)} />}
+      {sessionSearchOpen && <SessionSearch key={projectRoot} projectRoot={projectRoot} close={() => setSessionSearchOpen(false)} openSession={(id) => void openSession(id)} />}
       {renameSessionTarget && <RenameSessionModal session={renameSessionTarget} close={() => setRenameSessionTarget(null)} save={(name) => void renameSession(name)} />}
       {standardModelForm && <StandardModelModal target={standardModelForm.target} close={() => setStandardModelForm(null)} save={(model, clearApiKey) => void saveStandard(model, clearApiKey)} reveal={standardModelForm.target ? () => revealSecret({ kind: "standard", index: standardModelForm.target!.index, profileId: standardModelForm.target!.model.profile_id }) : undefined} />}
       {providerModal && (

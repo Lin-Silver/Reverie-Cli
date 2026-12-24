@@ -102,6 +102,11 @@ pub fn is_read_only(name: &str, args: &Value) -> Option<bool> {
     }
 }
 
+pub(crate) enum ModeToolOutcome {
+    Success(Value),
+    TypedFailure(reverie_platform::ToolResult),
+}
+
 pub fn execute(name: &str, args: &Value, root: &Path, wstyle: &Value) -> Result<Option<Value>> {
     let name = canonical_tool(name);
     match name {
@@ -117,6 +122,22 @@ pub fn execute(name: &str, args: &Value, root: &Path, wstyle: &Value) -> Result<
         | "plot_analyzer"
         | "story_analyzer" => writer::execute_specialist(name, args, root, wstyle).map(Some),
         _ => Ok(None),
+    }
+}
+
+pub(crate) fn execute_outcome(
+    name: &str,
+    args: &Value,
+    root: &Path,
+    wstyle: &Value,
+) -> Result<Option<ModeToolOutcome>> {
+    match execute(name, args, root, wstyle) {
+        Ok(Some(value)) => Ok(Some(ModeToolOutcome::Success(value))),
+        Ok(None) => Ok(None),
+        Err(error) => match error.downcast::<writer::DeliveryFailure>() {
+            Ok(failure) => Ok(Some(ModeToolOutcome::TypedFailure(failure.tool_result()))),
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -657,6 +678,64 @@ mod tests {
             )
             .unwrap(),
             b"original\r\n"
+        );
+    }
+
+    #[test]
+    fn execute_outcome_separates_typed_writer_failures_from_untyped_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let bootstrapped = execute_outcome(
+            "serial_novel",
+            &json!({"action":"bootstrap","novel_id":"receipt-boundary","title":"Boundary","brief":"明确1000字短篇","target_chars":1000,"chapter_target_chars":1000}),
+            p,
+            &json!({}),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(bootstrapped, ModeToolOutcome::Success(_)));
+
+        let outcome = execute_outcome(
+            "serial_novel",
+            &json!({"action":"complete","novel_id":"receipt-boundary"}),
+            p,
+            &json!({}),
+        )
+        .unwrap()
+        .unwrap();
+        match outcome {
+            ModeToolOutcome::TypedFailure(result) => {
+                assert!(!result.success);
+                assert_eq!(result.status, "error");
+                assert!(result.output.is_empty());
+                assert_eq!(
+                    result.data["writer_receipt"],
+                    json!({
+                        "version": 1,
+                        "action": "complete",
+                        "draft": "unknown",
+                        "chapter_commit": "unknown",
+                        "delivery": "incomplete",
+                        "reason": "completion_blocked"
+                    })
+                );
+            }
+            ModeToolOutcome::Success(_) => panic!("expected typed Writer failure outcome"),
+        }
+
+        assert!(
+            execute_outcome(
+                "serial_novel",
+                &json!({"action":"unknown_action","novel_id":"receipt-boundary"}),
+                p,
+                &json!({})
+            )
+            .is_err()
+        );
+        assert!(
+            execute_outcome("not_a_mode_tool", &json!({}), p, &json!({}))
+                .unwrap()
+                .is_none()
         );
     }
 }

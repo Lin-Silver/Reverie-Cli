@@ -43,7 +43,8 @@ impl Syntax {
             "java" => Some(Self::Java),
             "zig" => Some(Self::Zig),
             "html" | "htm" => Some(Self::Html),
-            "css" => Some(Self::Css),
+            "css" | "scss" | "less" => Some(Self::Css),
+            "shader" | "glsl" | "hlsl" | "vert" | "frag" => Some(Self::C),
             "lua" => Some(Self::Lua),
             "gd" => Some(Self::GdScript),
             _ => None,
@@ -122,14 +123,18 @@ impl Parsers {
         source
             .take((MAX_BODY_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
+        let actual_hash = hash_bytes(&bytes);
         if bytes.len() as i64 != document.file.size
-            || hash_bytes(&bytes) != document.file.content_hash
+            || (!document.file.content_hash.is_empty() && actual_hash != document.file.content_hash)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 format!("File changed while indexing: {}", path.display()),
             )
             .into());
+        }
+        if document.file.content_hash.is_empty() {
+            document.file.content_hash = actual_hash;
         }
         let raw_toml = (path
             .extension()
@@ -153,6 +158,16 @@ impl Parsers {
             document.chunks = crate::configurations::xml_sections(&module, &body, &extension);
         } else if let Some(syntax) = Syntax::from_extension(&extension) {
             (document.chunks, document.references) = self.code(syntax, &module, &body)?;
+            if matches!(
+                extension.as_str(),
+                "scss" | "less" | "shader" | "glsl" | "hlsl" | "vert" | "frag"
+            ) {
+                for chunk in &mut document.chunks {
+                    chunk.language.clone_from(&extension);
+                }
+            }
+        } else if matches!(extension.as_str(), "tscn" | "tres" | "obj" | "sass") {
+            document.chunks = crate::configurations::asset_sections(&module, &body, &extension);
         } else if matches!(extension.as_str(), "md" | "mdx" | "rst" | "txt") {
             document.chunks = crate::documents::sections(&module, &body, &extension);
         } else if matches!(extension.as_str(), "json" | "gltf") {
@@ -223,6 +238,15 @@ impl Parsers {
         let mut seen = HashSet::new();
         let mut chunks = Vec::new();
         let mut references = Vec::new();
+        if syntax == Syntax::Python {
+            for node in tree.root_node().named_children(&mut root_cursor) {
+                if matches!(node.kind(), "import_from_statement" | "import_statement")
+                    && !node.has_error()
+                {
+                    python_imports(module, node, bytes, &mut references)?;
+                }
+            }
+        }
         let mut seen_references = HashSet::new();
         while let Some(found) = results.next() {
             let mut definition = None;
@@ -389,6 +413,53 @@ impl Parsers {
         }
         Ok((chunks, references))
     }
+}
+
+// Persist the binding separately so a call keeps its original spelling and
+// can be resolved again when only the imported module changes.
+fn python_imports(
+    module: &str,
+    node: Node<'_>,
+    bytes: &[u8],
+    references: &mut Vec<Reference>,
+) -> Result<()> {
+    let mut prefix = String::new();
+    if let Some(from) = node.child_by_field_name("module_name") {
+        let path = from.utf8_text(bytes)?;
+        let tail = path.trim_start_matches('.');
+        if path != tail {
+            let mut package = module;
+            for _ in 0..path.len() - tail.len() {
+                let Some((parent, _)) = package.rsplit_once('.') else {
+                    return Ok(());
+                };
+                package = parent;
+            }
+            prefix = format!("{package}.");
+        }
+        if !tail.is_empty() {
+            prefix.push_str(tail);
+            prefix.push('.');
+        }
+    }
+    for binding in node.children_by_field_name("name", &mut node.walk()) {
+        let name = binding
+            .child_by_field_name("name")
+            .unwrap_or(binding)
+            .utf8_text(bytes)?;
+        let alias = binding
+            .child_by_field_name("alias")
+            .map(|n| n.utf8_text(bytes))
+            .transpose()?
+            .unwrap_or(name);
+        references.push(Reference {
+            source: format!("{module}.{alias}"),
+            target: format!("{prefix}{name}"),
+            kind: "IMPORTS".into(),
+            line: (binding.start_position().row + 1).try_into()?,
+        });
+    }
+    Ok(())
 }
 
 fn documentation(node: Node<'_>, source: &[u8], captured: &[&str]) -> String {

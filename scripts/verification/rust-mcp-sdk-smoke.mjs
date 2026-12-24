@@ -18,10 +18,33 @@ const auditFile = path.join(root, 'stdio-audit.jsonl');
 for (const folder of [project, path.join(appRoot, '.reverie')]) fs.mkdirSync(folder, {recursive: true});
 const secret = 'fixture-private-secret';
 const checks = [], turns = [], readAudit = [], blockedRequests = [], deliveries = [];
-let bridge, serverFailure, readServerId;
+let bridge, serverFailure, readServerId, activeRead;
+const owner = process.env.REVERIE_STAGE_EXECUTOR || (process.env.CI ? 'ci' : 'local');
+const hashes = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const adjacent = path.join(path.dirname(executable), 'identity.json');
+const identity = fs.existsSync(adjacent) ? adjacent : path.join(root, 'identity.json');
+if (identity !== adjacent) {
+  fs.writeFileSync(identity, JSON.stringify({executable, executable_sha256: hashes(executable), source: 'observed'}), {flag: 'wx'});
+}
+const candidate = JSON.parse(fs.readFileSync(identity, 'utf8'));
+const inputs = [executable, identity, fileURLToPath(import.meta.url), ...['rust-mcp-smoke.mjs', 'rust-bridge-client.mjs'].map(file => path.join(repository, 'scripts/verification', file))];
+const frozen = inputs.map(hashes);
+assert.equal(candidate.executable_sha256, frozen[0]);
+assert.equal(fs.realpathSync(candidate.executable), fs.realpathSync(executable));
+const launches = [], httpRequests = [], directReads = [], modelReads = [];
+function openBridge() {
+  bridge = startBridge(executable, project, appRoot);
+  launches.push({pid: bridge.child.pid, started: new Date().toISOString()});
+}
+async function naturalClose() {
+  const closed = await bridge.closed;
+  Object.assign(launches.at(-1), {ended: new Date().toISOString(), ...closed});
+  assert.deepEqual(closed, {code: 0, signal: null, stderr: ''});
+}
 process.env.NO_PROXY = [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
 const modelServer = http.createServer(async (request, response) => {
   try {
+    httpRequests.push({method: request.method, url: request.url});
     if (request.url === '/blocked-mcp') {
       blockedRequests.push(request.method);
       response.writeHead(401);
@@ -54,17 +77,18 @@ const modelServer = http.createServer(async (request, response) => {
     let message, finishReason;
     if (last.role === 'tool') {
       const result = JSON.parse(last.content);
-      turns.push({name: last.name, success: result.success, output: result.output, error: result.error, status: result.status, data: result.data});
+      turns.push({call_id: last.tool_call_id, name: last.name, success: result.success, output: result.output, error: result.error, status: result.status, data: result.data});
       message = {role: 'assistant', content: result.success ? result.output : `Refused: ${result.error}`};
       finishReason = 'stop';
     } else {
       const prompt = body.messages.findLast(item => item.role === 'user').content;
       const suffix = prompt === 'HANG' ? '_hang' : '_echo';
       const read = ['INVALID_PROMPT_STRING', 'INVALID_PROMPT_ARRAY', 'HANG_PROMPT', 'HANG_RESOURCE'].includes(prompt);
-      const name = read ? prompt === 'HANG_RESOURCE' ? 'mcp-resources-read' : 'mcp-prompts-get'
+      if (activeRead) assert.equal(prompt, activeRead.prompt);
+      const name = activeRead ? activeRead.name : read ? prompt === 'HANG_RESOURCE' ? 'mcp-resources-read' : 'mcp-prompts-get'
         : body.tools.find(item => item.function.name.endsWith(suffix))?.function.name;
       assert(name && body.tools.some(item => item.function.name === name), 'Native MCP tool must be present in the model catalog');
-      const args = read ? prompt === 'HANG_RESOURCE' ? {server_id: readServerId, uri: 'fixture://delayed'}
+      const args = activeRead ? activeRead.args : read ? prompt === 'HANG_RESOURCE' ? {server_id: readServerId, uri: 'fixture://delayed'}
         : {server_id: readServerId, name: 'delayed-prompt', arguments: prompt === 'INVALID_PROMPT_STRING' ? 'not-an-object' : prompt === 'INVALID_PROMPT_ARRAY' ? [] : {name: 'wait'}}
         : prompt === 'INVALID' ? {message: 17} : prompt === 'HANG' ? {} : {message: 'Native MCP message😀'};
       message = {role: 'assistant', content: '', tool_calls: [{id: `mcp-call-${turns.length}`, type: 'function', function: {name, arguments: JSON.stringify(args)}}]};
@@ -99,9 +123,9 @@ async function configuration() {return (await request('listMcp', {}, 'mcp')).ser
 const source = {type: 'stdio', command: process.execPath, args: [path.join(repository, 'scripts/verification/rust-mcp-smoke.mjs'), '--serve-stdio'],
   env: {MCP_FIXTURE_AUDIT: auditFile, FIXTURE_SECRET: secret}, enabled: true, trust: false};
 try {
-  bridge = startBridge(executable, project, appRoot);
+  openBridge();
   const ready = await bridge.ready;
-  await request('initialize', {}, 'state');
+  const initialized = await request('initialize', {}, 'state');
   const configured = await request('configureMcp', {name: 'sdk-fixture', configuration: source}, 'mcp.updated');
   assert(!JSON.stringify(configured).includes(secret));
   assert(configured.servers.some(item => item.name === 'sdk-fixture' && item.fingerprint.length === 64));
@@ -118,7 +142,7 @@ try {
   assert(!JSON.stringify(discovered).includes(secret));
   checks.push('Actual SDK configuration stays inactive until the exact inspected execution fingerprint is trusted');
 
-  const blocked = await request('configureMcp', {name: 'blocked-target-fixture', configuration: {type: 'http', url: serviceBase + '/blocked-mcp', enabled: true, trust: false}}, 'mcp.updated');
+  const blocked = await request('configureMcp', {name: 'blocked-target-fixture', configuration: {type: 'http', url: serviceBase + '/blocked-mcp', credential_ref: 'deferred-fixture-reference', enabled: true, trust: false}}, 'mcp.updated');
   const blockedServer = blocked.servers.find(item => item.name === 'blocked-target-fixture');
   assert(blockedServer);
   await request('setMcpTrust', {name: blockedServer.name, trusted: true, fingerprint: blockedServer.fingerprint}, 'mcp.updated');
@@ -128,11 +152,15 @@ try {
       resource: serviceBase + '/blocked-mcp', issuer: null, client_id: null, auth_method: null, token_endpoint: null,
       revocation_endpoint: null, scopes: [], expires_at: null, approved_at: 0, api_header: 'authorization', state: 'authorized'},
   }}));
-  const connectors = await request('listConnectors', {}, 'connectors');
-  const blockedStatus = connectors.connectors.connectors.find(item => item.server_id === blockedServer.id);
-  assert.equal(blockedStatus.status, 'target_changed');
-  assert.equal(blockedStatus.configuration_current, false);
-  assert(!JSON.stringify(connectors).includes(unusedCredential));
+  const connectorBytes = fs.readFileSync(path.join(appRoot, '.reverie/connectors.json'));
+  for (const action of ['listConnectors','discoverConnector','authorizeConnector','completeConnectorAuthorization','cancelConnectorAuthorization','revokeConnector','setConnectorApiKey','clearConnectorCredentials']) {
+    assert(!initialized.state.capabilities.actions.includes(action), 'Deferred Connector actions must not be advertised.');
+    const rejected = await request(action, {});
+    assert.equal(rejected.type, 'error');
+    assert.match(rejected.error, /deferred/i);
+  }
+  assert.deepEqual(fs.readFileSync(path.join(appRoot, '.reverie/connectors.json')), connectorBytes, 'Release gating must preserve deferred account metadata.');
+  assert(!JSON.stringify(bridge.events).includes(unusedCredential));
   const readConfigured = await request('configureMcp', {name: 'read-fixture', configuration: {type: 'http', url: serviceBase + '/read-mcp', enabled: true, trust: false}}, 'mcp.updated');
   const readServer = readConfigured.servers.find(item => item.name === 'read-fixture');
   assert(readServer);
@@ -141,7 +169,7 @@ try {
 
   const tools = await request('listTools', {mode: 'reverie'}, 'tools');
   assert(tools.tools.some(item => item.name.endsWith('_echo') && item.kind === 'mcp'));
-  assert(tools.authorization_diagnostics.some(item => item.server_id === blockedServer.id));
+  assert(tools.authorization_diagnostics.some(item => item.server_id === blockedServer.id && item.status === 'connector_deferred'));
   assert.equal(blockedRequests.length, 0);
   const resource = await request('readMcpResource', {server_id: server.id, uri: 'fixture://note'}, 'mcp.result');
   assert.equal(resource.mcp.contents[0].text, 'fixture resource');
@@ -157,7 +185,7 @@ try {
   assert.equal(turns.at(-1).success, true);
   assert.match(turns.at(-1).output, /Native MCP message😀/);
   assert.equal(blockedRequests.length, 0);
-  checks.push('A target-changed Connector is diagnosed and excluded from MCP requests using metadata-only credentials, while unrelated stdio, listTools and runPrompt remain usable');
+  checks.push('Deferred credential_ref is diagnosed and excluded without reading accounts, while unrelated stdio, listTools and runPrompt remain usable');
   const calls = audit().filter(item => item.method === 'tools/call').length;
   const invalid = await run(session, 'INVALID', 'mcp-invalid');
   assert.equal(invalid.result.success, true);
@@ -225,20 +253,152 @@ try {
     checks.push('A transmitted ' + method + ' retains Unknown delivery after Stop and is not replayed during discovery recovery');
   }
 
+  assert.equal(checks.length, 9);
+  const server_id = server.id;
+  const extra = {nested: [null, true, 7, '原文😀', []], label: '[redacted]'};
+  const text = '  原文😀\r\n  ';
+  const readCases = [
+    ['resources/read', 'text', {contents: [{uri: 'fixture://note', text, extra}, {uri: 'urn:fixture:empty', text: ''}], extra}],
+    ['resources/read', 'bad-contents'],
+    ['resources/read', 'rpc-failure'],
+    ['resources/read', 'blob', {contents: [{uri: 'fixture://blob', blob: 'AQI=', mimeType: 'application/octet-stream'},
+      {uri: 'urn:fixture:both', text: 'kept', blob: ''}, {uri: 'urn:fixture:empty', blob: ''}], extra: {preserve: true}}],
+    ['prompts/get', 'media', {extra, messages: [
+      {role: 'user', extra: 7, content: {type: 'text', text, extra}},
+      {role: 'assistant', content: {type: 'image', mimeType: 'image/png', data: 'AQI=', annotations: {audience: ['user', 'assistant'], priority: 0, extra: true}}},
+      {role: 'user', content: {type: 'audio', mimeType: 'audio/wav', data: 'AwQ='}},
+      {role: 'assistant', content: {type: 'resource', resource: {uri: 'fixture://part', blob: 'BQY=', extra}}},
+    ]}],
+    ['prompts/get', 'bad-messages'],
+    ['prompts/get', 'rpc-failure'],
+    ['prompts/get', 'invalid-argument'],
+  ].map(([method, shape, value]) => {
+    const resource = method === 'resources/read';
+    const invalid = shape === 'invalid-argument';
+    const args = resource ? {server_id, uri: 'fixture://' + shape}
+      : {server_id, name: 'fixture-prompt', arguments: invalid ? {name: 7} : {name: 'reader', _fixture_shape: shape}};
+    const error = value ? null : invalid ? 'MCP prompt argument values must be strings.'
+      : shape === 'rpc-failure' ? 'MCP JSON-RPC error -32603: Fixture RPC failure [redacted]' : 'MCP ' + method + ' returned an invalid result structure.';
+    const data = value || (invalid ? {} : {server_id, delivery: shape === 'rpc-failure' ? 'completed' : 'unknown'});
+    return {method, shape, args, error, data, invalid, name: resource ? 'mcp-resources-read' : 'mcp-prompts-get',
+      action: resource ? 'readMcpResource' : 'getMcpPrompt', prompt: 'source18-' + (resource ? 'resource-' : 'prompt-') + shape};
+  });
+  const businessCalls = () => audit().filter(row => ['tools/call', 'resources/read', 'prompts/get'].includes(row.method));
+  const delayedCalls = () => readAudit.filter(row => ['resources/read', 'prompts/get'].includes(row.method));
+  const baseline = businessCalls(), delayed = delayedCalls();
+  assert.deepEqual(baseline.map(row => row.resource_uri || row.tool), ['fixture://note', 'fixture-prompt', 'echo', 'echo', 'hang']);
+  assert.deepEqual(delayed.map(row => row.method), ['resources/read', 'prompts/get']);
+  function verifyWire(before, test) {
+    const actual = businessCalls();
+    assert.deepEqual(actual.slice(0, before.length), before);
+    assert.deepEqual(delayedCalls(), delayed);
+    assert.equal(blockedRequests.length, 0);
+    const added = actual.slice(before.length);
+    if (test.invalid) {assert.deepEqual(added, []); return null;}
+    assert.equal(added.length, 1);
+    const {id, ...row} = added[0];
+    assert(id != null);
+    assert.deepEqual(row, test.args.uri ? {method: test.method, resource_uri: test.args.uri}
+      : {method: test.method, tool: test.args.name, arguments: test.args.arguments});
+    return added[0];
+  }
+  for (const test of readCases) {
+    const before = businessCalls();
+    const reply = await request(test.action, test.args, test.error ? 'error' : 'mcp.result');
+    assert(!JSON.stringify(reply).includes(secret));
+    if (test.error) {assert.equal(reply.error, test.error); assert(!Object.hasOwn(reply, 'mcp'));}
+    else assert.deepEqual(reply.mcp, test.data);
+    await request('listTools', {mode: 'reverie'}, 'tools');
+    directReads.push({prompt: test.prompt, args: test.args, type: reply.type, value: reply.mcp ?? reply.error, rpc: verifyWire(before, test)});
+  }
+  checks.push('Public SDK reads preserve business and media fields, propagate errors once and reject non-string arguments before prompts/get');
+
+  const sessionId = (await request('createSession', {name: 'MCP read result fixture'}, 'session.created')).session.id;
+  const approved = new Set();
+  for (const test of readCases) {
+    const before = businessCalls(), previous = turns.length, runId = test.prompt, call_id = 'mcp-call-' + previous;
+    activeRead = test;
+    const pendingRead = run(sessionId, test.prompt, runId);
+    const first = !approved.has(test.name);
+    if (first) {
+      const event = await wait(() => bridge.events.find(row => row.type === 'prompt.event' && row.event.run_id === runId && row.event.type === 'approval.request')?.event, 'read approval');
+      assert.equal(event.tool_call_id, call_id);
+      assert.equal(event.session_id, sessionId);
+      assert.equal(event.tool, test.name);
+      assert.deepEqual(event.arguments, test.args);
+      assert.deepEqual(businessCalls(), before);
+      await approval(runId);
+      approved.add(test.name);
+    }
+    const response = await pendingRead;
+    activeRead = undefined;
+    const events = bridge.events.filter(row => row.type === 'prompt.event' && row.event.run_id === runId).map(row => row.event);
+    assert.equal(events.filter(row => row.type === 'approval.request').length, first ? 1 : 0);
+    const result = response.result;
+    for (const entry of [response, result]) {assert.equal(entry.session_id, sessionId); assert.equal(entry.run_id, runId);}
+    assert.equal(result.success, true);
+    assert.equal(result.state, 'completed');
+    assert.equal(result.prompt, test.prompt);
+    assert.equal(turns.length, previous + 1);
+    const {output} = turns.at(-1);
+    if (test.error) assert.equal(output, ''); else assert.deepEqual(JSON.parse(output), test.data);
+    const tool = {success: !test.error, status: test.error ? 'error' : 'success', output, error: test.error, data: test.data};
+    assert.deepEqual(turns.at(-1), {call_id, name: test.name, ...tool});
+    const activity = {type: 'tool_result', event: 'tool_result', tool_name: test.name, tool_call_id: call_id, ...tool};
+    const results = rows => rows.filter(e => e.type === 'tool_result');
+    assert.deepEqual(results(events.filter(e => e.type === 'ui.event').map(e => e.event)), [activity]);
+    assert.deepEqual(results(result.activity_events), [activity]);
+    assert.deepEqual(results(result.ui_events), [activity]);
+    assert(!JSON.stringify([events, result]).includes(secret));
+    await request('listTools', {mode: 'reverie'}, 'tools');
+    modelReads.push({runId, call_id, name: test.name, args: test.args, tool, rpc: verifyWire(before, test)});
+  }
+  checks.push('Model calls bind approvals, activity and tool messages to one request per transmitted read with exact Unknown and Completed failures');
+
+  async function persisted() {
+    const page = (await request('getSession', {sessionId, select: false}, 'session')).session;
+    const runs = (await request('listConversationRuns', {sessionId}, 'conversation.runs')).runs;
+    assert.equal(page.id, sessionId);
+    assert.deepEqual(runs.map(row => row.id).sort(), modelReads.map(row => row.runId).sort());
+    assert.deepEqual(page.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, m.name, JSON.parse(m.content)]),
+      modelReads.map(row => [row.call_id, row.name, row.tool]));
+    assert(!JSON.stringify([runs, page.messages]).includes(secret));
+    return {messages: page.messages, runs};
+  }
+  const warm = await persisted(), sent = businessCalls(), postCount = httpRequests.filter(row => row.url === '/v1/chat/completions').length;
   const shutdown = await request('shutdown', {}, 'shutdown');
   assert.equal(shutdown.type, 'shutdown');
-  assert.equal((await bridge.closed).code, 0);
+  await naturalClose();
+  const db = path.join(initialized.state.workspace.project_data_dir, 'conversations.sqlite3');
+  openBridge();
+  await bridge.ready;
+  const reopened = await request('initialize', {}, 'state');
+  assert.equal(reopened.state.workspace.project_data_dir, initialized.state.workspace.project_data_dir);
+  const cold = await persisted();
+  assert.deepEqual(cold, warm);
+  await request('shutdown', {}, 'shutdown');
+  await naturalClose();
+  assert.deepEqual(businessCalls(), sent);
+  assert.deepEqual(delayedCalls(), delayed);
+  assert.equal(httpRequests.filter(row => row.url === '/v1/chat/completions').length, postCount);
+  assert.equal(blockedRequests.length, 0);
+  assert.deepEqual(fs.readFileSync(path.join(appRoot, '.reverie/connectors.json')), connectorBytes);
+  assert.deepEqual(inputs.map(hashes), frozen);
+  checks.push('Two natural SDK exits and a read-only session reopen retain tool results and do not replay model or MCP work');
+  const manifest = path.join(root, 'cold-manifest.json');
+  fs.writeFileSync(manifest, JSON.stringify({owner, sessionId, project, databases: {project: db}, inputs, frozen, launches, modelReads,
+    directReads, cold, baseline, sent, audit_sha256: hashes(auditFile), httpRequests, delayed, postCount}, null, 2) + '\n', {flag: 'wx'});
   if (serverFailure) throw serverFailure;
   const report = {status: 'passed', verified_at: new Date().toISOString(), executable,
     sha256: crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), size: fs.statSync(executable).size,
-    root, checks, model_turns: turns.length, declared_actions: ready.capabilities?.actions?.length,
+    root, checks, owner, launches, inputs, frozen, directReads, modelReads, httpRequests, readAudit, manifest, manifest_sha256: hashes(manifest), model_turns: turns.length, declared_actions: initialized.state.capabilities.actions.length,
     blocked_connector_requests: blockedRequests.length, read_delivery: deliveries,
-    scope: 'Actual Rust SDK and Agent with Node stdio/HTTP MCP and a loopback model. The target-changed case uses metadata with a deliberately wrong binding and no stored credential; no external service authorization, vault regression, other platforms or release acceptance.'};
+    scope: 'Native Rust SDK, loopback model, stdio and HTTP MCP, eight deferred actions, unchanged Connector metadata and SDK reopen. Independent SQLite, external services and release qualification remain separate.'};
   fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify({status: report.status, checks: checks.length, report: path.join(root, 'report.json')}));
 } catch (error) {
   fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify({status: 'failed', root, checks, blocked_connector_requests: blockedRequests.length,
-    read_delivery: deliveries, read_rpc: readAudit, error: String(error), serverFailure: String(serverFailure || '')}, null, 2) + '\n');
+    owner, launches, inputs, frozen, directReads, modelReads, httpRequests, read_delivery: deliveries, read_rpc: readAudit, error: String(error), serverFailure: String(serverFailure || '')}, null, 2) + '\n');
   throw error;
 } finally {
   if (bridge && bridge.child.exitCode === null) {try {await bridge.request('shutdown');} catch {} if (bridge.child.exitCode === null) bridge.child.kill();}

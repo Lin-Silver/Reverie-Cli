@@ -61,6 +61,7 @@ fn sources(
     user_id: &str,
     database: &str,
     session: &str,
+    steering_message_ids: &std::collections::HashSet<String>,
 ) -> Result<Vec<SourceEvent>> {
     let start = records
         .iter()
@@ -82,7 +83,7 @@ fn sources(
             }
         }
         let (kind, actor, mut payload) = if message["role"] == "user" {
-            if record.id != user_id {
+            if record.id != user_id && !steering_message_ids.contains(&record.id) {
                 return Err(
                     "Another user turn appeared while capturing this run's memory evidence.".into(),
                 );
@@ -323,6 +324,7 @@ impl KernelHost {
                 .to_str()
                 .ok_or("Memory source database path must be Unicode.")?,
             &run.session,
+            &run.steering_message_ids,
         )?;
         let seen = lock(&run.memory_seen)?.clone();
         source.retain(|event| !seen.contains(&event.id));
@@ -332,8 +334,12 @@ impl KernelHost {
         let root = run.root.clone();
         let execution_root = run.execution_root.clone();
         let code_evidence = run.memory_code.clone();
-        let recent_messages =
+        let mut recent_messages =
             super::mcp_content::project(&run.messages, &HashMap::new(), "openai-chat");
+        crate::skills::project_skill_history(
+            run.config["mode"].as_str().unwrap_or_default(),
+            &mut recent_messages,
+        )?;
         let session = run.session.clone();
         let query = run.prompt.clone();
         let cancel = control.cancel.clone();
@@ -685,6 +691,7 @@ mod tests {
             pending.run.memory_user.as_ref().unwrap(),
             database.to_str().unwrap(),
             &pending.run.session,
+            &Default::default(),
         )
         .unwrap()
         .into_iter()
@@ -828,7 +835,14 @@ mod tests {
                 digest: format!("digest-{index}"),
             })
             .collect::<Vec<_>>();
-        let projected = sources(&records, "row-0", "database", "session").unwrap();
+        let projected = sources(
+            &records,
+            "row-0",
+            "database",
+            "session",
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(projected.len(), 2);
         assert_eq!(projected[0].payload["content"], "  原文\r\n");
         assert_eq!(
@@ -841,15 +855,31 @@ mod tests {
         assert_eq!(projected[1].payload["success"], true);
         assert_eq!(
             projected[1].id,
-            sources(&records, "row-0", "database", "session").unwrap()[1].id
+            sources(
+                &records,
+                "row-0",
+                "database",
+                "session",
+                &Default::default()
+            )
+            .unwrap()[1]
+                .id
         );
         assert_ne!(
             projected[1].id,
-            sources(&records, "row-0", "foreign", "session").unwrap()[1].id
+            sources(&records, "row-0", "foreign", "session", &Default::default()).unwrap()[1].id
         );
         assert_ne!(
             projected[1].id,
-            sources(&records, "row-0", "database", "foreign").unwrap()[1].id
+            sources(
+                &records,
+                "row-0",
+                "database",
+                "foreign",
+                &Default::default()
+            )
+            .unwrap()[1]
+                .id
         );
     }
 }

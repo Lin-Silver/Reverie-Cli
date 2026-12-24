@@ -30,6 +30,24 @@ it.each(["completed","cancelled","failed","interrupted","waiting_user"])("refuse
   await expect(new RunJournal().start(root,"owner",{prompt:"Original"},"model",record.id)).rejects.toThrow("Only the original native-queued task may resume.");
   expect(await readFile(file)).toEqual(before);
 });
+it("rejects a duplicate queued restoration without replacing an active run or its pending evidence",async()=>{
+  const root=await fixture();const journal=new RunJournal();const input={prompt:"Original"};const record=await journal.start(root,"owner",input,"model");
+  journal.event(record.id,{type:"tool.end",effect:"retained once"});await journal.update(record.id,{state:"running"});
+  const file=path.join(root,".reverie","desktop","runs",`${record.id}.json`);const before=await readFile(file);
+  await expect(journal.start(root,"owner",input,"model",record.id)).rejects.toThrow("already active");
+  expect(await readFile(file)).toEqual(before);
+  await journal.finish(record.id,{success:true},"completed");const detail=await journal.detail(root,record.id);
+  expect(detail.state).toBe("completed");expect(detail.events?.map(event=>event.effect)).toEqual(["retained once"]);
+});
+it("admits only one overlapping restoration of the same original queued task",async()=>{
+  const root=await fixture();const original=new RunJournal();const input={prompt:"Original"};const record=await original.start(root,"owner",input,"model");
+  const retained={executionRoot:path.join(root,"retained-task"),taskWorkspaceId:"original-task",beforeRef:`refs/reverie/runs/${record.id}/before`};await original.update(record.id,retained);
+  const rebooted=new RunJournal();const restored=await Promise.allSettled([rebooted.start(root,"owner",input,"model",record.id),rebooted.start(root,"owner",input,"model",record.id)]);
+  expect(restored.filter(result=>result.status==="fulfilled")).toHaveLength(1);
+  expect(restored.filter(result=>result.status==="rejected")).toHaveLength(1);
+  expect(await rebooted.detail(root,record.id)).toMatchObject({id:record.id,createdAt:record.createdAt,state:"queued",...retained});
+  await rebooted.finish(record.id,{success:true},"completed");
+});
 it.each(["session","project"])("refuses a mismatched %s journal owner without replacing its saved bytes",async kind=>{
   const root=await fixture();const journal=new RunJournal();const record=await journal.start(root,"owner",{prompt:"Original"},"model");
   const file=path.join(root,".reverie","desktop","runs",`${record.id}.json`);

@@ -18,11 +18,24 @@ The `serial_novel` tool creates a resumable project under `novels/<novel-id>/` a
 - continuity, timeline, and foreshadowing ledgers
 - machine-readable progress state
 
-For novel and serial requests, `bootstrap` treats 100000 non-whitespace characters as the default floor unless the brief explicitly asks for a shorter form such as a short story or novella. New novels aim for 10000 characters per chapter with a 5000-character hard minimum. Explicit short-chapter targets and existing project settings retain their previous policy.
+The current Rust development source normalizes CRLF/CR to LF when reconstructing the reader export for audit, matching the export text view. The original committed chapter SHA-256 and character counts are still checked before comparing exported bytes; equal reader text does not excuse altered committed bytes. When a chapter has no supplied summary, its extractive fallback keeps a literal prefix and original punctuation, capped at 320 Unicode scalar values; this is a heuristic, not semantic summarization. Both corrections have isolated pure-function test evidence; the complete Writer audit and actual product build remain to be verified.
 
-Every chapter must have a control card before it can be committed. The commit gate rejects short drafts, repeated-paragraph padding, 64-character passages copied from other chapters, generated-prose tic overuse, and placeholder text. Legacy projects retain their delivery-per-planned-chapter minimum. The new default keeps the 10000-character drafting goal separate from its 5000-character gate; more chapters can be necessary to reach the novel's total. Completion is separate from drafting: `audit` re-reads chapter files, verifies their hashes and character counts, checks sequence and active-draft state, verifies the mirrored TXT exports, and only then allows `complete`.
+Reader TXT paths are relative to the selected workspace root (the directory selected with `--project` in the CLI). Chapter 1, for example, is `novel/<novel-id>/chapter-0001.txt`; a custom `output_dir` changes where project data is stored, not where these reader TXT files are written.
+
+When creating a Writer project, choose a `novel_id` not already used in that workspace, even if its `output_dir` differs, because projects with the same ID write to the same Reader TXT directory.
+
+`reader_manuscript_path` in Writer status reports the expected location, not a check that the file exists. Writer does not write a merged TXT when there are no committed chapters to export.
+
+For novel and serial requests, `bootstrap` treats 100000 non-whitespace characters as the default floor unless the brief explicitly asks for a shorter form such as a short story or novella. New novels aim for 6000 non-whitespace characters per chapter with a 3000-character hard minimum and a 20000-character hard maximum. Existing saved projects retain their policy. Explicit new short-chapter targets below 3000 keep the delivery-minimum rule, with a 20000-character cap. This describes the current development source; full native product verification is still pending.
+
+Every chapter must have a control card before it can be committed. The commit gate rejects drafts outside the chapter length contract, repeated-paragraph padding, 64-character passages copied from other chapters, generated-prose tic overuse, and placeholder text. Legacy projects retain their delivery-per-planned-chapter minimum. The new default keeps the 6000-character drafting goal separate from its 3000–20000-character gate; more chapters can be necessary to reach the novel's total. Completion is separate from drafting: `audit` re-reads chapter files, verifies their hashes and character counts, checks sequence and active-draft state, and verifies the mirrored TXT exports. A successful `audit` call means the checks ran, not that the manuscript is complete: if `completion_ready` is false, inspect `blocking_issues` (it already includes `mismatches`). The audit does not mark the project complete. The separate `complete` action runs the same checks itself and marks completion only when no blockers remain.
 
 Later prompts can resume the same project by its stable `novel_id`; state is loaded from disk rather than reconstructed from chat history. One-shot Writer runs continue through `audit` and `complete`, and report failure if the persisted project status is not actually `complete`.
+
+For an ordinary Writer reply in Desktop, **Pause reply** requests an end to the current connection and asks the core to preserve progress. Choose **Continue task** if it appears after the request ends. An explicit `/stop` or `/cancel` in the TUI does not ask to preserve the turn for continuation. Neither action rolls back chapters that have already been committed.
+
+After a cancellation or failure, reopen the same workspace in Writer mode, identify the existing novel by its `novel_id`, and check its saved status and current chapter before asking to continue.
+To read or copy the already-exported chapters, open `novel/<novel-id>/manuscript.txt` directly if present. This file contains committed chapters, not the current uncommitted draft; `/export` exports the conversation, and the presence of the TXT does not mean the interrupted chapter finished.
 
 ## WStyle Cards
 
@@ -41,9 +54,9 @@ Switches preserve existing prose. Control cards, drafts and commits record Card 
 
 Use the current model catalog and configured output budget. The current SenseNova 6.8 Flash and Flash Lite entries use the Anthropic-compatible Messages transport. Provider-managed thinking and output limits can affect how much finished prose one request returns; historical Flash Lite acceptance results do not verify the current model or package. WStyle review and extraction use separate bounded text-only calls, while ordinary chapter generation retains the native workflow.
 
-`prepare_chapter` returns both the hard minimum and recommended draft size. New default chapters recommend 10000 characters; explicit short or legacy projects retain the existing buffered recommendation. A planning target or Token budget is not evidence that the saved chapter meets its length contract.
+`prepare_chapter` returns the hard minimum and recommended draft size, and the optional maximum for new projects. New default chapters recommend 6000 characters; explicit short or legacy projects retain the existing buffered recommendation. A planning target or Token budget is not evidence that the saved chapter meets its length contract. The recorded control-card minimum is also used for mechanical review, and commits must meet both the current delivery minimum and the saved minimum. An older card with no recorded minimum retains its legacy rule; a malformed explicit minimum is not silently weakened.
 
-When a chapter fails only because it is short, `serial_novel` preserves the rejected draft under the native project and returns a safe append amount. The next tool call sends only `data.append_content`; Reverie merges it locally and re-runs every quality gate. This prevents repeated multi-thousand-character API generations while preserving transactional counts and hashes. When a retry is blocked by non-length issues, Writer now explicitly requires a full rewrite instead of append mode. Test runs do not overwrite the user's selected provider.
+When a chapter fails only because it is short, `serial_novel` preserves the rejected draft under the native project and returns a safe append amount, capped at the remaining space when the project has a chapter maximum. The next tool call sends only `data.append_content`; Reverie merges it locally and re-runs every quality gate. The overlap check removes only a contiguous literally identical paragraph tail, or a complete exact replay of the saved draft, after normalizing line endings and trimming outer whitespace. Differences in punctuation, words or internal spacing are kept, as are repeated motifs outside the actual overlap. This prevents repeated multi-thousand-character API generations while preserving transactional counts and hashes. The separate duplicate-prose quality gate still applies. When a retry is blocked by non-length issues, Writer now explicitly requires a full rewrite instead of append mode. Test runs do not overwrite the user's selected provider.
 
 Writer now reloads that preserved pending draft directly from the on-disk project state, trims overlap against the next continuation, auto-promotes short direct-prose retries back into a native `commit_chapter` call, and retries immediately when the model only repeats the preserved tail. This closes the failure mode where a valid continuation could stall as plain assistant prose instead of being committed transactionally.
 
@@ -80,13 +93,15 @@ Reverie adopts the general ideas of disk-backed truth, outline-before-prose, per
 
 ## Writer 质量检查与评测
 
+Writer 的专项一致性和风格指标仍是表层文本启发式：英文情绪词按完整单词或词组匹配，时间线线索按实际命中位置去重，重复句提供各次原文及起止行、字节区间。小数和版本号中的点不视为句界，节奏和对白平均句长共享这一规则；这些指标不证明叙事、情绪或人物具有语义一致性。当前原生专项已编写集成夹具，实际运行尚待验收。
+
 Writer 的软件行为和作品的文学效果分别验收。磁盘状态、章节长度、哈希和字符串重合能进行确定性检查；人物可信度、情绪、语言自然度和阅读吸引力需要阅读具体正文，无法从一个机械总分推断。
 
 ### 原生章节长度与恢复
 
-新小说默认章节目标为10,000个非空白字符，硬下限为5,000。显式短章目标与旧项目继续使用原设置及原有交付分摊规则。新默认的10,000字是创作目标，最终 `audit` 仍要求达到整个小说的交付总量；若较短章节使计划篇数不足，需要继续后续章节。
+新小说默认章节最佳目标为6,000个非空白字符，硬下限为3,000，硬上限为20,000；超出范围的原稿保留，需修订后再提交。旧项目继续使用原设置；新建且显式短于3,000字的章节保留原交付分摊下限，但也适用20,000字上限。此为当前 Rust 开发源码规则，原生整合实测尚待完成。新默认的6,000字是创作目标，最终 `audit` 仍要求达到整个小说的交付总量；若较短章节使计划篇数不足，需要继续后续章节。
 
-字符统计排除空白，另记录汉字数；这两项不是同一口径，也不代表实际 Token 数。篇幅应由真实发生的场景、判断、选择、反应和后果支撑，不能靠重复段落或反复总结凑字数。
+章节门槛按非空白 Unicode 标量计数（包括扩展汉字、英文、数字、标点），不等于 UTF-8 字节、视觉字形或 Token 数。另列的历史汉字指标保留旧统计口径；语气分析的表层计数独立，不影响提交门槛和审计。篇幅应由真实发生的场景、判断、选择、反应和后果支撑，不能靠重复段落或反复总结凑字数。
 
 提交仍检查长度、重复段落、前章连续64个非空白字符重合、固定表达过度使用和待写标记。长度不足的草稿保存于 `drafts/`，下一次只追加新的 `append_content`；其他阻塞问题要求明确修订正文。替换草稿和明确修订章节会保存历史版本及提交来源。提交前核对草稿归档与原文件逐字节一致，归档失败时不发布章节；确认归档后的待提交草稿清理不触发工作区删除恢复，其他文件仍受原有保护。修订当前章节不会把它自身的原文误判为跨章节复制。
 
@@ -118,7 +133,7 @@ Writer 的软件行为和作品的文学效果分别验收。磁盘状态、章�
 - 魔法邮局的女性群像轻喜剧，检查制度限制、动机、信息差和有后果的笑点。
 - 注销车票 `0417` 与旧打印日志的都市悬疑，检查证据、推断边界和下一步调查期待。
 
-每个设定比较关闭 WStyle、单 Card、多 Card，使用同一模型和主要参数，按固定随机种子安排匿名样本标签。另有三章原生连续性练习，第三章切换组合，保存控制卡、提交记录和完整性审计。每篇至少5,000个非空白字符，目标10,000。只计算清理模型思考标记后的正文，排除章节与 Markdown 分节标题；标题不计入续写门槛，问题证据保持原文行号。原始响应另存用于追溯；达到 Token 上限的不完整输出不能冒充完成章节。
+每个设定比较关闭 WStyle、单 Card、多 Card，使用同一模型和主要参数，按固定随机种子安排匿名样本标签。另有三章原生连续性练习，第三章切换组合，保存控制卡、提交记录和完整性审计。本项固定文学评测仍要求每篇至少5,000个非空白字符，目标10,000，以维持历史评价口径；它独立于产品默认章节长度合同。只计算清理模型思考标记后的正文，排除章节与 Markdown 分节标题；标题不计入续写门槛，问题证据保持原文行号。原始响应另存用于追溯；达到 Token 上限的不完整输出不能冒充完成章节。
 
 默认只生成离线计划，完全不调用模型：
 

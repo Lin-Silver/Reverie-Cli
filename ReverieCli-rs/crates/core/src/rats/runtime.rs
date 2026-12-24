@@ -27,10 +27,7 @@ pub(super) fn descriptor(
         return Err(failure("non_loopback_endpoint"));
     }
     let service = text(&value["service_id"]);
-    if !regex::Regex::new(r"^rats-[1-9][0-9]*-[a-z0-9]+$")
-        .unwrap()
-        .is_match(service)
-    {
+    if !SERVICE_ID.is_match(service) {
         return Err(failure("invalid_service_id"));
     }
     let executable = provider.executable(Path::new(text(&value["executable"])))?;
@@ -457,14 +454,6 @@ impl RatsRuntime {
         let snapshot = json!({"protocol":PROTOCOL,"stateVersion":STATE_VERSION,"settingsVersion":SETTINGS_VERSION,"statePath":self.settings_path,"diagnosticsPath":self.diagnostics_path,"discoveryRoots":roots,"configuredDiscoveryRoots":settings.discovery_roots,"enabledProviders":settings.enabled_providers,"enabledEngines":settings.enabled_providers.iter().filter(|v|v["providerId"]=="reverie.engine").map(|v|json!({"executable":v["executable"],"permissions":v["permissions"]})).collect::<Vec<_>>(),"supportedProviders":supported,"customProviders":settings.custom_providers,"customProviderSchema":"reverie.rats.custom-provider/1","customProviderLimit":16,"services":services,"scanDurationMs":started.elapsed().as_millis()as u64,"rejectedDescriptorCount":rejected,"updatedAt":timestamp(),"identityPolicy":"native_process_image_fail_closed"});
         lock(&self.state)?.last_state = Some(snapshot);
         self.state_cached()
-    }
-    pub fn state(&self, cancel: &impl Fn() -> bool) -> RatsResult<Value> {
-        check(cancel)?;
-        if lock(&self.state)?.last_state.is_none() {
-            self.refresh(cancel)
-        } else {
-            self.state_cached()
-        }
     }
     /// Returns a cached view even before the first scan. Never probes a service.
     pub fn state_cached(&self) -> RatsResult<Value> {

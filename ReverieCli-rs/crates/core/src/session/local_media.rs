@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "generated_media.rs"]
+mod generated_media;
+
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS local_attachment_sources (

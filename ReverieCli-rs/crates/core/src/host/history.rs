@@ -22,6 +22,8 @@ pub(crate) fn snapshots(
                     message["role"] = json!("assistant");
                 }
                 // Empty transient media keeps one projected message for each verified row.
+                // This index is shared across modes. Preserve the original row identity below.
+                crate::skills::project_restricted_skill_result(&mut message)?;
                 let view = mcp_content::project(&[message], &HashMap::new(), "openai-chat");
                 let [message] = view.as_slice() else {
                     return Err("History projection changed its source row count.".into());

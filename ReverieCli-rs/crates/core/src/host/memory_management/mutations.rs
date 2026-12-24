@@ -215,12 +215,22 @@ fn execute(
                     &data, &root, &cancelled,
                 )?,
             };
+            // Compatibility describes the source; write permission is advisory and separate.
+            // Mutations still re-check the live settings even after a positive preview.
+            let write_allowed = require_writable(&app, &configuration).is_ok();
             if cancelled() {
                 return Err("Memory import preview cancelled.".into());
             }
-            Ok(
-                json!({"operation_id":operation_id,"memory":{"project_root":root,"native_available":available,"plan":plan}}),
-            )
+            let mut memory = json!({
+                "project_root":root,
+                "native_available":available,
+                "plan":plan,
+                "write_allowed":write_allowed,
+            });
+            if !write_allowed {
+                memory["write_denial"] = json!("permission_or_settings");
+            }
+            Ok(json!({"operation_id":operation_id,"memory":memory}))
         }
         Input::Correct(input) => {
             let store = store.ok_or(

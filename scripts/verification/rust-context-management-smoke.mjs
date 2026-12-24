@@ -101,7 +101,7 @@ async function stop() {
   if (bridge) assert.equal((await bridge.closed).code, 0);
 }
 function raw(id) {
-  const db = new DatabaseSync(dbPath, {readOnly: true});
+  const db = new DatabaseSync(path.toNamespacedPath(dbPath), {readOnly: true});
   try {
     return db.prepare('SELECT sequence,id,payload,digest FROM messages WHERE session_id=? ORDER BY sequence').all(id).map(row => ({...row}));
   } finally { db.close(); }
@@ -109,7 +109,7 @@ function raw(id) {
 function originals(before, id) { assert.deepEqual(raw(id).slice(0, before.length), before); }
 function boundaries(id) { return raw(id).map(row => JSON.parse(row.payload)).filter(message => message.segment_boundary); }
 function projection(id) {
-  const db = new DatabaseSync(dbPath, {readOnly: true});
+  const db = new DatabaseSync(path.toNamespacedPath(dbPath), {readOnly: true});
   try {
     return JSON.parse(db.prepare('SELECT metadata FROM conversations WHERE id=?').get(id).metadata).native_context_projection;
   } finally { db.close(); }
@@ -128,7 +128,7 @@ async function seed(name, strict = false) {
       content: `Original ${index} 中文😀\r\n` + 'Preserve every original record and unknown field. '.repeat(150),
       unknown: {token: 'USER-TOKEN-TEXT', index}})),
     {role: 'user', content: `Saved user ${name}\r\n完整正文😀\n`, attachment: {path: '原文.png', revision: 4}}];
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(path.toNamespacedPath(dbPath));
   try {
     db.exec('BEGIN IMMEDIATE');
     const insert = db.prepare('INSERT INTO messages VALUES (?,?,?,?,?)');

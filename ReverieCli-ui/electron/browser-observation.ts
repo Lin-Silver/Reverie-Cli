@@ -7,7 +7,13 @@ export const OBSERVE_FUNCTION = String.raw`function (observationId, bindingName)
   }
   const viewport = { width: innerWidth, height: innerHeight, device_scale_factor: devicePixelRatio };
   const store = { id: observationId, viewport, entries: new Map(), dirty: false, events: ['scroll', 'resize', 'input', 'change', 'focusin'] };
-  const clean = (value, length) => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, length);
+  // Keep the wire limits in UTF-16 units without sending a split surrogate to Rust.
+  const clean = (value, length) => {
+    const text = String(value ?? '');
+    const end = text.codePointAt(length - 1) > 0xffff ? length - 1 : length;
+    return text.slice(0, end).toWellFormed().replace(/[\x00-\x1f\x7f]/g, ' ');
+  };
+  const labelText = nodes => nodes.map(node => node?.innerText?.trim()).filter(Boolean).join(' ');
   const parent = node => node.parentElement || node.getRootNode()?.host || null;
   const bounds = node => {
     if (!node.isConnected) return null;
@@ -37,6 +43,9 @@ export const OBSERVE_FUNCTION = String.raw`function (observationId, bindingName)
         if (!child || child === hit) break;
         hit = child;
       }
+      // A frame is visible as a boundary, not a hit point for an ancestor.
+      // Browser pointer dispatch at that coordinate would enter a different document.
+      if (hit !== node && hit?.tagName === 'IFRAME') continue;
       if (hit === node || node.contains(hit) || root.host === hit) return { x, y };
     }
     return null;
@@ -47,17 +56,51 @@ export const OBSERVE_FUNCTION = String.raw`function (observationId, bindingName)
     const tag = node.tagName.toLowerCase();
     const kind = tag === 'input' ? node.type : '';
     let role = node.getAttribute('role') || ({ button:'button', a:'link', textarea:'textbox', select:'combobox', iframe:'iframe', h1:'heading', h2:'heading', h3:'heading', h4:'heading', h5:'heading', h6:'heading' })[tag] || (tag === 'input' ? ['checkbox','radio','range','number'].includes(kind) ? ({range:'slider',number:'spinbutton'})[kind] || kind : ['button','submit','reset','file'].includes(kind) ? 'button' : 'textbox' : node.isContentEditable ? 'textbox' : 'text');
-    let name = node.getAttribute('aria-label') || '';
-    if (!name && node.getAttribute('aria-labelledby')) {
-      name = node.getAttribute('aria-labelledby').split(/\s+/).map(id => node.getRootNode().getElementById?.(id)?.innerText || '').join(' ');
+    let name = node.getAttribute('aria-label')?.trim() || '';
+    const labelReferences = node.getAttribute('aria-labelledby');
+    // File selectors use the same explicit label-reference order as Chromium's accessible name.
+    if (labelReferences && (kind === 'file' || !name)) {
+      const root = node.getRootNode();
+      name = labelText(labelReferences.trim().split(/\s+/).map(id => root.getElementById?.(id))) || name;
     }
-    if (!name && node.labels?.length) name = Array.from(node.labels).map(label => label.innerText).join(' ');
+    if (!name && node.labels?.length) name = labelText(Array.from(node.labels));
     if (!name) name = node.getAttribute('placeholder') || node.getAttribute('alt') || node.getAttribute('title') || (['button','a','label','select'].includes(tag) ? node.innerText : '') || '';
     const text = kind === 'password' ? '' : ['input','textarea'].includes(tag) ? node.value : node.innerText || '';
     const editable = !node.disabled && !node.readOnly && !['file','checkbox','radio','range','button','submit','reset','hidden','image','color'].includes(kind) && (tag === 'input' || tag === 'textarea' || node.isContentEditable);
-    const result = { role: clean(role,32), name: clean(name,128), text: clean(text,512), editable, bounds: rect };
-    return { result, fingerprint: JSON.stringify([result, tag, kind, node.disabled, node.readOnly, node.getAttribute('href'), node.getAttribute('aria-disabled')]), point: point(node,rect) };
+    const result = { role: clean(role,32), name: clean(name,128), text: clean(text,512), editable, bounds: rect,
+      ...(kind === 'file' ? {upload_directory: node.hasAttribute('webkitdirectory')} : {}) };
+    return { result, fingerprint: JSON.stringify([result, tag, kind, node.disabled, node.readOnly, node.getAttribute('href'), node.getAttribute('aria-disabled'), kind === 'file' && node.hasAttribute('webkitdirectory')]), point: point(node,rect) };
   };
+  const postForm = node => {
+    if (window.top !== window || node.getRootNode() !== document || node.matches(':disabled')
+      || !(node instanceof HTMLButtonElement || node instanceof HTMLInputElement) || node.type !== 'submit'
+      || ['formaction','formmethod','formtarget','formenctype','formnovalidate'].some(name => node.hasAttribute(name))) return null;
+    const form = node.form;
+    if (!(form instanceof HTMLFormElement) || !form.isConnected || form.method !== 'post'
+      || form.enctype !== 'application/x-www-form-urlencoded') return null;
+    const target = form.target || document.querySelector('base[target]')?.target || '_self';
+    if (target.toLowerCase() !== '_self') return null;
+    const rawAction = form.getAttribute('action');
+    if (!rawAction || rawAction.length > 8192) return null;
+    let url;
+    try { url = new URL(rawAction, document.baseURI); } catch { return null; }
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin !== location.origin
+      || url.username || url.password || url.href.length > 8192 || url.href.includes('?') || url.href.includes('#')) return null;
+    if (form.elements.length > 64) return null;
+    const fields = [];
+    for (const input of form.elements) {
+      // First slice: plain export forms with hidden parameters, not credential or file forms.
+      if (input instanceof HTMLInputElement && input.type === 'hidden') {
+        if (input.name.length > 512 || input.value.length > 4096) return null;
+        fields.push([input.name,input.value,input.matches(':disabled')]);
+      } else if (!(input instanceof HTMLButtonElement || input instanceof HTMLInputElement) || input.type !== 'submit') {
+        return null;
+      }
+    }
+    if (node.name.length > 512 || node.value.length > 4096) return null;
+    return {form, url: url.href, fields: JSON.stringify([node.name,node.value,fields])};
+  };
+  store.postForm = postForm;
   store.describe = describe;
   store.invalidate = () => {
     if (store.dirty) return;
@@ -76,7 +119,7 @@ export const OBSERVE_FUNCTION = String.raw`function (observationId, bindingName)
     for (const node of roots[rootIndex].querySelectorAll('*')) {
       if (++scanned > 10000) break;
       if (node.shadowRoot && roots.length < 64) roots.push(node.shadowRoot);
-      if (node.matches('button,a[href],input:not([type="hidden"]),textarea,select,[role],[contenteditable="true"],[tabindex]')) interactive.push(node);
+      if (node.matches('button,a[href],input:not([type="hidden"]),textarea,select,[role],[contenteditable="true" i],[contenteditable=""],[contenteditable="plaintext-only" i],[tabindex]')) interactive.push(node);
       else if (node.matches('h1,h2,h3,h4,h5,h6,p,li,label,dt,dd,iframe')) textNodes.push(node);
     }
     if (scanned > 10000) break;
@@ -87,8 +130,9 @@ export const OBSERVE_FUNCTION = String.raw`function (observationId, bindingName)
     const described = describe(node);
     if (!described || !described.point || !described.result.name && !described.result.text && described.result.role === 'text') continue;
     const elementId = 'e' + elements.length;
-    store.entries.set(elementId, { node, ...described });
-    elements.push({ element_id:elementId, ...described.result, point:described.point });
+    const post = postForm(node);
+    store.entries.set(elementId, { node, ...described, post });
+    elements.push({ element_id:elementId, ...described.result, point:described.point, ...(post ? {post_download_url: post.url} : {}) });
   }
   return { viewport, elements };
 }`;
@@ -98,17 +142,33 @@ export const VERIFY_OBSERVATION_FUNCTION = String.raw`function (observationId) {
   return Boolean(store && store.id === observationId && !store.dirty && innerWidth === store.viewport.width && innerHeight === store.viewport.height && devicePixelRatio === store.viewport.device_scale_factor);
 }`;
 
-export const RESOLVE_ELEMENT_FUNCTION = String.raw`function (observationId, elementId, action, origin) {
+export const RESOLVE_ELEMENT_FUNCTION = String.raw`function (observationId, elementId, action, origin, directory, destination) {
   const store = globalThis.__reverieBrowserObservation;
   if (!store || store.id !== observationId || store.dirty || innerWidth !== store.viewport.width || innerHeight !== store.viewport.height || devicePixelRatio !== store.viewport.device_scale_factor) return null;
   const entry = store.entries.get(elementId);
   if (!entry || !entry.node.isConnected || entry.node.disabled || entry.node.getAttribute('aria-disabled') === 'true' || entry.node.tagName === 'IFRAME') return null;
   const fileInput = entry.node.tagName === 'INPUT' && entry.node.type === 'file';
-  if (fileInput !== (action === 'upload') || fileInput && (entry.node.webkitdirectory || location.origin !== origin)) return null;
+  if (fileInput !== (action === 'upload')) return null;
+  if (fileInput && (location.origin !== origin || entry.node.hasAttribute('webkitdirectory') !== (directory === true))) return null;
   if (action === 'download' && !(entry.node instanceof HTMLAnchorElement && entry.node.hasAttribute('href'))) return null;
+  if (action === 'download_post') {
+    const current = store.postForm(entry.node);
+    if (!current || !entry.post || current.form !== entry.post.form || current.url !== entry.post.url
+      || current.fields !== entry.post.fields || current.url !== destination || location.origin !== origin) return null;
+  }
   const current = store.describe(entry.node);
   if (!current || current.fingerprint !== entry.fingerprint || !current.point || current.point.x !== entry.point.x || current.point.y !== entry.point.y) return null;
   return entry.node;
+}`;
+
+export const SUBMIT_POST_FORM_FUNCTION = String.raw`function (observationId, elementId, origin, destination) {
+  const resolve = (${RESOLVE_ELEMENT_FUNCTION});
+  const submitter = resolve(observationId, elementId, 'download_post', origin, false, destination);
+  if (!submitter) return false;
+  const store = globalThis.__reverieBrowserObservation;
+  store.dirty = true; // Consume the snapshot before any page code or navigation can reenter.
+  HTMLFormElement.prototype.requestSubmit.call(submitter.form, submitter);
+  return true;
 }`;
 
 export const FOCUS_ELEMENT_FUNCTION = String.raw`function (replace) {

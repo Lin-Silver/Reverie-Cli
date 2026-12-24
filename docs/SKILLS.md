@@ -50,6 +50,8 @@ Desktop 输入 `/skill ` 即显示候选；选择后变成“必须使用”标�
 | 分叉 / 自动轮换 | 继承相同任务的 pin 列表；副本与原会话的后续修改独立 |
 | 独立 CLI 变更 / 重启 | pin 变更立即保存到所属会话，启动 / 加载时恢复；普通新会话清空 |
 
+通过 Rust SDK 的 JSON 接口查询 Skill 或修改固定项时，建议显式指定目标：已有会话传该会话的 `sessionId`（字符串），项目草稿传 `draft: true`（此时忽略 `sessionId`）。两者都未指定时，默认使用 SDK 当前选中的会话；没有选中会话才回退到项目草稿。原始 JSON 中的 `sessionId: null` 与省略相同，不表示强制使用草稿，也不是 Desktop 类型声明的输入。只读取历史页或用 `select: false` 读取会话不会切换默认目标。
+
 部分内置包按模式提供，旧包曾包含仅用于 Gamer 的 `reverie-engine`；它不是当前 Rust 内置包的保证。Writer 不提供通用 `skill_lookup`，Computer Controller 的发现工具也受模式工具集限制；固定正文由核心加载，不会因此开放被模式禁用的工具。模式不适用的固定项保留为未解析状态并阻止执行，需解除或切换到适用模式，说明参见 [Writer](writer_mode.md) 和 [桌面控制](COMPUTER_USE.md#legacy-controller)。
 
 ## 内置设计 Skills

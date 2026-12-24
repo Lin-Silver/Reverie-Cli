@@ -79,6 +79,50 @@ fn event_known(event: &str) -> bool {
     ]
     .contains(&event)
 }
+// Parser support and a saved opt-in are not installed host triggers. These
+// read-only projections must never expand templates or disclose private fields.
+pub(in crate::plugins) fn hook_availability(component: &Component) -> Value {
+    let known = component.configuration["event"]
+        .as_str()
+        .is_some_and(event_known);
+    json!({
+        "status": "unavailable",
+        "reason": if known { "requires_host_event" } else { "unsupported_hook_event" },
+        "message": if known {
+            "This Hook has no installed host trigger. Enabling Hooks only saves the preference."
+        } else {
+            "This Hook event is not supported."
+        }
+    })
+}
+
+pub(in crate::plugins) fn hook_summary(components: &[Component]) -> Option<Value> {
+    let mut events = BTreeSet::new();
+    let (mut rules, mut entries, mut unknown_rules) = (0usize, 0usize, 0usize);
+    for component in components.iter().filter(|item| item.kind == "hook") {
+        rules += 1;
+        entries += component.configuration["rule"]["hooks"]
+            .as_array()
+            .map_or(0, Vec::len);
+        match component.configuration["event"].as_str() {
+            Some(event) if event_known(event) => {
+                events.insert(event);
+            }
+            _ => unknown_rules += 1,
+        }
+    }
+    (rules > 0).then(|| {
+        json!({
+            "available": false,
+            "reason": if events.is_empty() { "unsupported_hook_event" } else { "requires_host_event" },
+            "events": events,
+            "rules": rules,
+            "entries": entries,
+            "unknown_rules": unknown_rules
+        })
+    })
+}
+
 fn prompt_event(event: &str) -> bool {
     [
         "PermissionDenied",
@@ -397,6 +441,32 @@ pub fn plan_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_hook_summary_omits_empty_and_private_event_names() {
+        assert!(hook_summary(&[]).is_none());
+        let component = Component {
+            kind: "hook".into(),
+            name: "private-name".into(),
+            path: "private-path".into(),
+            description: "private-description".into(),
+            configuration: json!({
+                "event": "private-event",
+                "rule": {"hooks": [{"type":"prompt","prompt":"private-template"}]}
+            }),
+        };
+        let summary = hook_summary(std::slice::from_ref(&component)).unwrap();
+        assert_eq!(
+            summary,
+            json!({
+                "available": false, "reason": "unsupported_hook_event", "events": [],
+                "rules": 1, "entries": 1, "unknown_rules": 1
+            })
+        );
+        let status = &component.public()["policy"]["availability"];
+        assert_eq!(status["reason"], "unsupported_hook_event");
+        assert!(!status.to_string().contains("private-"));
+    }
+
     #[test]
     fn matching_is_exact_or_bounded_regex_and_never_guesses_js_syntax() {
         assert!(matches("PreToolUse", "Edit|Write", "Write").unwrap());

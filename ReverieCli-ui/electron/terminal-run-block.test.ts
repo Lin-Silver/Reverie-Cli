@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { assertCoreResponse } from "./core-actions";
 import { samePath } from "./workspace-lifecycle";
-import { TerminalManager, type TerminalRecord } from "./session-workspace";
+import { TerminalCommandNotStartedError, TerminalManager, type TerminalRecord } from "./session-workspace";
 
 const fake = vi.hoisted(() => ({ spawn:vi.fn(), path:vi.fn(), persist:vi.fn(), remove:vi.fn(), append:vi.fn(),
   read:vi.fn(), fileOpen:vi.fn(), fileWrite:vi.fn(), fileClose:vi.fn(), stop:vi.fn(), files:new Map<string,Buffer>() }));
@@ -50,7 +50,7 @@ const source=readFileSync(path.join(__dirname,"main.ts"),"utf8");
 const start=source.indexOf('ipcMain.handle("desktop:workbench",');
 const end=source.indexOf('\nipcMain.handle(',start+1);
 if(start<0 || end<0)throw new Error("Missing workbench handler");
-const handler=new Function("deps", 'const {ipcMain, mainWindow, bridge, terminals, path, attachmentRoot, assertCoreResponse, samePath, coordinator, actions} = deps; '+stripTypeScriptTypes(source.slice(start,end)));
+const handler=new Function("deps", 'const {ipcMain, mainWindow, bridge, terminals, path, attachmentRoot, assertCoreResponse, samePath, coordinator, actions, TerminalCommandNotStartedError} = deps; '+stripTypeScriptTypes(source.slice(start,end)));
 const projectRoot=path.resolve("项目 根目录"), sessionId="reply";
 const ordinary={projectRoot,sessionId}, aio={...ordinary,assistantId:"aio" as const};
 const request=(overrides:Record<string,unknown>={})=>({...ordinary, requestId:randomUUID(),code:"print('中文')\r\n\r\nprint('two')\r\n",language:"python",...overrides});
@@ -63,7 +63,7 @@ function setup(){
   }))};
   const attachmentRoot=vi.fn((root:string)=>path.resolve(root));
   let handle!:(event:unknown,operation:string,payload:Record<string,unknown>)=>Promise<any>;
-  handler({ipcMain:{handle:(_name:string,callback:typeof handle)=>{handle=callback;}},mainWindow:{webContents},bridge,terminals,path,attachmentRoot,assertCoreResponse,samePath,coordinator:{list:()=>[]},actions:async()=>[{id:"action",cwd:".",command:"echo manual",envRefs:[]}]});
+  handler({ipcMain:{handle:(_name:string,callback:typeof handle)=>{handle=callback;}},mainWindow:{webContents},bridge,terminals,path,attachmentRoot,assertCoreResponse,samePath,coordinator:{list:()=>[]},actions:async()=>[{id:"action",cwd:".",command:"echo manual",envRefs:[]}],TerminalCommandNotStartedError});
   const route=(op:string,payload:Record<string,unknown>,event:object=trusted)=>handle(event,op,payload);
   const run=(payload:Record<string,unknown>=request(),event?:object)=>route("terminal-run-block",payload,event);
   return {terminals,route,run,bridge,emit,trusted,attachmentRoot};
@@ -122,8 +122,9 @@ it("counts pending manual, action and block starts toward the same 16 slots",asy
   const starts=Array.from({length:21},(_,i)=>i%3===0?run():i%3===1?route("terminal-create",ordinary):route("action-run",{...ordinary,id:"action",confirmed:true}));
   const results=await Promise.allSettled(starts);
   expect(devices).toHaveLength(16);expect(terminals.active()).toHaveLength(16);
-  expect(results.filter(r=>r.status==="rejected" && /16/.test(String(r.reason)))).toHaveLength(5);
-  await expect(run()).rejects.toThrow(/16/);devices[0].exit(0);await run();expect(terminals.active()).toHaveLength(16);
+  const refused=results.filter(r=>r.status==="rejected" && /16/.test(String(r.reason)) || r.status==="fulfilled" && r.value.status==="not-started" && /16/.test(r.value.error));
+  expect(refused).toHaveLength(5);
+  expect(await run()).toMatchObject({status:"not-started",error:expect.stringMatching(/16/)});devices[0].exit(0);await run();expect(terminals.active()).toHaveLength(16);
 });
 
 it("keeps busy and interactive terminals intact, then reuses only the drained script tab",async()=>{
@@ -217,21 +218,23 @@ it("stops pending launches when closing",async()=>{
   const {run,terminals}=setup();let resume!:(path:string)=>void;
   fake.path.mockImplementationOnce(()=>new Promise<string>(resolve=>{resume=resolve;}));
   const start=run();await vi.waitFor(()=>expect(resume).toBeTypeOf("function"));
-  const closing=terminals.closeAll();resume(projectRoot);await expect(start).rejects.toThrow(/clos/i);await closing;
+  const closing=terminals.closeAll();resume(projectRoot);expect(await start).toMatchObject({status:"not-started",error:expect.stringMatching(/clos/i)});await closing;
   expect(devices).toHaveLength(0);
 });
 it("does not spawn when the project root disappears or redirects",async()=>{
-  const {run}=setup();fake.path.mockRejectedValueOnce(new Error("project missing"));await expect(run()).rejects.toThrow("project missing");
-  fake.path.mockResolvedValueOnce(path.resolve("elsewhere"));await expect(run()).rejects.toThrow(/directory|project|root/i);
+  const {run}=setup();fake.path.mockRejectedValueOnce(new Error("project missing"));expect(await run()).toMatchObject({status:"not-started",error:"project missing"});
+  fake.path.mockResolvedValueOnce(path.resolve("elsewhere"));expect(await run()).toMatchObject({status:"not-started",error:expect.stringMatching(/directory|project|root/i)});
   expect(devices).toHaveLength(0);
 });
 it("surfaces a missing interpreter without a default shell fallback",async()=>{
   const {run}=setup();fake.path.mockImplementation(async (value:string)=>{if(/python/i.test(path.basename(value)))throw Object.assign(new Error("missing"),{code:"ENOENT"});return path.resolve(value);});
-  await expect(run()).rejects.toThrow(/python/i);expect(devices).toHaveLength(0);
+  expect(await run()).toMatchObject({status:"not-started",error:expect.stringMatching(/python/i)});expect(devices).toHaveLength(0);
 });
-it("removes the private script after spawn failure and never writes into a user PTY",async()=>{
-  const {run,route}=setup();await route("terminal-create",ordinary);fake.spawn.mockImplementationOnce(()=>{throw new Error("interpreter unavailable");});
-  await expect(run()).rejects.toThrow(/interpreter unavailable/);expect(fake.spawn).toHaveBeenCalledTimes(2);
+it("keeps a possibly spawned command non-replayable after synchronous PTY failure",async()=>{
+  const {run,route}=setup();await route("terminal-create",ordinary);const req=request();
+  fake.spawn.mockImplementationOnce(()=>{throw new Error("interpreter unavailable");});
+  await expect(run(req)).rejects.toThrow(/interpreter unavailable/);
+  await expect(run(req)).rejects.toThrow(/already been submitted/i);expect(fake.spawn).toHaveBeenCalledTimes(2);
   expect([...fake.files.keys()].some(file=>file.endsWith(".py"))).toBe(false);expect(devices[0].write).not.toHaveBeenCalled();
 });
 
@@ -250,7 +253,7 @@ it("keeps one stop request while a confirmed close and quit race",async()=>{
 });
 it("rejects redirected terminal storage before script creation",async()=>{
   const {run}=setup();fake.path.mockImplementation(async (value:string)=>path.basename(value)==="terminals"?path.resolve("other"):path.resolve(value));
-  await expect(run()).rejects.toThrow(/directory/);expect(fake.fileOpen).not.toHaveBeenCalled();expect(devices).toHaveLength(0);
+  expect(await run()).toMatchObject({status:"not-started",error:expect.stringMatching(/directory/)});expect(fake.fileOpen).not.toHaveBeenCalled();expect(devices).toHaveLength(0);
 });
 it("reports failed cleanup and leaves that tab ineligible for reuse",async()=>{
   const {route,run,emit}=setup();const first=await run();
@@ -267,13 +270,13 @@ it.runIf(windows)("uses a UTF-8 BOM for Windows PowerShell when pwsh is absent",
 });
 it("cleans up an exclusively created partial script on write failure",async()=>{
   const {run}=setup();fake.fileWrite.mockRejectedValueOnce(new Error("disk full"));
-  await expect(run()).rejects.toThrow("disk full");
+  expect(await run()).toMatchObject({status:"not-started",error:"disk full"});
   expect([...fake.files.keys()].filter(file=>file.endsWith(".py"))).toEqual([]);
   expect(fake.fileClose).toHaveBeenCalledTimes(1);expect(devices).toHaveLength(0);
 });
 it("never removes someone else's script after an exclusive create conflict",async()=>{
   const {run}=setup();fake.fileOpen.mockImplementationOnce((file:string)=>fake.files.set(file,Buffer.from("keep")));
-  await expect(run()).rejects.toThrow("Existing file");
+  expect(await run()).toMatchObject({status:"not-started",error:"Existing file"});
   expect([...fake.files.values()].map(value=>value.toString())).toEqual(["keep"]);
   expect(fake.remove).not.toHaveBeenCalled();expect(devices).toHaveLength(0);
 });
@@ -283,7 +286,7 @@ it("drains a pending script before closeAll resolves",async()=>{
   const start=run();await vi.waitFor(()=>expect(resume).toBeTypeOf("function"));
   let done=false;const closing=terminals.closeAll().then(()=>{done=true;});
   await new Promise(resolve=>setImmediate(resolve));const early=done;
-  resume();await expect(start).rejects.toThrow(/closing/);await closing;
+  resume();expect(await start).toMatchObject({status:"not-started",error:expect.stringMatching(/closing/)});await closing;
   expect(early).toBe(false);expect(done).toBe(true);expect(devices).toHaveLength(0);
   expect([...fake.files.keys()].some(file=>file.endsWith(".py"))).toBe(false);
 });
@@ -308,7 +311,7 @@ it.runIf(windows)("rejects a Windows root relative to the current drive",async()
 });
 it.each(["bash","sh","powershell","cmd","python","javascript"])("passes a whole %s script via a generated path, preserves input and reports exit",async language=>{
   const {run,route,emit}=setup();const code="first '中文' \"\\path with spaces\"\r\n\r\nsecond line\r\n";
-  if(language==="cmd" && !windows){await expect(run(request({language,code}))).rejects.toThrow(/cmd/i);return;}
+  if(language==="cmd" && !windows){expect(await run(request({language,code}))).toMatchObject({status:"not-started",error:expect.stringMatching(/cmd/i)});return;}
   const result=await run(request({language,code}));
   const [exe,args,options]=fake.spawn.mock.calls[0];
   expect(path.isAbsolute(exe)).toBe(true);expect(options.cwd).toBe(projectRoot);
@@ -425,4 +428,26 @@ it("ignores only the native exit race when fitting a finished command",async()=>
   devices[0].resize.mockImplementationOnce(()=>{throw new Error("invalid dimensions");});
   await expect(route("terminal-resize",target)).rejects.toThrow("invalid dimensions");
   devices[0].exit(0);
+});
+
+it.skipIf(process.platform !== "win32")("accepts the same native drive path but refuses a different prefixed directory", async () => {
+  const {run,bridge}=setup();
+  const prefixed=path.toNamespacedPath(projectRoot);
+  expect(prefixed).not.toBe(projectRoot);
+  bridge.request.mockResolvedValueOnce({type:"session",session:{id:sessionId,metadata:{workspace_path:prefixed,assistant_id:undefined}},sessions:[]});
+  await expect(run()).resolves.toMatchObject({terminal:{projectRoot,sessionId}});
+  bridge.request.mockResolvedValueOnce({type:"session",session:{id:sessionId,metadata:{workspace_path:prefixed+"-other",assistant_id:undefined}},sessions:[]});
+  await expect(run()).rejects.toThrow(/owner/i);
+  expect(devices).toHaveLength(1);
+});
+
+it("reports a definite pre-spawn failure and permits a later explicit retry of that request",async()=>{
+  const {run}=setup();const req=request();
+  fake.path.mockImplementation(async (value:string)=>{if(/python/i.test(path.basename(value)))throw Object.assign(new Error("missing"),{code:"ENOENT"});return path.resolve(value);});
+  const failure=await run(req);
+  expect(failure).toMatchObject({...ordinary,requestId:req.requestId,language:"python",status:"not-started",error:expect.stringMatching(/python/i)});
+  expect(failure).not.toHaveProperty("terminal");expect(fake.spawn).not.toHaveBeenCalled();
+  fake.path.mockImplementation(async (value:string)=>path.resolve(value));
+  expect(await run(req)).toMatchObject({requestId:req.requestId,status:"submitted"});
+  expect(devices).toHaveLength(1);
 });

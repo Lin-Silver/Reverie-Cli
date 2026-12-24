@@ -91,6 +91,40 @@ impl Authorizations {
         }
         Ok(store)
     }
+    /// Review does not allocate a directory, writer lock or approval database.
+    pub(crate) fn review_for_execution(
+        data: Option<&Path>,
+        project: &Path,
+        execution_root: &Path,
+    ) -> Result<Self> {
+        let project = crate::config::canonical_project(project)?;
+        let execution_root = crate::config::canonical_project(execution_root)?;
+        let mut database_path = PathBuf::new();
+        if let Some(data) = data {
+            let base = data.canonicalize()?;
+            let expected = base.join("lsp").join("approvals.sqlite3");
+            match expected.canonicalize() {
+                Ok(actual) if actual == expected && actual.is_file() => database_path = actual,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    return Err(
+                        "LSP approvals must remain in the original project data directory.".into(),
+                    );
+                }
+            }
+        }
+        let store = Self {
+            database_path,
+            project,
+            execution_root,
+        };
+        if !store.database_path.as_os_str().is_empty() {
+            store.verify(&store.read()?)?;
+        }
+        Ok(store)
+    }
+
     fn read(&self) -> Result<Connection> {
         let connection =
             Connection::open_with_flags(&self.database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -148,23 +182,29 @@ impl Authorizations {
     }
     pub fn inspect(&self, config: &ServerConfig) -> Result<Value> {
         let mut identity = self.identity(config)?;
-        let mut connection = self.read()?;
-        self.verify(&connection)?;
-        let tx = connection.transaction()?;
-        let revision: u64 = tx
-            .query_row(
-                "SELECT value FROM lsp_meta WHERE key='revision'",
-                [],
-                |row| row.get::<_, String>(0),
-            )?
-            .parse()?;
-        let grant: Option<(String, bool, bool)> = tx
-            .query_row(
-                "SELECT identity_sha256,trusted,enabled FROM lsp_grants WHERE id=?1",
-                [config.id()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+        let (revision, grant): (u64, Option<(String, bool, bool)>) =
+            if self.database_path.as_os_str().is_empty() {
+                (0, None)
+            } else {
+                let mut connection = self.read()?;
+                self.verify(&connection)?;
+                let tx = connection.transaction()?;
+                let revision = tx
+                    .query_row(
+                        "SELECT value FROM lsp_meta WHERE key='revision'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .parse()?;
+                let grant = tx
+                    .query_row(
+                        "SELECT identity_sha256,trusted,enabled FROM lsp_grants WHERE id=?1",
+                        [config.id()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                (revision, grant)
+            };
         let matched = grant
             .as_ref()
             .is_some_and(|grant| grant.0 == identity["identity_sha256"]);
@@ -190,19 +230,49 @@ impl Authorizations {
         });
         Ok(identity)
     }
-    pub fn apply(&self, mut config: ServerConfig) -> Result<ServerConfig> {
-        let identity = self.inspect(&config)?;
-        config.trusted = identity["trusted"].as_bool().unwrap_or(false);
-        config.enabled = identity["enabled"].as_bool().unwrap_or(false);
+    pub fn apply(&self, config: ServerConfig) -> Result<ServerConfig> {
+        self.inspect_and_apply(config)
+            .map(|(_, effective)| effective)
+    }
+
+    /// Build the review and effective configuration from the same fresh inspection.
+    /// No decision is cached; the runtime must still verify immediately before use.
+    pub(crate) fn inspect_and_apply(
+        &self,
+        mut config: ServerConfig,
+    ) -> Result<(Value, ServerConfig)> {
+        let review = self.inspect(&config)?;
+        config.trusted = review["trusted"].as_bool().unwrap_or(false);
+        config.enabled = review["enabled"].as_bool().unwrap_or(false);
         if config.trusted {
-            config.source_version = identity["identity_sha256"].as_str().unwrap().into();
+            config.source_version = review["identity_sha256"].as_str().unwrap().into();
         }
-        Ok(config)
+        Ok((review, config))
+    }
+
+    /// One fresh review per invocation. Startup and request delivery each invoke this
+    /// independently, so neither can reuse a previous approval or file digest.
+    pub(crate) fn verify_current(
+        &self,
+        current: ServerConfig,
+        effective: &ServerConfig,
+    ) -> Result<()> {
+        let (review, current) = self.inspect_and_apply(current)?;
+        if current.fingerprint()? != effective.fingerprint()? {
+            return Err(
+                "Language-server configuration or authorization changed; refresh before use."
+                    .into(),
+            );
+        }
+        Self::require_effective(effective, &review)
     }
 
     /// Recheck the granted identity before a query or process launch; this never grants trust.
     pub fn verify_effective(&self, config: &ServerConfig) -> Result<()> {
-        let current = self.inspect(config)?;
+        Self::require_effective(config, &self.inspect(config)?)
+    }
+
+    fn require_effective(config: &ServerConfig, current: &Value) -> Result<()> {
         if !config.trusted
             || !config.enabled
             || current["trusted"] != true
@@ -224,8 +294,26 @@ impl Authorizations {
         value: bool,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
-        self.change(config, identity, revision, Some(value), None, cancelled)
+        self.commit_change(config, identity, revision, Some(value), None, cancelled)?;
+        self.inspect(config)
     }
+
+    /// Revoke against an already verified store without allocating it or generating
+    /// a second review for callers that immediately build their own fresh status.
+    pub(crate) fn revoke_existing_trust(
+        &self,
+        config: &ServerConfig,
+        identity: &str,
+        revision: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        if self.database_path.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        self.commit_change(config, identity, revision, Some(false), None, cancelled)?;
+        Ok(true)
+    }
+
     pub fn set_enabled(
         &self,
         config: &ServerConfig,
@@ -234,9 +322,10 @@ impl Authorizations {
         value: bool,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
-        self.change(config, identity, revision, None, Some(value), cancelled)
+        self.commit_change(config, identity, revision, None, Some(value), cancelled)?;
+        self.inspect(config)
     }
-    fn change(
+    fn commit_change(
         &self,
         config: &ServerConfig,
         expected_identity: &str,
@@ -244,7 +333,7 @@ impl Authorizations {
         trust: Option<bool>,
         enable: Option<bool>,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<Value> {
+    ) -> Result<()> {
         let check = || -> Result<()> {
             if cancelled() {
                 Err("LSP authorization cancelled before commit.".into())
@@ -323,7 +412,7 @@ impl Authorizations {
         )?;
         check()?;
         tx.commit()?;
-        self.inspect(config)
+        Ok(())
     }
 }
 
@@ -363,6 +452,26 @@ fn review_arguments(config: &ServerConfig) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+static HASH_OBSERVATIONS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(super) fn observe_file_hashes(path: &Path) {
+    assert!(
+        HASH_OBSERVATIONS
+            .lock()
+            .unwrap()
+            .insert(path.into(), 0)
+            .is_none()
+    );
+}
+
+#[cfg(test)]
+pub(super) fn take_file_hashes(path: &Path) -> usize {
+    HASH_OBSERVATIONS.lock().unwrap().remove(path).unwrap()
+}
+
 fn file_hash(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     let mut file = fs::File::open(path)?;
@@ -373,6 +482,10 @@ fn file_hash(path: &Path) -> Result<String> {
             break;
         }
         hash.update(&buffer[..length]);
+    }
+    #[cfg(test)]
+    if let Some(count) = HASH_OBSERVATIONS.lock().unwrap().get_mut(path) {
+        *count += 1;
     }
     Ok(hash
         .finalize()

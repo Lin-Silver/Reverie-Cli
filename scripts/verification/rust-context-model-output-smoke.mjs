@@ -16,7 +16,13 @@ for (const directory of [project,path.join(app,'.reverie')]) fs.mkdirSync(direct
 const body = '/// 持久化😀证据\npub fn persist() {\n    let marker = "actual source";\n}\n';
 fs.writeFileSync(path.join(project,'journal.rs'),body);
 const sha = bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
-const fileSha = sha(Buffer.from(body));
+const chineseBody = '海棠温室收货手册。\n雨水账本记录实际回执。\n';
+fs.writeFileSync(path.join(project,'journal.txt'),chineseBody);
+fs.writeFileSync(path.join(project,'distractor.txt'),'海棠温室访客日志。\n');
+const fixtures = [
+  { label:'exact file', body, query:{query_type:'file',query:'journal.rs'} },
+  { label:'unspaced Han', body:chineseBody, query:{query_type:'task',query:'海棠温室收货雨水账本'} },
+].map(fixture=>({...fixture,fileSha:sha(Buffer.from(fixture.body))}));
 const requests = [], checks = [], raw = [], exits = [];
 let bridge, stage, providerFailure, data;
 const server = http.createServer(async(request,response)=>{
@@ -26,8 +32,8 @@ const server = http.createServer(async(request,response)=>{
     let message;
     if(value.messages.at(-1).role==='tool') {
       const actual=value.messages.at(-1).content;
-      assert(actual.includes(body.trimEnd()),'Actual Provider tool content does not contain contiguous source lines');
-      assert(actual.includes(fileSha),'Actual Provider tool content lacks the file identity');
+      assert(actual.includes(stage.body.trimEnd()),'Actual Provider tool content does not contain contiguous source lines');
+      assert(actual.includes(stage.fileSha),'Actual Provider tool content lacks the file identity');
       assert(actual.includes('[REVERIE CONTEXT ENGINE]'));
       assert(Math.floor(Array.from(actual).length/4)<=512,'Actual complete model text exceeds its tool budget');
       stage.content=actual;
@@ -35,7 +41,7 @@ const server = http.createServer(async(request,response)=>{
     } else {
       assert(value.tools.some(tool=>tool.function.name==='codebase-retrieval'));
       message={role:'assistant',content:null,tool_calls:[{id:'context-raw',type:'function',function:{name:stage.alias,
-        arguments:JSON.stringify({query_type:'file',query:'journal.rs',max_tokens:512,include_body:true})}}]};
+        arguments:JSON.stringify({...stage.query,max_tokens:512,include_body:true})}}]};
     }
     response.writeHead(200,{'content-type':'application/json'});
     response.end(JSON.stringify({choices:[{message,finish_reason:message.tool_calls?'tool_calls':'stop'}]}));
@@ -51,9 +57,9 @@ try {
   const initialized=await bridge.request('initialize',{projectRoot:project});
   assert.equal(initialized.type,'state');data=initialized.state.workspace.project_data_dir;
   assert.equal((await bridge.request('indexWorkspace')).type,'workspace.indexed');
-  for(const alias of ['codebase-retrieval','codebase_retrieval']) {
+  for(const fixture of fixtures) for(const alias of ['codebase-retrieval','codebase_retrieval']) {
     const session=await bridge.request('createSession',{name:'Actual Context model projection'});
-    stage={alias};
+    stage={...fixture,alias};
     const reply=await bridge.request('runPrompt',{sessionId:session.session.id,runId:crypto.randomUUID(),prompt:'Inspect the journal source.',stream:false},60000);
     assert.ifError(providerFailure);assert.equal(reply.type,'prompt.result');assert.equal(reply.result.success,true);
     const db=new DatabaseSync(path.toNamespacedPath(path.join(data,'conversations.sqlite3')),{readOnly:true});
@@ -62,7 +68,7 @@ try {
       const message=messages.findLast(message=>message.role==='tool');
       assert(message,'Durable original tool result is missing');
       const result=JSON.parse(message.content), legacy=JSON.parse(result.output), projected=result.data.model_context;
-      assert.equal(result.success,true);assert(legacy.evidence.some(item=>item.content_hash===fileSha));
+      assert.equal(result.success,true);assert(legacy.evidence.some(item=>item.content_hash===stage.fileSha));
       assert.equal(projected.content,stage.content,'Provider must consume the exact product renderer string');
       assert.equal(projected.characters,Array.from(stage.content).length);
       assert.equal(projected.estimated_tokens,Math.floor(projected.characters/4));
@@ -73,7 +79,7 @@ try {
       }
       assert(projected.fragments.length);raw.push({session:session.session.id,message,projected});
     } finally {db.close();}
-    checks.push(`${alias}: actual Provider raw evidence, complete budget, durable JSON compatibility and fragment byte/digest readback`);
+    checks.push(`${alias}: actual Provider raw evidence, complete budget, durable JSON compatibility and fragment byte/digest readback (${stage.label})`);
   }
   await bridge.request('shutdown');exits.push(await bridge.closed);assert.equal(exits[0].code,0);
   fs.writeFileSync(path.join(root,'report.json'),JSON.stringify({passed:true,checks,executable,executable_sha256:sha(fs.readFileSync(executable)),

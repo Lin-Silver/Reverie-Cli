@@ -1,5 +1,6 @@
-use crate::{Kernel, Result, string};
+use crate::{Kernel, Result, config, modes, project_storage, session::SessionStore, string};
 use serde_json::{Value, json};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
@@ -7,6 +8,78 @@ use tokio_util::sync::CancellationToken;
 mod view_tests;
 
 impl Kernel {
+    pub(crate) fn handle_session_export(&self, payload: &Value) -> Result<(&'static str, Value)> {
+        let id = string(payload, "sessionId")?;
+        let assistant = match payload.get("assistantId") {
+            None | Some(Value::Null) => false,
+            Some(value) if value == "aio" => true,
+            _ => return Err("Unknown assistant scope.".into()),
+        };
+        let project = match payload.get("projectRoot") {
+            None | Some(Value::Null) => self.project_root.clone(),
+            Some(Value::String(root)) if !root.is_empty() => {
+                config::canonical_project(Path::new(root))?
+            }
+            _ => return Err("Invalid export project.".into()),
+        };
+        let (base, scope) = if assistant {
+            let base = modes::aio::read_only_data_directory(&self.app_root)?;
+            SessionStore::check_closed_export_schema(&base.join("conversations.sqlite3"))?;
+            (base, json!({"assistant_id":"aio"}))
+        } else {
+            let parent = self.app_root.join(".reverie/projects");
+            let base = project_storage::find_existing_exact(&parent, &project)?
+                .ok_or("Conversation not found in the requested project.")?;
+            (base, config::workspace_metadata(&project))
+        };
+        let store = SessionStore::open_read_only_scope(&base, scope)?
+            .ok_or("Conversation not found in the requested scope.")?;
+        let transcript = store.export_scoped_transcript(id)?;
+        Ok(("session.exported", render_export(transcript, payload)?))
+    }
+
+    /// Reject an ordinary cross-owner request before it can select or allocate a project.
+    pub(crate) fn preflight_transcript_mutation(
+        &self,
+        action: &str,
+        payload: &Value,
+    ) -> Result<()> {
+        if !matches!(action, "forkSession" | "rewindSession") || payload["assistantId"] == "aio" {
+            return Ok(());
+        }
+        if !payload["assistantId"].is_null() {
+            return Err("Unknown assistant scope.".into());
+        }
+        let id = string(payload, "sessionId")?;
+        let revision = payload["revision"]
+            .as_i64()
+            .ok_or("Conversation revision is required.")?;
+        if (action == "rewindSession" || !payload["messageCount"].is_null())
+            && payload["messageCount"].as_i64().is_none()
+        {
+            return Err("messageCount must be an integer.".into());
+        }
+        if action == "rewindSession" && payload["confirmed"] != true {
+            return Err("Rewinding a conversation requires explicit confirmation.".into());
+        }
+        let project = match payload.get("projectRoot") {
+            None | Some(Value::Null) => self.project_root.clone(),
+            Some(Value::String(root)) if !root.is_empty() => {
+                config::canonical_project(Path::new(root))?
+            }
+            _ => return Err("Invalid transcript project.".into()),
+        };
+        let base = project_storage::find_existing_exact(
+            &self.app_root.join(".reverie/projects"),
+            &project,
+        )?
+        .ok_or("Conversation not found in the requested project.")?;
+        let store =
+            SessionStore::open_read_only_scope(&base, config::workspace_metadata(&project))?
+                .ok_or("Conversation not found in the requested project.")?;
+        store.preflight_ordinary_transcript(id, revision)
+    }
+
     pub(super) fn handle_transcript(
         &mut self,
         action: &str,
@@ -25,10 +98,6 @@ impl Kernel {
             return Err("Session operation cancelled before changing the transcript.".into());
         }
         let id = string(payload, "sessionId")?;
-        if action == "exportSession" {
-            let transcript = self.session_store()?.export_transcript(id)?;
-            return Ok(("session.exported", render_export(transcript, payload)?));
-        }
         let revision = payload["revision"]
             .as_i64()
             .ok_or("Conversation revision is required.")?;
@@ -190,6 +259,15 @@ fn render_export(mut transcript: Value, payload: &Value) -> Result<Value> {
             };
             let text = match message["content"].as_str() {
                 Some(text) => text.to_owned(),
+                // A structured value is literal JSON, not assistant Markdown. JSON
+                // string newlines are escaped, so even embedded tilde/backtick
+                // sequences cannot become a standalone closing fence.
+                None if message["content"].is_array() || message["content"].is_object() => {
+                    format!(
+                        "~~~json\n{}\n~~~",
+                        serde_json::to_string_pretty(&message["content"])?
+                    )
+                }
                 None => serde_json::to_string_pretty(&message["content"])?,
             };
             content.push_str(&format!("## {role}\n\n{text}\n\n"));
@@ -264,6 +342,67 @@ mod tests {
         assert!(render_export(transcript(), &json!({"filename":".."})).is_err());
     }
 
+    #[test]
+    fn markdown_fences_existing_structured_content_as_json() {
+        for value in [
+            json!([{"type":"text","text":"中文😀\n**bold**\n[example](https://example.invalid)\n```\n~~~"}]),
+            json!({"title":"two spaces  stay", "nested":{"markdown":"````` and ~~~~~\n## Heading"}}),
+            json!([]),
+            json!({}),
+        ] {
+            let transcript = json!({"id":"ordinary","name":"Fixture","message_count":2,"revision":4,
+                "messages":[{"role":"assistant","content":value.clone()},{"role":"user","content":"ordinary follow-up"}],
+                "transcript_records":[{"payload":"preserve original"}]});
+            let output = render_export(transcript.clone(), &json!({})).unwrap();
+            let text = output["content"].as_str().unwrap();
+            let expected = format!(
+                "## Reverie\n\n~~~json\n{}\n~~~\n\n## User\n\nordinary follow-up\n\n",
+                serde_json::to_string_pretty(&value).unwrap()
+            );
+            assert!(
+                text.contains(&expected),
+                "structured content is not one literal JSON block"
+            );
+            let body = text
+                .split_once("~~~json\n")
+                .unwrap()
+                .1
+                .split_once("\n~~~\n")
+                .unwrap()
+                .0;
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), value);
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("~~~"))
+            );
+            assert!(text.contains("preserve original"));
+            assert_eq!(output["message_count"], 2);
+            assert_eq!(output["revision"], 4);
+            assert_eq!(output["companions"], json!([]));
+            let json_output = render_export(transcript.clone(), &json!({"format":"json"})).unwrap();
+            // The existing ordinary JSON renderer materializes a null assistant
+            // record field when missing. Preserve that wire shape, not a new one.
+            let mut expected_json = transcript;
+            expected_json["assistant_records"] = Value::Null;
+            assert_eq!(
+                serde_json::from_str::<Value>(json_output["content"].as_str().unwrap()).unwrap(),
+                expected_json
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_keeps_ordinary_strings_and_scalar_content_in_the_original_format() {
+        let transcript = json!({"id":"ordinary","name":"Fixture","message_count":5,"revision":4,
+            "messages":[{"role":"user","content":"# Markdown\n\n```text\n  exact  \n```"},{"role":"assistant","content":null},
+            {"role":"user","content":false},{"role":"assistant","content":0},{"role":"user","content":""}]});
+        let output = render_export(transcript, &json!({})).unwrap();
+        let text = output["content"].as_str().unwrap();
+        assert!(text.starts_with("# Fixture\n\n## User\n\n# Markdown\n\n```text\n  exact  \n```\n\n## Reverie\n\nnull\n\n## User\n\nfalse\n\n## Reverie\n\n0\n\n## User\n\n\n\n## Configuration and task history"));
+        assert!(!text.contains("~~~json"));
+    }
+
     fn dispatch(kernel: &mut Kernel, action: &str, payload: Value) -> Value {
         serde_json::to_value(kernel.dispatch(reverie_protocol::Request {
             id: json!(action),
@@ -271,6 +410,285 @@ mod tests {
             payload,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn exporting_another_project_keeps_the_active_workspace_and_session() {
+        let app = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::with_app_root(a.path().into(), app.path().into()).unwrap();
+        let a_session = dispatch(&mut kernel, "createSession", json!({"name":"A session"}));
+        let a_id = a_session["session"]["id"].as_str().unwrap();
+        assert_eq!(kernel.view_session.as_deref(), Some(a_id));
+        let mut source = Kernel::with_app_root(b.path().into(), app.path().into()).unwrap();
+        let b_session = dispatch(&mut source, "createSession", json!({"name":"B session"}));
+        let b_id = b_session["session"]["id"].as_str().unwrap();
+        let message = json!({"role":"user","content":"B only:\r\n中文😀"});
+        source
+            .session_store()
+            .unwrap()
+            .append(b_id, "b-message", std::slice::from_ref(&message))
+            .unwrap();
+        drop(source);
+
+        let exported = dispatch(
+            &mut kernel,
+            "exportSession",
+            json!({
+                "projectRoot": b.path(),"sessionId":b_id,"format":"json"
+            }),
+        );
+        assert_eq!(exported["type"], "session.exported", "{exported}");
+        let content: Value = serde_json::from_str(exported["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["id"], b_id);
+        assert_eq!(
+            content["metadata"]["workspace_path"],
+            json!(crate::config::canonical_project(b.path()).unwrap())
+        );
+        assert_eq!(content["messages"], json!([message]));
+        assert_eq!(
+            kernel.project_root,
+            crate::config::canonical_project(a.path()).unwrap()
+        );
+        assert_eq!(kernel.view_session.as_deref(), Some(a_id));
+        assert_eq!(
+            kernel
+                .session_store()
+                .unwrap()
+                .selected()
+                .unwrap()
+                .as_deref(),
+            Some(a_id)
+        );
+        assert!(!kernel.assistant_mode);
+    }
+
+    #[test]
+    fn missing_export_does_not_claim_or_select_its_workspace() {
+        let app = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let missing_records = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::with_app_root(a.path().into(), app.path().into()).unwrap();
+        let projects = app.path().join(".reverie/projects");
+        let before = std::fs::read_dir(&projects).unwrap().count();
+        let response = dispatch(
+            &mut kernel,
+            "exportSession",
+            json!({
+                "projectRoot": missing_records.path(), "sessionId":"nonexistent", "format":"json"
+            }),
+        );
+        assert_eq!(response["type"], "error", "{response}");
+        assert_eq!(std::fs::read_dir(&projects).unwrap().count(), before);
+        assert!(!missing_records.path().join(".reverie").exists());
+        assert_eq!(
+            kernel.project_root,
+            crate::config::canonical_project(a.path()).unwrap()
+        );
+        assert!(!app.path().join(".reverie/aio").exists());
+    }
+
+    #[test]
+    fn export_rejects_an_explicit_foreign_conversation_owner() {
+        let app = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::with_app_root(project.path().into(), app.path().into()).unwrap();
+        let created = dispatch(
+            &mut kernel,
+            "createSession",
+            json!({"name":"Not this owner's records"}),
+        );
+        let id = created["session"]["id"].as_str().unwrap();
+        let foreign_owner = crate::config::workspace_metadata(
+            &crate::config::canonical_project(foreign.path()).unwrap(),
+        );
+        kernel
+            .session_store()
+            .unwrap()
+            .db
+            .execute(
+                "UPDATE conversations SET metadata=? WHERE id=?",
+                rusqlite::params![foreign_owner.to_string(), id],
+            )
+            .unwrap();
+        let response = dispatch(
+            &mut kernel,
+            "exportSession",
+            json!({"sessionId":id,"format":"json"}),
+        );
+        assert_eq!(
+            response["type"], "error",
+            "Wrong-owner content must not be exported"
+        );
+        assert!(response.get("content").is_none());
+    }
+
+    #[test]
+    fn explicitly_exporting_shared_aio_preserves_the_active_ordinary_session() {
+        let app = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::with_app_root(a.path().into(), app.path().into()).unwrap();
+        let ordinary = dispatch(
+            &mut kernel,
+            "createSession",
+            json!({"name":"Ordinary selection"}),
+        );
+        let ordinary_id = ordinary["session"]["id"].as_str().unwrap();
+        let mut aio = crate::modes::aio::AioStore::open(app.path()).unwrap();
+        let assistant = aio
+            .sessions
+            .create(Some("Shared assistant"), Default::default())
+            .unwrap();
+        drop(aio);
+        let projects = app.path().join(".reverie/projects");
+        let before = std::fs::read_dir(&projects).unwrap().count();
+        let output = dispatch(
+            &mut kernel,
+            "exportSession",
+            json!({
+                "assistantId":"aio","projectRoot":b.path(),"sessionId":assistant.id,"format":"json"
+            }),
+        );
+        assert_eq!(output["type"], "session.exported", "{output}");
+        let content: Value = serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["metadata"]["assistant_id"], "aio");
+        assert_eq!(content["assistant_records"]["mainline_id"], "aio-mainline");
+        assert_eq!(std::fs::read_dir(projects).unwrap().count(), before);
+        assert_eq!(
+            kernel.project_root,
+            crate::config::canonical_project(a.path()).unwrap()
+        );
+        assert_eq!(kernel.view_session.as_deref(), Some(ordinary_id));
+        assert!(!kernel.assistant_mode);
+    }
+
+    #[test]
+    fn exporting_closed_legacy_history_rejects_before_any_sqlite_sidecar_or_migration() {
+        let app = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut active = Kernel::with_app_root(a.path().into(), app.path().into()).unwrap();
+        let mut source = Kernel::with_app_root(b.path().into(), app.path().into()).unwrap();
+        let session = dispatch(
+            &mut source,
+            "createSession",
+            json!({"name":"Legacy fixture"}),
+        );
+        let id = session["session"]["id"].as_str().unwrap();
+        let store = source.session_store().unwrap();
+        let file = store.database_path.clone();
+        store.db.pragma_update(None, "user_version", 6).unwrap();
+        drop(source);
+
+        let inventory = || {
+            let mut entries = std::fs::read_dir(file.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let before = inventory();
+        assert!(!file.with_extension("sqlite3-wal").exists());
+        assert!(!file.with_extension("sqlite3-shm").exists());
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(&bytes[60..64], &6u32.to_be_bytes());
+        let output = dispatch(
+            &mut active,
+            "exportSession",
+            json!({"projectRoot":b.path(),"sessionId":id,"format":"json"}),
+        );
+        assert_eq!(output["type"], "error", "{output}");
+        assert!(
+            output["error"]
+                .as_str()
+                .unwrap()
+                .contains("history normally")
+        );
+        assert_eq!(inventory(), before);
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+        assert_eq!(
+            active.project_root,
+            crate::config::canonical_project(a.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn exporting_live_wal_uses_sqlite_schema_and_records_not_stale_main_header() {
+        let app = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut active = Kernel::with_app_root(a.path().into(), app.path().into()).unwrap();
+        let mut source = Kernel::with_app_root(b.path().into(), app.path().into()).unwrap();
+        let session = dispatch(
+            &mut source,
+            "createSession",
+            json!({"name":"Live WAL fixture"}),
+        );
+        let id = session["session"]["id"].as_str().unwrap();
+        let store = source.session_store().unwrap();
+        let file = store.database_path.clone();
+        store
+            .db
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        store.db.pragma_update(None, "user_version", 6).unwrap();
+        store
+            .db
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        store.db.pragma_update(None, "user_version", 7).unwrap();
+        let message = json!({"role":"user","content":"committed only in WAL 中文😀"});
+        store
+            .append(id, "wal-message", std::slice::from_ref(&message))
+            .unwrap();
+
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(&bytes[60..64], &6u32.to_be_bytes());
+        let wal = file.with_extension("sqlite3-wal");
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        assert!(!wal_bytes.is_empty());
+        let output = dispatch(
+            &mut active,
+            "exportSession",
+            json!({"projectRoot":b.path(),"sessionId":id,"format":"json"}),
+        );
+        assert_eq!(output["type"], "session.exported", "{output}");
+        let transcript: Value = serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+        assert_eq!(transcript["messages"], json!([message]));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+    }
+
+    #[test]
+    fn rejected_public_transcript_does_not_allocate_or_change_the_active_project() {
+        let app = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let unused = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::with_app_root(a.path().into(), app.path().into()).unwrap();
+        let selected = dispatch(
+            &mut kernel,
+            "createSession",
+            json!({"name":"Preserve selection"}),
+        );
+        let id = selected["session"]["id"].as_str().unwrap();
+        let before = kernel.project_root.clone();
+        let projects = app.path().join(".reverie/projects");
+        let count = std::fs::read_dir(&projects).unwrap().count();
+        let output = dispatch(
+            &mut kernel,
+            "forkSession",
+            json!({
+                "projectRoot":unused.path(), "sessionId":id, "revision":selected["session"]["revision"]
+            }),
+        );
+        assert_eq!(output["type"], "error", "{output}");
+        assert_eq!(kernel.project_root, before);
+        assert_eq!(kernel.view_session.as_deref(), Some(id));
+        assert_eq!(std::fs::read_dir(projects).unwrap().count(), count);
     }
 
     #[test]

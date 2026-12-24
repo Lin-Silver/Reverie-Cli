@@ -2,6 +2,40 @@ use crate::{ContextEngine, Evidence, Result, catalog, inference::LocalModels, in
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+#[test]
+fn semantic_activation_does_not_overtake_a_structural_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let db = dir.path().join("context.sqlite3");
+    let mut engine = ContextEngine::open(&root, &db).unwrap();
+    engine.index(true).unwrap();
+    let models = crate::inference::test_models();
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE state SET revision=revision+1")
+        .unwrap();
+    let start = std::time::Instant::now();
+    let result = engine.index_semantic(
+        &models,
+        &|| start.elapsed() > std::time::Duration::from_millis(300),
+        &|_, _| {},
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert!(
+        engine
+            .semantic_status()
+            .unwrap()
+            .is_none_or(|s| s.generation == 0)
+    );
+    engine
+        .index_semantic(&models, &|| false, &|_, _| {})
+        .unwrap();
+    assert_eq!(engine.semantic_status().unwrap().unwrap().generation, 1);
+}
+
 impl ContextEngine {
     pub fn semantic_status(&self) -> Result<Option<semantic::IndexState>> {
         semantic::status(&self.semantic_path, &self.root)
@@ -20,9 +54,7 @@ impl ContextEngine {
         let started = std::time::Instant::now();
         let database = self.catalog.connection().unchecked_transaction()?;
         let state = catalog::state(&database)?;
-        if state.revision == 0 {
-            return Err("Build the structural index before semantic indexing.".into());
-        }
+        state.require_structure()?;
         let mut statement=database.prepare("SELECT path,body,content_hash,rowid FROM files WHERE indexed=1 AND body IS NOT NULL ORDER BY path")?;
         let mut rows = statement.query([])?;
         let mut evidence = Vec::new();
@@ -63,21 +95,32 @@ impl ContextEngine {
                 });
             }
         }
+        drop(rows);
+        drop(statement);
+        database.commit()?;
         let mut store =
             semantic::Store::open_with_cancel(&self.semantic_path, &self.root, cancelled)?;
-        let index = store.update(state.revision, &evidence, models, cancelled, progress, &|| {
-            let latest = catalog::open_readonly(&self.database_path)?;
-            if catalog::state(&latest)?.revision != state.revision {
-                return Err("Structural index changed during semantic indexing; retry before activating a generation.".into());
-            }
-            for (path, hash) in &sources {
-                if cancelled() {
-                    return Err("Semantic indexing cancelled before activation.".into());
+        let index = store.update(
+            state.revision,
+            &evidence,
+            models,
+            cancelled,
+            progress,
+            &|| {
+                // Keep structural writers out between the final revision check and
+                // the semantic commit. Never hold this lock during inference.
+                let guard = catalog::begin_immediate(self.catalog.connection(), cancelled)?;
+                let current = catalog::ensure_revision(&guard, state.revision)?;
+                current.require_structure()?;
+                for (path, hash) in &sources {
+                    if cancelled() {
+                        return Err("Semantic indexing cancelled before activation.".into());
+                    }
+                    inspect::verify_file(&self.root, path, hash)?;
                 }
-                inspect::verify_file(&self.root, path, hash)?;
-            }
-            Ok(())
-        })?;
+                Ok(guard)
+            },
+        )?;
         Ok(
             json!({"backend":"rust","index":index,"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"models":models.status()?}),
         )
@@ -94,9 +137,25 @@ impl ContextEngine {
         if cancelled() {
             return Err("Hybrid retrieval cancelled.".into());
         }
-        if input.trim().is_empty() {
+        let database = self.catalog.connection().unchecked_transaction()?;
+        self.hybrid_snapshot(&database, models, input, limit, estimated_tokens, cancelled)
+    }
+
+    pub(super) fn hybrid_snapshot(
+        &self,
+        database: &rusqlite::Connection,
+        models: &LocalModels,
+        input: &str,
+        limit: usize,
+        estimated_tokens: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<Evidence>> {
+        if input.trim().is_empty() || estimated_tokens == 0 {
             return Ok(Vec::new());
         }
+        let state = catalog::state(database)?;
+        state.require_structure()?;
+        let revision = state.revision;
         let limit = limit.clamp(1, 200);
         let candidates = limit.max(16);
         let vector = models.embed(&[input.to_owned()], true, cancelled)?;
@@ -108,12 +167,19 @@ impl ContextEngine {
             cancelled,
             &self.neighbors,
         )?;
-        let database = self.catalog.connection().unchecked_transaction()?;
-        let revision = catalog::state(&database)?.revision;
-        let lexical =
-            self.query_snapshot(&database, input, (candidates * 4).min(200), usize::MAX)?;
+        let lexical = self.query_snapshot_with_cancel(
+            database,
+            input,
+            (candidates * 4).min(200),
+            usize::MAX,
+            false,
+            cancelled,
+        )?;
         let mut current = Vec::new();
         for mut hit in semantic {
+            if cancelled() {
+                return Err("Hybrid retrieval cancelled.".into());
+            }
             use rusqlite::OptionalExtension;
             let hash: Option<String> = database
                 .query_row(
@@ -144,9 +210,15 @@ impl ContextEngine {
             })
             .collect::<Vec<_>>();
         let reranked = models.rerank(input, &documents, cancelled)?;
+        if cancelled() {
+            return Err("Hybrid retrieval cancelled.".into());
+        }
         let mut remaining = estimated_tokens;
         let mut results = Vec::new();
         for (index, score) in reranked {
+            if cancelled() {
+                return Err("Hybrid retrieval cancelled.".into());
+            }
             let mut hit = fused[index].clone();
             let cost = hit.content.chars().count() / 4;
             if cost > remaining {
@@ -165,6 +237,9 @@ impl ContextEngine {
                 return Err("Hybrid retrieval cancelled before delivering evidence.".into());
             }
             inspect::verify_file(&self.root, &hit.file_path, &hit.content_hash)?;
+        }
+        if cancelled() {
+            return Err("Hybrid retrieval cancelled before delivering evidence.".into());
         }
         Ok(results)
     }

@@ -127,11 +127,15 @@ fn child_policy_intersects_trusted_parent_and_rejects_nested_or_escalated_scope(
     parent.write_scope.clear();
     assert!(ChildPolicy::derive(&parent, &task).is_err());
     task.write_scope.clear();
-    parent.read_scope = vec![parent.execution_root.join("src")];
+    parent.read_scope = vec![policy.execution_root.join("src")];
     task.read_scope = vec!["tests".into()];
     assert!(ChildPolicy::derive(&parent, &task).is_err());
     task.read_scope = vec!["src/a.rs".into()];
-    assert!(ChildPolicy::derive(&parent, &task).is_ok());
+    let narrowed = ChildPolicy::derive(&parent, &task).unwrap();
+    assert_eq!(
+        narrowed.read_scope,
+        vec![policy.execution_root.join("src/a.rs")]
+    );
     task.read_scope = vec!["src/../outside".into()];
     assert!(ChildPolicy::derive(&parent, &task).is_err());
     parent.is_subagent = true;

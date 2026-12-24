@@ -4,6 +4,7 @@ import {
   CUSTOM_SOURCE_ID,
   activeSourceId,
   applyModelSelection,
+  applyProviderCatalogRefresh,
   coreSourceId,
   customProviderIdOf,
   customSourceId,
@@ -252,5 +253,48 @@ describe("modelReasoningForPicker", () => {
     expect(modelReasoningForPicker(active, selected)).toEqual(selected.reasoning);
     const explicit = { ...selected.reasoning, value: "low" };
     expect(modelReasoningForPicker({ ...active, selected_reasoning: explicit }, selected)).toEqual(explicit);
+  });
+});
+
+
+describe("applyProviderCatalogRefresh", () => {
+  it("updates the matching source object without replacing the selected route or any other bucket", () => {
+    const currentNvidia=source("nvidia", { active: true, selected_model_id: "shared", config: {
+      values: { api_url: "http://127.0.0.1:1/new" }, configured_secrets: { api_key: false },
+    }, models: [providerModel("shared")] });
+    const currentOther=source("modelscope",{models:[providerModel("shared")],catalog_error:"Keep the other result"});
+    const current = {
+      models: { active_source:"nvidia", active_model:{id:"shared"}, sources:[currentNvidia,currentOther] },
+      workspace: {project_root:"C:/owned-current"}, settings:{},
+    } as DesktopState;
+    const response = {
+      ...current.models, active_source:"modelscope", active_model:null,
+      sources:[
+        source("nvidia", { selected_model_id:"stale selection", catalog_live:true, config:{
+          values:{api_url:"http://127.0.0.1:1/old"},configured_secrets:{api_key:true},
+        }, models:[{...providerModel("shared"),tool_calling_declaration:{source:"provider_catalog",supported:true}}] }),
+        source("modelscope", {models: [],catalog_error:"Stale failure from another source"}),
+      ],
+    };
+    const result=applyProviderCatalogRefresh(current,currentNvidia,response);
+    const projected=result.models.sources[0];
+    expect(projected.models[0].tool_calling_declaration?.supported).toBe(true);
+    expect(projected.catalog_live).toBe(true);
+    expect(projected.selected_model_id).toBe("shared");
+    expect(projected.config).toBe(currentNvidia.config);
+    expect(result.models.sources[1]).toBe(currentOther);
+    expect(result.models.active_source).toBe("nvidia");
+    expect(result.models.active_model).toBe(current.models.active_model);
+    expect(result.workspace).toBe(current.workspace);
+    expect(result.settings).toBe(current.settings);
+  });
+
+  it("rejects the same ID after that scope has loaded a replacement source object", () => {
+    const old=source("nvidia",{models:[providerModel("shared")]});
+    const loaded=source("nvidia",{models:[providerModel("fresh-config")],catalog_live:false});
+    const current={models:{active_source:"nvidia",active_model:null,sources:[loaded]}} as DesktopState;
+    const stale={...current.models,sources:[{...old,catalog_live:true}]};
+    expect(applyProviderCatalogRefresh(current,old,stale)).toBe(current);
+    expect(applyProviderCatalogRefresh(current,loaded,{...stale,sources:[]})).toBe(current);
   });
 });

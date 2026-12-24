@@ -5,7 +5,7 @@ const o=JSON.parse(fs.readFileSync(process.argv[2])),ipc=[],checks=[],locks=[];
 const sha=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const save=(name,value)=>fs.writeFileSync(path.join(o.root,name),JSON.stringify(value,null,2)+'\n');
 let win,holder,holdCancelled=false,releaseCancelled;
-app.setName('Reverie c09 Memory consumer verification');app.setPath('userData',path.join(o.runtimeRoot,'user-data'));
+app.setName('Reverie native Memory consumer verification');app.setPath('userData',path.join(o.runtimeRoot,'user-data'));
 process.env.REVERIE_DESKTOP_RUNTIME_ROOT=o.runtimeRoot;process.argv=[process.execPath,o.uiRoot,'--gui','--project',o.projectRoot];
 const handle=ipcMain.handle.bind(ipcMain);
 ipcMain.handle=(channel,handler)=>handle(channel,channel==='core:request'?async(event,action,payload)=>{

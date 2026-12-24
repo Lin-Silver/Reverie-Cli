@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { ViewSegment } from "./types";
+import type { PassiveViewRevocation } from "./view-passive-revocation";
 
 import { VIEW_DISPLAY_MODES, type ViewDisplayMode, type ViewDisplayPreference } from "../electron/view-display-preferences";
 export { VIEW_DISPLAY_MODES, type ViewDisplayMode } from "../electron/view-display-preferences";
@@ -7,6 +8,7 @@ export type ViewContent = { segment: ViewSegment; onFollowUp?: (text: string) =>
 export type ActiveView = { key: string; title: string; mode: Exclude<ViewDisplayMode, "inline"> };
 type Presentation = {
   scope: string;
+  passiveRevocation?: PassiveViewRevocation;
   persisted?: Record<string, ViewDisplayPreference>;
   active: ActiveView | null;
   fullscreenSlot: HTMLDivElement | null;

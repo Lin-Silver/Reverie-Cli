@@ -15,6 +15,192 @@ struct Fixture {
     run: Option<RecoveryRun>,
 }
 
+#[test]
+fn mixed_recovery_result_is_reported_as_partial() {
+    assert_eq!(
+        journal_failure_status("recovery_required", true, true),
+        "partial"
+    );
+    assert_eq!(
+        journal_failure_status("recovery_required", true, false),
+        "recovery_required"
+    );
+    assert_eq!(journal_failure_status("conflict", true, true), "conflict");
+    assert_eq!(
+        journal_failure_status("compensated", true, true),
+        "compensated"
+    );
+}
+
+#[test]
+fn journal_failure_reports_partial_from_mixed_file_observations() {
+    let mut fixture = fixture();
+    fs::write(fixture.root.join("a.txt"), b"original-a").unwrap();
+    fs::write(fixture.root.join("b.txt"), b"original-b").unwrap();
+    let run = fixture.run.as_ref().unwrap();
+    tracked_write(run, "call-a", "a.txt", b"changed-a");
+    tracked_write(run, "call-b", "b.txt", b"changed-b");
+    let store = run.store.clone();
+    let owner = run.owner.clone();
+    drop(fixture.run.take());
+
+    let source = fixture.sessions.context_snapshot(&fixture.id).unwrap();
+    let roots = store.rollback_roots(&owner, &fixture.checkpoint).unwrap();
+    let leases = store.exclusive_leases(&roots).unwrap();
+    let plan = store
+        .plan_rollback(
+            &owner,
+            &fixture.checkpoint,
+            source.source.revision,
+            &source.source.sha256,
+            &leases,
+        )
+        .unwrap();
+    let mut journal = store.prepare_rollback(plan, &leases).unwrap();
+    assert_eq!(journal.plan.items[0].relative_path, Path::new("a.txt"));
+    assert_eq!(journal.plan.items[1].relative_path, Path::new("b.txt"));
+
+    // Model a durable mixed journal: a.txt's restoration receipt was written,
+    // while b.txt remains pending. The files agree with those recorded states.
+    fs::write(fixture.root.join("a.txt"), b"original-a").unwrap();
+    journal.state = "recovery_required".into();
+    journal.plan.items[0].state = "restored".into();
+    let record = serde_json::to_string(&journal).unwrap();
+    let checksum = crate::recovery::digest(record.as_bytes());
+    let database = fixture.app.join(".reverie/recovery/recovery.sqlite3");
+    let connection = Connection::open(database).unwrap();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE rollback_journals SET state=?1,record=?2,sha256=?3 WHERE id=?4",
+                params![journal.state, record, checksum, journal.id],
+            )
+            .unwrap(),
+        1
+    );
+    drop(connection);
+
+    let observer = RecoveryStore::open_read_only(&fixture.app).unwrap();
+    let observation = observer.observe_journal(&owner, &journal.id).unwrap();
+    assert_eq!(observation.items, ["target", "source"]);
+    let result = journal_failure(
+        &observer,
+        &owner,
+        &observation.journal,
+        "tracked files require reconciliation",
+    );
+    assert_eq!(result["success"], false);
+    assert_eq!(result["status"], "partial");
+    assert_eq!(result["restored_files"], json!(["a.txt"]));
+    assert_eq!(result["pending_paths"], json!(["b.txt"]));
+}
+
+#[test]
+fn multi_file_mixed_rollback_reports_partial_and_completes_after_reconciliation() {
+    let mut fixture = fixture();
+    fs::write(fixture.root.join("a.txt"), b"original-a").unwrap();
+    fs::write(fixture.root.join("b.txt"), b"original-b").unwrap();
+    let run = fixture.run.as_ref().unwrap();
+    tracked_write(run, "call-a", "a.txt", b"changed-a");
+    tracked_write(run, "call-b", "b.txt", b"changed-b");
+    let store = run.store.clone();
+    let owner = run.owner.clone();
+    drop(fixture.run.take());
+
+    let source = fixture.sessions.context_snapshot(&fixture.id).unwrap();
+    let roots = store.rollback_roots(&owner, &fixture.checkpoint).unwrap();
+    let leases = store.exclusive_leases(&roots).unwrap();
+    let plan = store
+        .plan_rollback(
+            &owner,
+            &fixture.checkpoint,
+            source.source.revision,
+            &source.source.sha256,
+            &leases,
+        )
+        .unwrap();
+    let journal = store.prepare_rollback(plan, &leases).unwrap();
+    assert_eq!(journal.plan.items.len(), 2);
+    assert_eq!(journal.plan.items[0].relative_path, Path::new("a.txt"));
+    assert_eq!(journal.plan.items[1].relative_path, Path::new("b.txt"));
+
+    // Interrupt a real multi-file apply_files run after a.txt is durably restored
+    // and just before b.txt enters restoring, leaving a true mixed journal.
+    let database = fixture.app.join(".reverie/recovery/recovery.sqlite3");
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER abort_before_second_item_restore BEFORE UPDATE ON rollback_journals
+             WHEN NEW.state='applying' AND json_extract(NEW.record, '$.plan.items[1].state')='restoring'
+             BEGIN SELECT RAISE(ABORT, 'injected mid-rollback interruption before b.txt'); END;",
+        )
+        .unwrap();
+    let interrupted = store.apply_files(&owner, &journal.id, &leases).unwrap_err();
+    assert!(
+        interrupted
+            .to_string()
+            .contains("injected mid-rollback interruption before b.txt")
+    );
+    connection
+        .execute_batch("DROP TRIGGER abort_before_second_item_restore")
+        .unwrap();
+    drop(connection);
+    drop(leases);
+    drop(store);
+
+    assert_eq!(fs::read(fixture.root.join("a.txt")).unwrap(), b"original-a");
+    assert_eq!(fs::read(fixture.root.join("b.txt")).unwrap(), b"changed-b");
+
+    // Introduce an external edit on the still-pending file and run the real rollback coordinator.
+    fs::write(fixture.root.join("b.txt"), b"external-b").unwrap();
+    let partial = recover(&mut fixture, Some(source.source.revision));
+    assert_eq!(partial["success"], false, "{partial}");
+    assert_eq!(partial["status"], "partial", "{partial}");
+    assert_eq!(partial["journal_id"], journal.id);
+    assert_eq!(partial["restored_files"], json!(["a.txt"]));
+    assert_eq!(partial["pending_paths"], json!(["b.txt"]));
+    assert_eq!(fs::read(fixture.root.join("a.txt")).unwrap(), b"original-a");
+    assert_eq!(fs::read(fixture.root.join("b.txt")).unwrap(), b"external-b");
+    assert_eq!(
+        fixture
+            .sessions
+            .context_snapshot(&fixture.id)
+            .unwrap()
+            .source,
+        source.source
+    );
+
+    let observer = RecoveryStore::open_read_only(&fixture.app).unwrap();
+    let observation = observer.observe_journal(&owner, &journal.id).unwrap();
+    assert_eq!(observation.journal.state, "recovery_required");
+    assert_eq!(observation.items, ["target", "conflict"]);
+    drop(observer);
+
+    // Once the external conflict on b.txt is resolved back to its recorded source state,
+    // re-running rollback resumes the same journal and completes both files and the session.
+    fs::write(fixture.root.join("b.txt"), b"changed-b").unwrap();
+    let completed = recover(&mut fixture, Some(source.source.revision));
+    assert_eq!(completed["success"], true, "{completed}");
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert_eq!(completed["journal_id"], journal.id);
+    assert_eq!(completed["restored_files"], json!(["a.txt", "b.txt"]));
+    assert_eq!(fs::read(fixture.root.join("a.txt")).unwrap(), b"original-a");
+    assert_eq!(fs::read(fixture.root.join("b.txt")).unwrap(), b"original-b");
+    assert_eq!(fixture.sessions.history(&fixture.id).unwrap().len(), 2);
+
+    let observer = RecoveryStore::open_read_only(&fixture.app).unwrap();
+    let journals = observer.journals(&owner).unwrap();
+    assert_eq!(journals.len(), 1);
+    assert_eq!(journals[0].state, "committed");
+    assert!(
+        observer
+            .operations(&owner)
+            .unwrap()
+            .iter()
+            .all(|operation| operation.state == "reverted")
+    );
+}
+
 fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let app = directory.path().join("app");

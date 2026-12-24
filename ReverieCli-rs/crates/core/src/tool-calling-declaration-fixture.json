@@ -1,0 +1,205 @@
+{
+  "schema": "tool-calling-declaration contract candidate, not native evidence",
+  "raw": {
+    "data": [
+      {
+        "id": "new-true",
+        "display_name": "new-true",
+        "capabilities": {
+          "tools": true
+        }
+      },
+      {
+        "id": "new-false",
+        "display_name": "new-false",
+        "tool_calling": false
+      },
+      {
+        "id": "new-no-fields",
+        "display_name": "new-no-fields"
+      },
+      {
+        "id": "features-positive",
+        "display_name": "features-positive",
+        "supported_features": [
+          "tool_calling",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "features-empty",
+        "display_name": "features-empty",
+        "supported_features": []
+      },
+      {
+        "id": "features-other",
+        "display_name": "features-other",
+        "supported_features": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "features-other-explicit-true",
+        "display_name": "features-other-explicit-true",
+        "supported_features": [
+          "reasoning"
+        ],
+        "tool_calling": true
+      },
+      {
+        "id": "features-conflict",
+        "display_name": "features-conflict",
+        "supported_features": [
+          "function_calling"
+        ],
+        "capabilities": {
+          "tools": false
+        }
+      },
+      {
+        "id": "bool-conflict",
+        "display_name": "bool-conflict",
+        "capabilities": {
+          "tools": false
+        },
+        "function_calling": true
+      },
+      {
+        "id": "bool-agrees",
+        "display_name": "bool-agrees",
+        "capabilities": {
+          "tools": false
+        },
+        "function_calling": false
+      },
+      {
+        "id": "invalid-bools",
+        "display_name": "invalid-bools",
+        "capabilities": {
+          "tools": "true"
+        },
+        "tools": null
+      },
+      {
+        "id": "direct-wire-lookalike",
+        "display_name": "direct-wire-lookalike",
+        "tool_calling_declaration": {
+          "source": "provider_catalog",
+          "supported": true
+        }
+      },
+      {
+        "id": "builtin-no-claim-true",
+        "display_name": "builtin-no-claim-true"
+      },
+      {
+        "id": "builtin-no-claim-false",
+        "display_name": "builtin-no-claim-false"
+      },
+      {
+        "id": "builtin-confirmed",
+        "display_name": "builtin-confirmed",
+        "capabilities": {
+          "function_calling": true
+        }
+      }
+    ]
+  },
+  "builtin": [
+    {
+      "id": "builtin-no-claim-true",
+      "tool_calling": true
+    },
+    {
+      "id": "builtin-no-claim-false",
+      "tool_calling": false
+    },
+    {
+      "id": "builtin-confirmed",
+      "tool_calling": false
+    }
+  ],
+  "expected": {
+    "new-true": {
+      "tool_calling": true,
+      "tool_calling_declaration": {
+        "source": "provider_catalog",
+        "supported": true
+      }
+    },
+    "new-false": {
+      "tool_calling": false,
+      "tool_calling_declaration": {
+        "source": "provider_catalog",
+        "supported": false
+      }
+    },
+    "new-no-fields": {
+      "tool_calling": true
+    },
+    "features-positive": {
+      "tool_calling": true,
+      "tool_calling_declaration": {
+        "source": "provider_catalog",
+        "supported": true
+      }
+    },
+    "features-empty": {
+      "tool_calling": false
+    },
+    "features-other": {
+      "tool_calling": false
+    },
+    "features-other-explicit-true": {
+      "tool_calling": false,
+      "tool_calling_declaration": {
+        "source": "provider_catalog",
+        "supported": true
+      }
+    },
+    "features-conflict": {
+      "tool_calling": true
+    },
+    "bool-conflict": {
+      "tool_calling": false
+    },
+    "bool-agrees": {
+      "tool_calling": false,
+      "tool_calling_declaration": {
+        "source": "provider_catalog",
+        "supported": false
+      }
+    },
+    "invalid-bools": {
+      "tool_calling": true
+    },
+    "direct-wire-lookalike": {
+      "tool_calling": true
+    },
+    "builtin-no-claim-true": {
+      "tool_calling": true
+    },
+    "builtin-no-claim-false": {
+      "tool_calling": false
+    },
+    "builtin-confirmed": {
+      "tool_calling": true,
+      "tool_calling_declaration": {
+        "source": "provider_catalog",
+        "supported": true
+      }
+    }
+  },
+  "legacyCache": {
+    "id": "old-cache-no-source",
+    "tool_calling": true
+  },
+  "badCache": {
+    "id": "unrecognized-cache",
+    "tool_calling": true,
+    "tool_calling_declaration": {
+      "source": "unrecognized",
+      "supported": true
+    }
+  }
+}

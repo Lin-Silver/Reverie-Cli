@@ -269,6 +269,7 @@ impl MemoryOs {
             proposal_schema(transaction)?;
             let encoded: Option<String> = transaction.query_row("SELECT payload FROM memory_proposals WHERE id=?1",[&id],|row|row.get(0)).optional()?;
             let mut proposal = decode_proposal(&encoded.ok_or("LearningProposal not found; import legacy proposals explicitly before changing them.")?,&self.store.workspace_id)?;
+            if proposal.id != id { return Err("LearningProposal payload does not match the requested id.".into()); }
             if let Some(expected)=expected_proposal
                 && serde_json::to_value(&proposal)?!=*expected {
                 return Err("LearningProposal changed after user review; confirm the current proposal again.".into());
@@ -291,6 +292,12 @@ impl MemoryOs {
             if proposal.status == "applied" {
                 let memory = get_record(transaction,&proposal.applied_memory_id)?
                     .filter(|item|item.status=="active").ok_or("Applied memory was deleted or superseded; feedback cannot recreate it.")?;
+                self.store.verify_item(&memory)?;
+                if memory.id != proposal.applied_memory_id || memory.source != "evolution_feedback"
+                    || memory.metadata.get("learning_proposal_id").and_then(Value::as_str) != Some(&proposal.id)
+                    || !matches!(memory.provenance.as_str(), "validated_feedback" | "user_confirmed_feedback") {
+                    return Err("Applied memory does not identify this learning proposal.".into());
+                }
                 return Ok((json!({"memory":memory,"already_applied":true}),false));
             }
             let force = boolean(arguments,"force",false)?;
@@ -321,10 +328,12 @@ impl MemoryOs {
                 proposal.metadata["user_confirmation"]=proof;
                 events::insert_event(transaction,&event)?;
             }
-            memory = self.store.prepare(memory)?;
-            put(transaction,&memory,next,"learning_proposal_applied")?;
             let event = self.event("learning_proposal_applied",json!({"proposal_id":proposal.id,
                 "memory_id":memory.id,"target":proposal.target}),"memory_os",session)?;
+            memory.evidence.push(json!({"event_id":event.id,"event_type":event.event_type,"timestamp":event.timestamp}));
+            memory.source_event_ids.push(event.id.clone());
+            memory = self.store.prepare(memory)?;
+            put(transaction,&memory,next,"learning_proposal_applied")?;
             events::insert_event(transaction,&event)?;
             proposal.status = "applied".into();
             proposal.applied_memory_id = memory.id.clone();
@@ -407,6 +416,9 @@ fn save_proposal(connection: &Connection, proposal: &LearningProposal) -> Result
 }
 fn decode_proposal(encoded: &str, owner: &str) -> Result<LearningProposal> {
     let proposal: LearningProposal = serde_json::from_str(encoded)?;
+    if proposal.id.trim().is_empty() {
+        return Err("LearningProposal requires a nonempty id.".into());
+    }
     if proposal.metadata["workspace_id"] != owner {
         return Err("LearningProposal has a conflicting or unknown project owner.".into());
     }

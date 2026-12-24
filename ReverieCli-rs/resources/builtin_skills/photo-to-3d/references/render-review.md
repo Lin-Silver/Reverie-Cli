@@ -12,16 +12,13 @@ Create it once, at `.reverie/photo-to-3d/<subject>/`:
 
 ## Capture loop
 
-```
-browser_session_start(url=<harness url>, background=true, minimized=true, activate=false)
-devtools_eval(expression="window.__reviewCamera('front')")
-devtools_screenshot(full_page=true)
-devtools_console()
-```
+Use visible camera buttons wired to `window.__reviewCamera(name)`. Open the approved URL with `browser` action `open`, then `observe` using the tab ID. Use the returned target and button element ID for one `click`. Observe again after the view settles. Save a real capture from the approved test harness or accessible browser screenshot, plus the harness console and shader logs. A screenshot ID alone cannot prove the image. If images or logs are unavailable, leave the pass unlocked. Close a task-owned tab with `close` and a fresh target.
 
-Repeat the eval/screenshot pair per camera. Close the session with `browser_session_close` when the pass is done so stale profiles do not pile up.
+Reject blank, black or uniform renders. Check shader compilation, missing assets and non-finite transforms before retrying.
 
-A blank, black, or single-flat-colour render is a failure, not a subtle mismatch. Check `devtools_console` first: a shader compile error, a missing import, or a NaN transform is the usual cause.
+## Optional GLB reference
+
+Render the supplied reference separately. Lock the camera, viewport, lights, exposure, color space and subject-specific region IDs for both renders. A merged mesh alone cannot establish part labels. Request a multipart reference or a verified semantic-ID pass if necessary. For each accepted view capture beauty, alpha silhouette, semantic IDs, depth, normals and roughness/material IDs. Missing labels block regional claims. Preserve continuous surfaces where the silhouette requires them. Change one group per comparison, working through camera, silhouette, face, clothing, accessories, materials and lighting as applicable. Record the changed group, capture hashes and regional scores. Recapture the full set and re-review affected passes after corrections.
 
 ## Review cameras
 

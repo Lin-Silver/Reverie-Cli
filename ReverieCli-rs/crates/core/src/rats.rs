@@ -29,7 +29,9 @@ mod tasks;
 #[path = "rats/wire.rs"]
 mod wire;
 pub use contract::Capabilities;
-pub use settings::{ProviderSpec, Settings};
+pub use settings::ProviderSpec;
+#[cfg(test)]
+pub use settings::Settings;
 #[cfg(test)]
 #[path = "rats/tests.rs"]
 mod tests;
@@ -255,6 +257,33 @@ fn diagnostic_label(value: &str) -> &str {
     }
 }
 
+static PROVIDER_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^[a-z][a-z0-9]{1,31}(\.[a-z0-9][a-z0-9_-]{0,31}){1,3}$").unwrap()
+});
+static SERVICE_ID: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^rats-[1-9][0-9]*-[a-z0-9]+$").unwrap());
+
+fn stored_diagnostic(line: &str) -> Option<Value> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    value.as_object()?;
+    let time = text(&value["timestampUtc"]);
+    let mut entry = json!({
+        "timestampUtc": if chrono::DateTime::parse_from_rfc3339(time).is_ok() { time } else { "" },
+        "level": diagnostic_label(text(&value["level"])),
+        "event": diagnostic_label(text(&value["event"])),
+        "reason": diagnostic_label(text(&value["reason"])),
+        "operation": diagnostic_label(text(&value["operation"])),
+    });
+    for (field, shape) in [("providerId", &PROVIDER_ID), ("serviceId", &SERVICE_ID)] {
+        let id = text(&value[field]);
+        entry[field] = json!(if shape.is_match(id) { id } else { "" });
+    }
+    if let Some(duration) = value["durationMs"].as_u64() {
+        entry["durationMs"] = json!(duration);
+    }
+    Some(entry)
+}
+
 /// Shared runtime. Call synchronous network methods from a blocking host worker.
 pub struct RatsRuntime {
     app_root: PathBuf,
@@ -273,7 +302,13 @@ impl RatsRuntime {
         let diagnostics_path = directory.join("diagnostics.jsonl");
         let bytes =
             bounded_read(&diagnostics_path, 2 * 1024 * 1024, "diagnostics_io").unwrap_or_default();
-        let diagnostics=String::from_utf8_lossy(&bytes).lines().rev().take(240).filter_map(|line|serde_json::from_str::<Value>(line).ok()).map(|v|json!({"timestampUtc":text(&v["timestampUtc"]),"level":diagnostic_label(text(&v["level"])),"event":diagnostic_label(text(&v["event"])),"reason":diagnostic_label(text(&v["reason"]))})).collect::<Vec<_>>().into_iter().rev().collect();
+        let mut diagnostics = String::from_utf8_lossy(&bytes)
+            .lines()
+            .rev()
+            .take(240)
+            .filter_map(stored_diagnostic)
+            .collect::<Vec<_>>();
+        diagnostics.reverse();
         Ok(Self {
             app_root,
             settings_path: directory.join("settings.json"),
@@ -302,19 +337,34 @@ impl RatsRuntime {
         // An allowlist of structural fields: never arguments, response text or either token.
         let entry = json!({"timestampUtc":timestamp(),"level":if reason.is_empty(){"info"}else{"warning"},"event":diagnostic_label(event),"providerId":provider,"serviceId":service,"operation":diagnostic_label(operation),"reason":diagnostic_label(reason),"durationMs":duration.as_millis() as u64});
         if let Ok(mut entries) = self.diagnostics.lock() {
-            entries.push(entry.clone());
+            entries.push(entry);
             if entries.len() > 240 {
                 let remove = entries.len() - 240;
                 entries.drain(..remove);
             }
-            let bytes = entries
-                .iter()
-                .filter_map(|v| serde_json::to_string(v).ok())
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n";
-            let _ = settings::atomic_write(&self.diagnostics_path, bytes.as_bytes(), &|| false);
+            let _ = self.write_diagnostics(&entries);
         }
+    }
+    fn write_diagnostics(&self, entries: &[Value]) -> std::io::Result<()> {
+        use std::io::Write;
+        // Publish the whole log before returning. A drive flush on this best-effort
+        // log can exceed the RTP cancellation budget. Settings still use sync_all.
+        let directory = self.diagnostics_path.parent().expect("RATS directory");
+        fs::create_dir_all(directory)?;
+        let mut bytes = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut bytes, entry)?;
+            bytes.push(b'\n');
+        }
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(&bytes)?;
+        // On Windows std::fs::rename can replace an open, delete-shared snapshot
+        // while existing readers finish on the old file. Clear the temporary
+        // attribute and close our writer before publishing the new snapshot.
+        let snapshot = file.into_temp_path().keep()?;
+        fs::rename(&snapshot, &self.diagnostics_path).inspect_err(|_| {
+            let _ = fs::remove_file(snapshot);
+        })
     }
     fn session(&self, service: &str, provider: &str) -> RatsResult<Arc<Session>> {
         let state = lock(&self.state)?;

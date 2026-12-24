@@ -12,6 +12,11 @@ pub(crate) fn data_directory(app: &Path) -> PathBuf {
     app.join(DATA_DIRECTORY)
 }
 
+pub(crate) fn read_only_data_directory(app: &Path) -> Result<PathBuf> {
+    safe_path(app, &format!("{DATA_DIRECTORY}/conversations.sqlite3"))?;
+    Ok(data_directory(app))
+}
+
 pub(crate) struct AioStore {
     pub sessions: SessionStore,
     memory: memory::MemoryStore,

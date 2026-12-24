@@ -1,5 +1,6 @@
 (class_name_statement name: (name) @name) @definition.class
 (class_definition name: (name) @name) @definition.class
+(enum_definition name: (name) @name) @definition.enum
 (function_definition name: (name) @name) @definition.method
 (variable_statement name: (name) @name) @definition.variable
 (export_variable_statement name: (name) @name) @definition.variable

@@ -58,6 +58,12 @@ describe("core protocol runtime boundary", () => {
     expect(() => assertCoreResponse("compactContext", { type: "context.compacted", success: true })).toThrow(/missing: message, session, sessions, recovery, context_engine/);
   });
 
+  it("requires a durable identity on steering acknowledgments", () => {
+    const reply = {type:"run.control",state:"waiting",run_id:"run"};
+    expect(() => assertCoreResponse("steerPrompt",reply)).toThrow(/message_id/);
+    expect(assertCoreResponse("steerPrompt",{...reply,message_id:"persisted-id"}).message_id).toBe("persisted-id");
+  });
+
   it("keeps user answers separate from permission approvals", () => {
     expect(assertCoreAction("resolveUserInput")).toBe("resolveUserInput");
     expect(assertCoreResponse("resolveUserInput",{type:"user.resolved",question_id:"question"}).question_id).toBe("question");

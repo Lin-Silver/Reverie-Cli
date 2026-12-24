@@ -18,8 +18,10 @@ pub mod disk_recovery;
 mod local_media;
 mod pending;
 mod queued_recovery;
+pub(crate) use queued_recovery::STARTED_ROOT as NATIVE_STARTED_ROOT;
 mod runs;
 mod search;
+mod steering;
 mod tool_runs;
 mod transcript;
 
@@ -569,6 +571,11 @@ impl SessionStore {
         context::history(self, id)
     }
 
+    pub(crate) fn check_saved_prompt(&self, id: &str, run_id: &str, request: &Value) -> Result<()> {
+        saved_aio_prompt(&self.db, &self.scope, id, run_id, request)?;
+        Ok(())
+    }
+
     pub fn begin_run(
         &mut self,
         id: &str,
@@ -582,47 +589,24 @@ impl SessionStore {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (count, metadata): (i64, String) = tx
+        let count: i64 = tx
             .query_row(
-                "SELECT message_count,metadata FROM conversations WHERE id=? AND deleted=0",
+                "SELECT message_count FROM conversations WHERE id=? AND deleted=0",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?
             .ok_or("Conversation not found.")?;
-        let already_saved = match request.get("promptAlreadySaved") {
-            None => false,
-            Some(value) => value
-                .as_bool()
-                .ok_or("promptAlreadySaved must be a boolean.")?,
-        };
-        if already_saved {
-            let metadata: Value = serde_json::from_str(&metadata)?;
-            if self.scope["assistant_id"] != "aio"
-                || metadata["task_id"].as_str().is_none_or(str::is_empty)
-                || metadata["parent"] != "aio-mainline"
-                || !user["content"].is_string()
-            {
-                return Err(
-                    "A saved prompt can only be reused by an application-level AiO task branch."
-                        .into(),
-                );
-            }
-            let original: Option<String> = tx.query_row(
-                "SELECT payload FROM messages WHERE session_id=? AND json_extract(payload,'$.role')='user' ORDER BY sequence DESC LIMIT 1",
-                [id], |row| row.get(0),
-            ).optional()?;
-            if original
-                .map(|body| serde_json::from_str::<Value>(&body))
-                .transpose()?
-                .is_none_or(|original| original["content"] != user["content"])
-            {
-                return Err(
-                    "The saved AiO task prompt does not match the complete requested user text."
-                        .into(),
-                );
-            }
+        let saved = saved_aio_prompt(&tx, &self.scope, id, run_id, request)?;
+        if let Some(prompt) = saved
+            && (user["role"] != "user" || user["content"] != prompt)
+        {
+            return Err("The prepared user message differs from the saved AiO task prompt.".into());
         }
+        if request.get(queued_recovery::STARTED_ROOT).is_some() {
+            return Err("Caller metadata cannot establish a native started root.".into());
+        }
+        let already_saved = saved.is_some();
         let existing: Option<(String, String, String, String)> = tx
             .query_row(
                 "SELECT session_id,configuration,state,request FROM task_runs WHERE id=?",
@@ -641,11 +625,19 @@ impl SessionStore {
                 || serde_json::from_str::<Value>(&encoded)? != *configuration
                 || !["queued", "running"].contains(&state.as_str())
                 || original["_native_started"] == true
+                || (original["promptAlreadySaved"] == true) != already_saved
                 || original["prompt"] != *user.get("raw_prompt").unwrap_or(&user["content"])
             {
                 return Err("Task is already started or its queued content differs.".into());
             }
             if deferred {
+                let queued = queued_recovery::verify(&tx, &self.database_path, &row)?
+                    .ok_or("The verified queue is missing.")?;
+                request[queued_recovery::STARTED_ROOT] = json!(
+                    queued
+                        .root_identity
+                        .ok_or("The verified queue has no root identity.")?
+                );
                 request
                     .as_object_mut()
                     .unwrap()
@@ -666,6 +658,13 @@ impl SessionStore {
                 .as_str()
                 .or_else(|| self.scope["workspace_path"].as_str())
                 .ok_or("An application-level task requires an explicit executionRoot.")?;
+            let configuration_revision = if self.scope["assistant_id"] == "aio"
+                && id.starts_with("aio-task-")
+            {
+                runs::saved_configuration_revision(&tx, id, configuration, configuration_revision)?
+            } else {
+                configuration_revision
+            };
             tx.execute("INSERT INTO task_runs(id,session_id,configuration_revision,configuration,execution_root,state,revision,result,created_at,updated_at,request) VALUES (?,?,?,?,?,'running',1,'{}',?,?,?)",params![run_id,id,configuration_revision,serde_json::to_string(configuration)?,execution_root,time,time,serde_json::to_string(&request)?])?;
         }
         if !already_saved {
@@ -743,6 +742,62 @@ impl SessionStore {
         }
         Ok(streams)
     }
+}
+
+// Check before preparing recovery files and again inside the immediate claim transaction.
+fn saved_aio_prompt<'a>(
+    db: &Connection,
+    scope: &Value,
+    id: &str,
+    run_id: &str,
+    request: &'a Value,
+) -> Result<Option<&'a str>> {
+    match request.get("promptAlreadySaved") {
+        None | Some(Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => (),
+        _ => return Err("promptAlreadySaved must be a boolean.".into()),
+    }
+    if scope["assistant_id"] != "aio" {
+        return Err(
+            "A saved prompt can only be reused by an application-level AiO task branch.".into(),
+        );
+    }
+    let prompt = request
+        .get("prompt")
+        .or_else(|| request.get("message"))
+        .and_then(Value::as_str)
+        .ok_or("A saved AiO task requires its original prompt.")?;
+    let (raw, hash, message_id, event): (String,String,String,String) = db.query_row(
+        "SELECT m.payload,m.digest,m.id,e.payload FROM conversations c
+             JOIN aio_tasks t ON t.branch=c.id AND t.id=json_extract(c.metadata,'$.task_id')
+             JOIN aio_events e ON e.id=t.id AND e.branch=t.branch AND e.kind='task.created'
+             JOIN messages m ON m.session_id=c.id AND m.sequence=0 AND m.id=t.id||'-request'
+             WHERE c.id=?1 AND c.deleted=0 AND c.message_count>0
+               AND t.id<>'' AND c.id='aio-task-'||t.id AND json_type(c.metadata,'$.task_id')='text'
+               AND json_extract(c.metadata,'$.assistant_id')='aio'
+               AND json_extract(c.metadata,'$.parent')='aio-mainline'
+               AND t.state IN ('queued','running') AND json_extract(m.payload,'$.role')='user'
+               AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND sequence>0
+                              AND json_extract(payload,'$.role')='user')
+               AND NOT EXISTS(SELECT 1 FROM task_runs WHERE session_id=?1
+                 AND (((json_type(request,'$._native_tool') IS NOT 'true' OR json_type(request,'$.promptAlreadySaved')='true')
+                       AND (json_type(request,'$._native_started')='true' OR state='completed'))
+                   OR (json_type(request,'$.promptAlreadySaved')='true' AND id<>?2
+                       AND state NOT IN ('failed','cancelled','interrupted'))))",
+        params![id,run_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).optional()?.ok_or("The original AiO task input is unavailable or already claimed.")?;
+    let original: Value = serde_json::from_str(&raw)?;
+    if digest(&raw) != hash
+        || original["role"] != "user"
+        || original["event_id"] != message_id
+        || original["content"] != prompt
+        || serde_json::from_str::<Value>(&event)?["prompt"] != prompt
+    {
+        return Err(
+            "The saved AiO task prompt does not match the complete requested user text.".into(),
+        );
+    }
+    Ok(Some(prompt))
 }
 
 fn insert_messages(db: &Connection, id: &str, start: i64, messages: &[Value]) -> Result<()> {
@@ -891,6 +946,350 @@ mod tests {
         let runs = store.list_runs(&page.id, 10).unwrap();
         assert_eq!(runs[0]["state"], "queued");
         assert!(runs[0]["request"].get("_native_started").is_none());
+    }
+
+    fn saved_task_fixture() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        crate::modes::aio::AioStore,
+        Value,
+    ) {
+        let app = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().to_str().unwrap().to_owned();
+        let mut aio = crate::modes::aio::AioStore::open(app.path()).unwrap();
+        let snapshot = json!({"settings":{"mode":"aio"}});
+        aio.enable(&snapshot).unwrap();
+        let revision = aio.state().unwrap()["native_revision"].as_u64().unwrap();
+        let accepted = aio.accept_decision(&json!({"speech":"","tasks":[{"workspace":root,"mode":"reverie","actor":"worker","role":"work","prompt":"  执行一次\r\n保留 😀  ","acceptance":"  检查一次\r\n原文  "}],"memories":[]}), &json!({"event_id":"once"}), &[root], &snapshot, revision, true).unwrap();
+        (app, workspace, aio, accepted["tasks"][0].clone())
+    }
+
+    #[test]
+    fn saved_aio_runs_use_the_configuration_version_after_message_changes() {
+        let (_app, _workspace, mut aio, task) = saved_task_fixture();
+        let id = task["branch"].as_str().unwrap();
+        let config = &task["configuration"];
+        let user = json!({"role":"user","content":task["prompt"]});
+        for (run, saved, revision) in [("original", true, 2), ("repair", false, 3)] {
+            let request = json!({"prompt":task["prompt"],"promptAlreadySaved":saved,"executionRoot":task["workspace"]});
+            aio.sessions
+                .begin_run(id, run, config, revision, &request, &user)
+                .unwrap();
+            aio.sessions
+                .finish_run(id, run, "completed", &json!({}))
+                .unwrap();
+        }
+        let runs = aio.sessions.list_runs(id, 10).unwrap();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run["configuration_revision"], 1);
+            assert_eq!(run["configuration"], *config);
+        }
+    }
+
+    #[test]
+    fn saved_aio_start_is_unique_after_reopen_and_same_text_repairs_are_new_inputs() {
+        for state in ["completed", "cancelled", "failed", "interrupted"] {
+            let (app, _workspace, mut aio, task) = saved_task_fixture();
+            let id = task["branch"].as_str().unwrap();
+            let config = &task["configuration"];
+            let request = json!({"prompt":task["prompt"],"promptAlreadySaved":true,"executionRoot":task["workspace"]});
+            let user = json!({"role":"user","content":task["prompt"]});
+            aio.task_state(&json!({"taskId":task["id"],"state":"running","revision":1}))
+                .unwrap();
+            aio.sessions
+                .begin_run(id, "first", config, 2, &request, &user)
+                .unwrap();
+            aio.sessions
+                .finish_run(id, "first", state, &json!({"state":state}))
+                .unwrap();
+            let original = aio.sessions.export_transcript(id).unwrap();
+            drop(aio);
+            let mut aio = crate::modes::aio::AioStore::open(app.path()).unwrap();
+            for run in ["first", "other"] {
+                assert!(
+                    aio.sessions
+                        .begin_run(id, run, config, 3, &request, &user)
+                        .is_err()
+                );
+                assert_eq!(aio.sessions.export_transcript(id).unwrap(), original);
+            }
+            if state == "completed" {
+                let repair = json!({"prompt":task["prompt"],"executionRoot":task["workspace"]});
+                aio.sessions
+                    .begin_run(id, "repair", config, 3, &repair, &user)
+                    .unwrap();
+                aio.sessions
+                    .finish_run(id, "repair", "completed", &json!({"ok":true}))
+                    .unwrap();
+                let export = aio.sessions.export_transcript(id).unwrap();
+                assert_eq!(export["tasks"].as_array().unwrap().len(), 2);
+                assert_eq!(export["messages"].as_array().unwrap().len(), 2);
+                assert_eq!(export["messages"][0]["content"], task["prompt"]);
+                assert_eq!(export["messages"][1]["content"], task["prompt"]);
+                assert_ne!(
+                    export["transcript_records"][0]["id"],
+                    export["transcript_records"][1]["id"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn saved_aio_start_requires_its_creation_message_and_current_task() {
+        for change in [
+            "same text",
+            "later user",
+            "message id",
+            "event",
+            "cancelled",
+            "digest",
+            "request",
+        ] {
+            let (_app, _workspace, mut aio, task) = saved_task_fixture();
+            let id = task["branch"].as_str().unwrap();
+            let mut user = json!({"role":"user","content":task["prompt"]});
+            let mut request = json!({"prompt":task["prompt"],"promptAlreadySaved":true,"executionRoot":task["workspace"]});
+            let store = &mut aio.sessions;
+            match change {
+                "same text" | "later user" => {
+                    if change == "later user" {
+                        user["content"] = json!("explicit repair");
+                        request["prompt"] = user["content"].clone();
+                    }
+                    store
+                        .append(id, "later", std::slice::from_ref(&user))
+                        .unwrap();
+                }
+                "message id" => {
+                    store
+                        .db
+                        .execute("UPDATE messages SET id='other' WHERE session_id=?", [id])
+                        .unwrap();
+                }
+                "event" => {
+                    store
+                        .db
+                        .execute("UPDATE aio_events SET payload='{}' WHERE branch=?", [id])
+                        .unwrap();
+                }
+                "cancelled" => {
+                    store
+                        .db
+                        .execute(
+                            "UPDATE aio_tasks SET state='cancelled' WHERE branch=?",
+                            [id],
+                        )
+                        .unwrap();
+                }
+                "digest" => {
+                    store
+                        .db
+                        .execute(
+                            "UPDATE messages SET digest='other' WHERE session_id=?",
+                            [id],
+                        )
+                        .unwrap();
+                }
+                "request" => request["prompt"] = json!("different"),
+                _ => unreachable!(),
+            }
+            let before = store.db.total_changes();
+            let page = store.page(id, None, 1).unwrap();
+            assert!(
+                store
+                    .begin_run(
+                        id,
+                        "unbound",
+                        &task["configuration"],
+                        page.revision,
+                        &request,
+                        &user
+                    )
+                    .is_err(),
+                "{change}"
+            );
+            assert_eq!(store.db.total_changes(), before);
+            assert!(store.list_runs(id, 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn saved_aio_queue_reserves_only_its_first_execution_and_keeps_the_flag() {
+        let (app, _workspace, mut aio, task) = saved_task_fixture();
+        let id = task["branch"].as_str().unwrap();
+        let root = task["workspace"].as_str().unwrap();
+        let config = &task["configuration"];
+        let request =
+            json!({"prompt":task["prompt"],"promptAlreadySaved":true,"executionRoot":root});
+        let user = json!({"role":"user","content":task["prompt"]});
+        for _ in 0..2 {
+            assert_eq!(
+                aio.sessions
+                    .register_run(id, "owner", config, 2, root, &request)
+                    .unwrap(),
+                1
+            );
+        }
+        drop(aio);
+        let mut aio = crate::modes::aio::AioStore::open(app.path()).unwrap();
+        let store = &mut aio.sessions;
+        let before = store.export_transcript(id).unwrap();
+        assert!(
+            store
+                .register_run(id, "duplicate", config, 2, root, &request)
+                .is_err()
+        );
+        assert!(
+            store
+                .register_deferred_run(id, "deferred", config, 2, root, &request)
+                .is_err()
+        );
+        assert!(
+            store
+                .begin_run(id, "other", config, 2, &request, &user)
+                .is_err()
+        );
+        let mut changed = request.clone();
+        changed["promptAlreadySaved"] = json!(false);
+        assert!(
+            store
+                .begin_run(id, "owner", config, 2, &changed, &user)
+                .is_err()
+        );
+        assert_eq!(store.export_transcript(id).unwrap(), before);
+        store
+            .begin_run(id, "owner", config, 2, &request, &user)
+            .unwrap();
+        let after = store.export_transcript(id).unwrap();
+        assert!(
+            store
+                .register_deferred_run(id, "late", config, 3, root, &request)
+                .is_err()
+        );
+        assert!(
+            store
+                .register_run(id, "later", config, 3, root, &request)
+                .is_err()
+        );
+        assert_eq!(store.export_transcript(id).unwrap(), after);
+        assert_eq!(after["message_count"], 1);
+        assert_eq!(after["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(after["tasks"][0]["state"], "running");
+    }
+
+    #[test]
+    fn saved_aio_deferred_start_keeps_its_flag_and_original_checkpoint() {
+        use crate::host::recovery::RecoveryRun;
+        let (app, workspace, mut aio, task) = saved_task_fixture();
+        let id = task["branch"].as_str().unwrap();
+        let root = workspace.path();
+        let config = &task["configuration"];
+        let request =
+            json!({"prompt":task["prompt"],"promptAlreadySaved":true,"executionRoot":root});
+        let user = json!({"role":"user","content":task["prompt"]});
+        let rev = aio
+            .sessions
+            .register_deferred_run(id, "owner", config, 2, root.to_str().unwrap(), &request)
+            .unwrap();
+        let (ready, _) =
+            RecoveryRun::prepare_queued(app.path(), &mut aio.sessions, id, "owner", root, rev)
+                .unwrap();
+        let checkpoint = ready.checkpoint_id().to_owned();
+        drop(ready);
+        drop(aio);
+        let mut aio = crate::modes::aio::AioStore::open(app.path()).unwrap();
+        let store = &mut aio.sessions;
+        let before = store.export_transcript(id).unwrap();
+        for invalid in [
+            json!({"prompt":task["prompt"],"executionRoot":root}),
+            json!({"prompt":task["prompt"],"promptAlreadySaved":false,"executionRoot":root}),
+        ] {
+            assert!(
+                RecoveryRun::prepare_host(app.path(), store, id, "owner", root, &invalid).is_err()
+            );
+        }
+        assert!(RecoveryRun::prepare_host(app.path(), store, id, "wrong", root, &request).is_err());
+        assert_eq!(store.export_transcript(id).unwrap(), before);
+        let active =
+            RecoveryRun::prepare_host(app.path(), store, id, "owner", root, &request).unwrap();
+        assert_eq!(active.checkpoint_id(), checkpoint);
+        assert!(
+            active
+                .store
+                .checkpoint_for_run(&active.owner, "wrong")
+                .unwrap()
+                .is_none()
+        );
+        let exact = active.request_with_checkpoint(&request).unwrap();
+        assert_eq!(exact["promptAlreadySaved"], true);
+        store
+            .begin_run(id, "owner", config, 2, &exact, &user)
+            .unwrap();
+        active.bind(store).unwrap();
+        let started = store.export_transcript(id).unwrap();
+        assert_eq!(started["messages"], before["messages"]);
+        assert_eq!(started["message_count"], 1);
+        assert_eq!(started["tasks"].as_array().unwrap().len(), 1);
+        let start: Value =
+            serde_json::from_str(started["tasks"][0]["request"].as_str().unwrap()).unwrap();
+        assert_eq!(start["_native_recovery_checkpoint"], checkpoint);
+        assert_eq!(start["_native_started"], true);
+        assert!(start.get("_native_recovery_deferred").is_none());
+        assert!(RecoveryRun::prepare_host(app.path(), store, id, "other", root, &request).is_err());
+        assert!(
+            active
+                .store
+                .checkpoint_for_run(&active.owner, "other")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.export_transcript(id).unwrap(), started);
+    }
+
+    #[test]
+    fn saved_aio_cancel_before_root_preparation_creates_no_checkpoint() {
+        let (app, workspace, mut aio, task) = saved_task_fixture();
+        let id = task["branch"].as_str().unwrap();
+        let root = workspace.path();
+        let request =
+            json!({"prompt":task["prompt"],"promptAlreadySaved":true,"executionRoot":root});
+        let rev = aio
+            .sessions
+            .register_deferred_run(
+                id,
+                "owner",
+                &task["configuration"],
+                2,
+                root.to_str().unwrap(),
+                &request,
+            )
+            .unwrap();
+        aio.task_state(&json!({"taskId":task["id"],"state":"cancelled","revision":1}))
+            .unwrap();
+        let store = &mut aio.sessions;
+        let before = store.export_transcript(id).unwrap();
+        assert!(
+            crate::host::recovery::RecoveryRun::prepare_queued(
+                app.path(),
+                store,
+                id,
+                "owner",
+                root,
+                rev
+            )
+            .is_err()
+        );
+        let owner = crate::recovery::RecoveryOwner::new(&store.database_path, id).unwrap();
+        let ledger = crate::recovery::RecoveryStore::open(app.path()).unwrap();
+        assert!(
+            ledger
+                .checkpoint_for_run(&owner, "owner")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.export_transcript(id).unwrap(), before);
     }
 
     #[test]

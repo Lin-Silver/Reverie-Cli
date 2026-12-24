@@ -14,6 +14,7 @@ mod subagent_definition;
 mod substitution;
 
 pub use hooks::{HookAction, HookBatch, HookPlan, plan_hooks};
+pub(super) use hooks::{hook_availability, hook_summary};
 pub use markdown::{
     AgentPlan, CommandPlan, agent_definitions, augment_commands, command_definitions,
     resolve_agent, resolve_command,

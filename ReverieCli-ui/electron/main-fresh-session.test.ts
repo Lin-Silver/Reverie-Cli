@@ -17,12 +17,13 @@ const routeFactory = new Function("deps", `const { bridge, path, attachmentRoot,
 it.each(['completed','cancelled','revision conflict','orphan conflict'].flatMap(state=>['verifying','running'].flatMap(parentState=>['none','queued','running','paused'].map(orphanState=>({state,parentState,orphanState})))).filter(item=>item.state!=='orphan conflict' || item.orphanState!=='none'))('handles acceptance-only recovery with $state, a $parentState parent and $orphanState orphan',async({state,parentState,orphanState})=>{
   const {root,bridge,journal,coordinator,route,isolate,incorporate}=harness();
   const sessionId='aio-task-review-recovery',executionRoot=path.join(root,'isolated');
+  const nativeRoot=state==='completed' && process.platform==='win32' ? path.toNamespacedPath(executionRoot) : executionRoot;
   const configuration={version:1,settings:{}};
   const acceptance='Read the exact original artifact';
   const parentRequest={assistantId:'aio',sessionId,projectRoot:root,runId:'previous-run',hostManaged:true,_native_started:parentState==='verifying',configuration,executionRoot,runType:'prompt',acceptance,...(parentState==='verifying'?{prompt:'Original task'}:{})};
   const reviewPrompt='Verify this task against its acceptance conditions: '+acceptance+'. Inspect the actual artifacts in the execution directory and tool evidence. For exact text, encoding or line-ending conditions, read the complete file with native file_ops read and inspect its byte size with file_ops info; line-numbered search snippets and creation acknowledgements are insufficient. Report unmet conditions. Return only a JSON object {"passed":true|false,"evidence":"specific observed evidence"}.';
-  const parent={id:'previous-run',session_id:sessionId,state:parentState,revision:7,configuration,execution_root:executionRoot,request:parentRequest};
-  const child={id:'previous-run-review',session_id:sessionId,state:'interrupted',configuration,execution_root:executionRoot,request:{...parentRequest,_native_started:true,runId:'previous-run-review',hostManaged:false,promptAlreadySaved:false,runType:'review',prompt:reviewPrompt}};
+  const parent={id:'previous-run',session_id:sessionId,state:parentState,revision:7,configuration,execution_root:nativeRoot,request:parentRequest};
+  const child={id:'previous-run-review',session_id:sessionId,state:'interrupted',configuration,execution_root:nativeRoot,request:{...parentRequest,_native_started:true,runId:'previous-run-review',hostManaged:false,promptAlreadySaved:false,runType:'review',prompt:reviewPrompt}};
   const orphan=orphanState==='none'?undefined:{id:'unfinished-host',session_id:sessionId,state:orphanState,revision:3,configuration,execution_root:root,request:{assistantId:'aio',sessionId,projectRoot:root,runId:'unfinished-host',hostManaged:true,configuration,runType:'prompt',acceptance,freshSession:false,acceptanceResumeFrom:child.id}};
   const previous={id:'previous-run',projectRoot:root,sessionId,executionRoot,taskWorkspaceId:'previous-task',input:{assistantId:'aio'},state:'interrupted'};
   const original=bridge.request.getMockImplementation()!;
@@ -691,4 +692,20 @@ describe("desktop fresh session identity handoff", () => {
     expect(journal.finish).toHaveBeenCalledWith("run-1", expect.objectContaining({ state: "cancelled" }), "cancelled");
     expect(bridge.request).toHaveBeenCalledWith("stopPrompt", { sessionId: "fresh-id", runId: "run-1" });
   });
+});
+
+it("still rejects an AiO journal that points to a different physical worktree", async () => {
+  const {root,bridge,journal,route,coordinator,isolate}=harness();
+  const sessionId="aio-mainline";
+  const executionRoot=path.join(root,"owned");
+  const request={projectRoot:root,sessionId,assistantId:"aio",hostManaged:true,_native_started:true};
+  const original=bridge.request.getMockImplementation()!;
+  bridge.request.mockImplementation((action,payload,event) => action==="listConversationRuns"
+    ? Promise.resolve({runs:[{id:"previous",session_id:sessionId,execution_root:path.toNamespacedPath(executionRoot),request}]})
+    : original(action,payload,event));
+  journal.list.mockResolvedValue([{id:"previous",projectRoot:root,sessionId,executionRoot:executionRoot+"-other",input:{assistantId:"aio"}}]);
+  await expect(route("resumePrompt",{projectRoot:root,sessionId,assistantId:"aio"})).rejects.toThrow(/original task recovery record/);
+  expect(coordinator.acquire).not.toHaveBeenCalled();
+  expect(isolate).not.toHaveBeenCalled();
+  expect(bridge.request.mock.calls.some(([action])=>action==="runPrompt" || action==="resumePrompt")).toBe(false);
 });

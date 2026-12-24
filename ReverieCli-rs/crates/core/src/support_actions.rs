@@ -58,23 +58,65 @@ impl Kernel {
         Ok(catalog)
     }
 
+    /// Search the requested database, not the workspace/session selection.
+    pub(crate) fn handle_session_search(&self, payload: &Value) -> Result<(&'static str, Value)> {
+        use crate::{config, project_storage, session::SessionStore};
+        use std::path::Path;
+
+        let assistant = match payload.get("assistantId") {
+            None | Some(Value::Null) => false,
+            Some(value) if value == "aio" => true,
+            _ => return Err("Unknown assistant scope.".into()),
+        };
+        let query = payload["query"].as_str().unwrap_or_default().trim();
+        if query.is_empty() {
+            return Ok(("session.search", json!({"query":query,"results":[]})));
+        }
+        if query.len() > 4096 {
+            return Err("Conversation search text is too long.".into());
+        }
+        let project = match payload.get("projectRoot") {
+            None | Some(Value::Null) => self.project_root.clone(),
+            Some(Value::String(value)) if !value.is_empty() => {
+                config::canonical_project(Path::new(value))?
+            }
+            _ => return Err("Invalid conversation search project.".into()),
+        };
+        let (base, scope) = if assistant {
+            (
+                Some(crate::modes::aio::data_directory(&self.app_root)),
+                json!({"assistant_id":"aio"}),
+            )
+        } else {
+            let base = if project == self.project_root {
+                Some(self.project_data_dir.clone())
+            } else {
+                project_storage::find_existing(&self.app_root.join(".reverie/projects"), &project)?
+            };
+            (base, config::workspace_metadata(&project))
+        };
+        let mut results = Vec::new();
+        if let Some(base) = base
+            && let Some(store) = SessionStore::open_read_only_scope(&base, scope)?
+        {
+            results = store.search_sessions(
+                query,
+                payload["limit"].as_i64().unwrap_or(50),
+                payload["offset"].as_i64().unwrap_or(0),
+            )?;
+        }
+        Ok(("session.search", json!({"query":query,"results":results})))
+    }
+
     pub(crate) fn handle_support(
         &mut self,
         action: &str,
         payload: &Value,
     ) -> Result<(&'static str, Value)> {
         match action {
-            "searchSessions" => {
-                let query = payload["query"].as_str().unwrap_or_default().trim();
-                let results = self.session_store()?.search_sessions(
-                    query,
-                    payload["limit"].as_i64().unwrap_or(50),
-                    payload["offset"].as_i64().unwrap_or(0),
-                )?;
-                Ok(("session.search", json!({"query":query,"results":results})))
-            }
             "listCommands" => {
-                let commands = self.commands_payload(payload["sessionId"].as_str())?;
+                let session = payload["sessionId"].as_str().filter(|id| !id.is_empty());
+                let commands = self.commands_payload(session)?;
                 Ok(("commands", json!({"commands":commands})))
             }
             "resolveComputerImage" => {
@@ -143,6 +185,29 @@ mod tests {
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
         );
+    }
+
+    #[test]
+    fn command_catalog_treats_only_empty_session_id_as_omitted() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut kernel = Kernel::with_app_root(project, directory.path().join("app")).unwrap();
+        let invoke = |kernel: &mut Kernel, payload| {
+            serde_json::to_value(kernel.dispatch(Request {
+                id: json!("catalogue"),
+                action: "listCommands".into(),
+                payload,
+            }))
+            .unwrap()
+        };
+        let omitted = invoke(&mut kernel, json!({}));
+        assert_eq!(omitted["type"], "commands", "{omitted}");
+        assert_eq!(invoke(&mut kernel, json!({"sessionId":null})), omitted);
+        assert_eq!(invoke(&mut kernel, json!({"sessionId":""})), omitted);
+        let whitespace = invoke(&mut kernel, json!({"sessionId":" "}));
+        assert_eq!(whitespace["type"], "error", "{whitespace}");
+        assert_eq!(whitespace["error"], "Invalid conversation identifier.");
     }
 
     #[test]

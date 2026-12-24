@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, TryLockError, Weak},
 };
 
 pub use reverie_protocol::SemanticSelection as Selection;
@@ -160,10 +160,25 @@ impl ModelVersion {
     }
 
     pub fn models(&self, cancelled: &impl Fn() -> bool) -> Result<Arc<LocalModels>> {
-        let mut models = self
-            .models
-            .lock()
-            .map_err(|_| "Semantic resource model lock was poisoned.")?;
+        // The first request verifies the entire bundle under this lock. A
+        // queued caller must be able to stop without cancelling that verifier.
+        let mut models = loop {
+            match self.models.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => {
+                    if cancelled() {
+                        return Err(
+                            "Semantic model loading cancelled while waiting for verification."
+                                .into(),
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err("Semantic resource model lock was poisoned.".into());
+                }
+            }
+        };
         if cancelled() {
             return Err("Semantic model loading cancelled.".into());
         }
@@ -844,6 +859,39 @@ mod tests {
         )
         .unwrap();
         (root, digest, selection)
+    }
+
+    #[test]
+    fn queued_model_request_can_cancel_while_another_task_verifies() {
+        let (root, _, selection) = installed_lease_fixture();
+        let version = ModelVersion::new(root.path(), selection).unwrap();
+        let held = version.models.lock().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let version = &version;
+            scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                let checks = std::cell::Cell::new(0);
+                let err = version
+                    .models(&|| {
+                        checks.set(checks.get() + 1);
+                        checks.get() >= 2
+                    })
+                    .err()
+                    .expect("cancel before model load");
+                done_tx.send(err.to_string()).unwrap();
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let result = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+            assert!(held.is_none());
+            drop(held);
+            let reason = result.expect("cancellation must not wait for the verifier to finish");
+            assert!(reason.contains("cancelled"), "{reason}");
+        });
+        assert!(version.models.lock().unwrap().is_none());
     }
 
     #[test]

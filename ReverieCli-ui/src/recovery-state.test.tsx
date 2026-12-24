@@ -3,6 +3,7 @@ import {act, cleanup, renderHook, waitFor} from '@testing-library/react';
 import {afterEach, expect, it, vi} from 'vitest';
 import fixture from './fixtures/native-c07-recovery.json';
 import {useRecovery, type RecoveryOwner} from './recovery-state';
+import {translate} from './i18n';
 
 afterEach(cleanup);
 const owner:RecoveryOwner={projectRoot:'C:/fixture',sessionId:fixture.inspection.recovery.session_id};
@@ -29,7 +30,7 @@ it('refuses a reviewed checkpoint after its inspected revision changes',async()=
   const {wire,accept}=setup();const {result}=renderHook(()=>useRecovery(true,owner,true,accept));
   await waitFor(()=>expect(result.current.canRestore).toBe(true));const review=result.current.review(wire.inspection.recovery.checkpoints[0].id)!;
   wire.inspection={...wire.inspection,recovery:{...wire.inspection.recovery,revision:wire.inspection.recovery.revision+1}};await act(async()=>result.current.refresh());
-  let success=true;await act(async()=>{success=await result.current.restore(review);});expect(success).toBe(false);expect(result.current.error).toMatch(/changed/);
+  let success=true;await act(async()=>{success=await result.current.restore(review);});expect(success).toBe(false);expect(result.current.reviewError).toBe(translate('zh-CN','recovery.reviewRefreshed'));
 });
 
 it('does not submit a reviewed mutation after a project, session and assistant switch',async()=>{

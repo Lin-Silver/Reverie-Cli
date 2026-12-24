@@ -32,6 +32,17 @@ impl KernelHost {
             return Err("Only the main AiO role may access the desktop.".into());
         }
         child_runtime::authorize(run, call, args)?;
+        if call.name == "browser" && args["action"] == "download_post" {
+            let action: crate::browser::BrowserAction = serde_json::from_value(args.clone())?;
+            if let crate::browser::BrowserAction::DownloadPost { origin, url, .. } = action
+                && !crate::browser::valid_post_download_url(&origin, &url)
+            {
+                return Err(
+                    "POST download requires an exact same-origin URL without a query or fragment."
+                        .into(),
+                );
+            }
+        }
         self.verify_plugin_call(run, call, args, &|| false)?;
         let thinking = super::thinking_tool::is_tool(&call.name);
         if thinking {
@@ -125,7 +136,19 @@ impl KernelHost {
             None if reverie_platform::command::is_command(&call.name) => {
                 permissions::command_key(args)?
             }
-            None if call.name == "browser" && args["action"] == "upload" => "browser:upload".into(),
+            None if call.name == "browser" && args["action"] == "upload" => {
+                if args["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with('/'))
+                {
+                    format!(
+                        "browser:upload-directory:{}:{}",
+                        args["origin"], args["path"]
+                    )
+                } else {
+                    format!("browser:upload:{}:{}", args["origin"], args["path"])
+                }
+            }
             None if matches!(call.name.as_str(), "mcp-resources-read" | "mcp-prompts-get") => {
                 let server = args["server_id"]
                     .as_str()
@@ -267,18 +290,38 @@ impl KernelHost {
         if let Some(reason) = policy.denial {
             return Err(reason.into());
         }
+        let upload = call.name == "browser" && args["action"] == "upload";
+        if upload {
+            self.validate_browser_upload(run, args)?;
+        }
         let mode = permissions::mode(&run.config["security"]);
         let mut risk = policy.call.prior;
         let mut source = review::VerdictSource::Policy;
         let mut concerns = Vec::new();
-        let upload = call.name == "browser" && args["action"] == "upload";
+        let post_download = call.name == "browser" && args["action"] == "download_post";
+        let post_reason = || {
+            format!(
+                "Submit the reviewed form once to {} and save the response to {}?",
+                args["url"], args["path"]
+            )
+        };
         let upload_reason = || {
+            if args["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with('/'))
+            {
+                return format!(
+                    "Allow {} to receive ALL files recursively in workspace directory {}?",
+                    args["origin"], args["path"]
+                );
+            }
             format!(
                 "Allow {} to receive the workspace file {}?",
                 args["origin"], args["path"]
             )
         };
         let reason = match mode {
+            "full_access" | "normal" | "strict" if post_download => post_reason(),
             "full_access" => return Ok(None),
             "normal" | "strict" if upload => upload_reason(),
             "normal" if !reverie_platform::command::is_command(&call.name) => return Ok(None),
@@ -297,10 +340,13 @@ impl KernelHost {
                     && !verdict.is_some_and(|v| v.denied)
                     && !risk.requires_approval(config.approve_risk_at)
                 {
-                    if !upload {
+                    if post_download {
+                        post_reason()
+                    } else if upload {
+                        upload_reason()
+                    } else {
                         return Ok(None);
                     }
-                    upload_reason()
                 } else {
                     let reason = verdict
                         .map(|v| v.reason.clone())
@@ -310,6 +356,7 @@ impl KernelHost {
                         "deny" => {
                             return Err(format!("Auto review denied this call: {reason}").into());
                         }
+                        "wait" if post_download => format!("{} Review: {reason}", post_reason()),
                         "wait" => reason,
                         _ => return Err("Invalid Auto review fallback.".into()),
                     }
@@ -317,13 +364,18 @@ impl KernelHost {
             }
             _ => return Err("Invalid configured permission mode.".into()),
         };
-        if run.has_grant(&policy.key)? {
+        if !post_download && run.has_grant(&policy.key)? {
             return Ok(None);
         }
         let id = Uuid::new_v4().simple().to_string();
+        let scopes: &[&str] = if post_download {
+            &["once"]
+        } else {
+            &["once", "session", "project", "global"]
+        };
         let event = json!({"type":"approval.request","approval_id":id,"tool_call_id":call.id,
             "tool":call.name,"arguments":args,"command":args["command"],"cwd":run.command_cwd(args),"execution_root":run.execution_root,
-            "read_only":policy.call.read_only,"permission_mode":mode,"scopes":["once","session","project","global"],
+            "read_only":policy.call.read_only,"permission_mode":mode,"scopes":scopes,
             "paths":[args["path"]],"risk":risk,"message":reason,"concerns":concerns,"review_source":source,
             "hard_denial":false,"background":mode=="auto"});
         Ok(Some(Approval {
@@ -333,6 +385,46 @@ impl KernelHost {
             event,
             receiver: None,
         }))
+    }
+
+    /// A standalone plugin can run local code even during registration. Keep all
+    /// existing denials and require an additional explicit, non-reusable decision
+    /// for each phase. Never request an external model to review this SDK operation.
+    pub(super) fn plugin_approval(
+        &self,
+        run: &Run,
+        control: &RunControl,
+        call: &ToolCall,
+        arguments: &Value,
+        owner: &crate::plugins::PluginLease,
+        phase: &str,
+    ) -> Result<Approval> {
+        let existing = self.approval(run, control, call, arguments, None)?;
+        let policy = self.tool_policy(run, call, arguments)?;
+        let message = match phase {
+            "register" => "Run this enabled plugin once to inspect its RC tool registration?",
+            "invoke" => "Run this plugin command once with the reviewed arguments?",
+            _ => return Err("Unsupported runtime approval phase.".into()),
+        };
+        let id = Uuid::new_v4().simple().to_string();
+        let event = json!({
+            "type":"approval.request","approval_id":id,"tool_call_id":call.id,
+            "tool":call.name,"arguments":crate::models::without_secrets(arguments),
+            "plugin_id":owner.id,"plugin_sha256":owner.sha256(),"phase":phase,
+            "execution_root":run.execution_root,"read_only":false,"scopes":["once"],
+            "permission_mode":permissions::mode(&run.config["security"]),
+            "message":format!("{message} Plugin: {} ({}). Tool: {}.",owner.id,owner.sha256(),call.name),
+            "risk":review::Risk::High,"review_source":review::VerdictSource::Policy,
+            "concerns":existing.map(|approval|approval.event["concerns"].clone()).unwrap_or_else(||json!([])),
+            "hard_denial":false,"background":false
+        });
+        Ok(Approval {
+            id,
+            key: policy.key,
+            generation: policy.generation,
+            event,
+            receiver: None,
+        })
     }
 
     pub(super) fn validate_pending(
@@ -381,6 +473,12 @@ pub(super) struct Approval {
 }
 
 impl Approval {
+    pub(super) fn once_only(&self) -> bool {
+        self.event["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.len() == 1 && scopes[0] == "once")
+    }
+
     pub(super) fn presented(&self) -> bool {
         self.receiver.is_some()
     }
@@ -392,6 +490,7 @@ impl Approval {
                 super::Waiter {
                     sender,
                     options: None,
+                    once_only: self.once_only(),
                 },
             );
             self.receiver = Some(receiver);
@@ -405,7 +504,15 @@ impl Approval {
         run: &Run,
         control: &RunControl,
         wait: bool,
+        emit: &impl Fn(Value),
     ) -> Result<Option<Value>> {
+        // A synchronous consumer may inspect or answer directly in the event
+        // callback. Publish only once the wait is durable. Background polling
+        // still presents immediately and leaves the parent running.
+        if wait {
+            lock(&run.store)?.set_running_state(&run.session, &run.id, "waiting_user")?;
+        }
+        self.present(control, emit)?;
         let receiver = self
             .receiver
             .as_mut()
@@ -419,7 +526,6 @@ impl Approval {
                 }
             };
         }
-        lock(&run.store)?.set_running_state(&run.session, &run.id, "waiting_user")?;
         let result = tokio::select! {
             _=control.cancel.cancelled()=>Err("Run cancelled while waiting for approval."),
             answer=receiver=>answer.map_err(|_|"Approval is no longer active."),
@@ -436,7 +542,7 @@ impl Approval {
         }
         match answer["decision"].as_str() {
             Some("once") => Ok(()),
-            Some(scope @ ("session" | "project" | "global")) => {
+            Some(scope @ ("session" | "project" | "global")) if !self.once_only() => {
                 run.with_grants(|g| g.remember(scope, &self.key))
             }
             Some("message") => Err(format!(
@@ -446,6 +552,60 @@ impl Approval {
             )
             .into()),
             _ => Err("User denied the tool request.".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn once_only_approval_rejects_saved_grants_without_consuming_prompt() {
+        let project = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let host = KernelHost::new(
+            crate::Kernel::with_app_root(project.path().into(), app.path().into()).unwrap(),
+        );
+        let control = Arc::new(RunControl {
+            cancel: Default::default(),
+            commit_gate: Default::default(),
+            output: Default::default(),
+            pause_phase: std::sync::Mutex::new(super::super::PausePhase::Running),
+            pause_changed: Default::default(),
+            session_id: "test-session".into(),
+            project_root: project.path().into(),
+            assistant: false,
+            approvals: Default::default(),
+            approval_ready: Default::default(),
+            questions: Default::default(),
+            shutdown_question: Default::default(),
+            pause_for_resume: Default::default(),
+        });
+        lock(&host.active)
+            .unwrap()
+            .insert("test-run".into(), control.clone());
+        for accepted in ["once", "deny"] {
+            let mut approval = Approval {
+                id: format!("pending-{accepted}"),
+                key: "fixture:single-use".into(),
+                generation: None,
+                event: json!({"scopes":["once"]}),
+                receiver: None,
+            };
+            approval.present(&control, &|_| ()).unwrap();
+            for refused in ["session", "project", "global"] {
+                let payload = json!({"approvalId":approval.id,"decision":refused});
+                assert!(host.resolve(&payload, false).is_err(), "accepted {refused}");
+            }
+            let payload = json!({"approvalId":approval.id,"decision":accepted});
+            assert!(host.resolve(&payload, false).is_ok());
+            assert_eq!(
+                approval.receiver.as_mut().unwrap().try_recv().unwrap()["decision"],
+                accepted
+            );
+            assert!(host.resolve(&payload, false).is_err());
         }
     }
 }

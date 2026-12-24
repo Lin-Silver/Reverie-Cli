@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{fs, sync::Arc};
 
 fn fixture() -> (tempfile::TempDir, KernelHost) {
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = super::test_directory("custom-action-");
     let app = root.path().join("app");
     let project = root.path().join("project");
     fs::create_dir_all(app.join(".reverie")).unwrap();
@@ -66,6 +66,15 @@ async fn custom_provider_actions_select_enables_exact_model_and_saves_context_on
     assert_eq!(selected["id"], "custom-string-id");
     assert_eq!(selected["type"], "custom-provider.updated", "{selected}");
     assert_eq!(selected["selection"]["active_source"], "custom");
+    assert_eq!(selected["workspace"]["active_model"]["id"], "Model-A");
+    assert_eq!(selected["selection"]["provider"]["id"], "relay-a");
+    assert_eq!(
+        selected["selection"]["provider"]["selected_model_id"],
+        "Model-A"
+    );
+    assert_eq!(selected["selection"]["model"]["id"], "Model-A");
+    assert_eq!(selected["selection"]["model"]["context_limit"], 64000);
+    assert!(selected["selection"]["model"]["reasoning"]["options"].is_array());
     assert!(!selected.to_string().contains("fixture-do-not-disclose"));
     let state = request(&host, "getModelSources", json!({})).await;
     let source = state["models"]["sources"]
@@ -75,6 +84,10 @@ async fn custom_provider_actions_select_enables_exact_model_and_saves_context_on
         .find(|row| row["id"] == "custom")
         .unwrap();
     assert_eq!(source["custom_providers"][0]["enabled"], true);
+    assert_eq!(
+        source["selected_reasoning"],
+        selected["selection"]["model"]["reasoning"]
+    );
     assert_eq!(
         source["custom_providers"][0]["selected_model_id"],
         "Model-A"

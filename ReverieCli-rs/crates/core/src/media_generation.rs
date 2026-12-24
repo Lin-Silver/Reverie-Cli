@@ -19,6 +19,7 @@ mod client;
 #[path = "media_generation/store.rs"]
 mod store;
 pub use client::MediaClient;
+pub(crate) use store::completed_artifact;
 pub use store::{read_artifact, read_call};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

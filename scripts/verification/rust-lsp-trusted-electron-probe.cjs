@@ -61,7 +61,7 @@ app.whenReady().then(async()=>{
     assert.equal(question.session_id,sessionId);assert.equal(question.run_id,traffic.filter(item=>item.action==='runPrompt').at(-1).payload.runId);assert.equal(question.project_root,options.projectRoot);assert(await evaluate('document.querySelector(".user-question-panel button[type=submit]").disabled'));
     if(mode==='selected'){assert(await evaluate("document.querySelector('.user-question-details')?.open===true"));assert(await evaluate("(()=>{const n=document.querySelector('.user-question-panel');return n.scrollWidth<=n.clientWidth+1;})()"));}
     await capture('question-'+mode);
-    if(mode==='stop'){await click('document.querySelector(".stop-button")');await wait('!document.querySelector(".user-question-panel")&&!document.querySelector(".send-behavior")','Stop completion');}
+    if(mode==='stop'){await click('document.querySelector(".composer-action[data-action=pause]")');await wait('!document.querySelector(".user-question-panel")&&!document.querySelector(".send-behavior")','Stop completion');const stop=traffic.findLast(item=>item.action==='stopPrompt');assert.equal(stop?.payload.runId,question.run_id);assert.equal(stop.payload.sessionId,sessionId);assert(!stop.error,stop.error);}
     else{
      if(mode==='custom'){await click('document.querySelector(".user-question-options label:last-child")');await evaluate('document.querySelector(".user-question-panel textarea").focus()');await win.webContents.insertText(question.options[0]);}
      else if(mode==='selected')await click('document.querySelector(".user-question-options label:first-child")');

@@ -15,7 +15,12 @@ const pty = require(path.resolve('ReverieCli-ui/node_modules/node-pty'));
 const {Terminal} = require(path.resolve('ReverieCli-ui/node_modules/@xterm/headless'));
 const display = new Terminal({allowProposedApi: true, cols: 84, rows: 26, scrollback: 1000});
 const conptyResources = () => Object.fromEntries(['MessagePort', 'PipeWrap'].map(name => [name, process.getActiveResourcesInfo().filter(value => value === name).length]));
+// The Node driver can lazily allocate its own stdout/stderr pipes, e.g.
+// when node-pty starts a worker or the first warning is printed.
+void process.stdout;
+void process.stderr;
 const conptyBaseline = conptyResources();
+const coreOnly = process.argv.includes('--core-only');
 function screenText() {
   const buffer = display.buffer.active;
   return Array.from({length: buffer.length}, (_, index) => buffer.getLine(index).translateToString(true)).join('\n');
@@ -66,6 +71,12 @@ function finish(response, text) {
   response.end('data: [DONE]\n\n');
 }
 const server = http.createServer(async (request, response) => {
+  if (request.url?.startsWith('/opencode-fixture') && request.method === 'GET') {
+    response.writeHead(200, {'content-type':'application/json'});
+    response.end(JSON.stringify({data:[]}));
+    return;
+  }
+
   try {
     if (request.method==='GET'&&new URL(request.url,'http://127.0.0.1').pathname==='/market-hold') {
       heldMarkets.add(response);
@@ -155,8 +166,14 @@ const server = http.createServer(async (request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 fs.writeFileSync(path.join(appRoot, '.reverie/config.json'), JSON.stringify({mode: 'reverie', models: [{model: 'tui-fixture', profile_id: 'tui-profile', provider: 'openai-chat',
   base_url: `http://127.0.0.1:${server.address().port}/v1`, api_key: 'TUI_FIXTURE_KEY'}], active_model_source: 'standard', active_model_index: 0, stream_responses: true, auto_index: false,
+  opencode: {api_url: 'http://127.0.0.1:'+server.address().port+'/opencode-fixture'},
   security: {permission_level: 'full_control', permission_mode: 'default'}}));
-const environment = {...process.env, MODELSCOPE_API_KEY:'', MODELSCOPE_TOKEN:'', MODELSCOPE_ACCESS_TOKEN:'', REVERIE_TUI_MISSING_REFERENCE:'', REVERIE_APP_ROOT: appRoot, REVERIE_TUI_MODEL_KEY:'terminal-only-test-key', NO_PROXY: [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',')};
+// Isolate the verification driver's service traffic from external providers.
+const blockedProxy='http://127.0.0.1:1';
+const environment = {...process.env, HTTP_PROXY:blockedProxy, HTTPS_PROXY:blockedProxy,
+  ALL_PROXY:blockedProxy, http_proxy:blockedProxy, https_proxy:blockedProxy, all_proxy:blockedProxy,
+  OPENCODE_API_KEY:'', OPENCODE_TOKEN:'',
+  MODELSCOPE_API_KEY:'', MODELSCOPE_TOKEN:'', MODELSCOPE_ACCESS_TOKEN:'', REVERIE_TUI_MISSING_REFERENCE:'', REVERIE_APP_ROOT: appRoot, REVERIE_TUI_MODEL_KEY:'terminal-only-test-key', NO_PROXY: [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',')};
 function markPhase(label) {
   fs.writeFileSync(path.join(root, 'last-phase.txt'), label);
   if (process.env.CI) console.log('Terminal check: ' + label);
@@ -260,26 +277,46 @@ try {
   assert.equal(requests.length,marketRequestsBefore,'Terminal market management invoked a model');
   checks.push('Actual pending HTTP catalog keeps terminal commands responsive, /markets stop and Ctrl+C release it, source enable/disable/remove and no model request');
   const pasted = 'PASTED_FIRST😀\nPASTED_SECOND';
-  terminal.write(`\x1b[200~${pasted}\x1b[201~`);
-  await delay(200);
+  const checkTab = process.platform === 'win32' && coreOnly;
+  const input = checkTab ? pasted + '\r\n01234567\r\n\tX' : pasted;
+  const expected = checkTab ? pasted + '\n01234!567\n\tX' : pasted;
+  terminal.write(`\x1b[200~${input}\x1b[201~`);
+  if (checkTab) {
+    await wait(() => viewportText().split('\n').includes('    X'), 'paste shows four tab columns');
+    assert.equal(requests.length, marketRequestsBefore, 'Tab paste submitted before Enter');
+    terminal.write('\x1b[A!');
+    await wait(() => viewportText().includes('01234!567'), 'Up aligns on the visible column after a tab');
+    assert.equal(requests.length, marketRequestsBefore, 'Editing submitted a pasted prompt');
+  } else {
+    await delay(200);
+  }
   assert.equal(prompts.length, 0, `Paste submitted before Enter: ${JSON.stringify(prompts)}`);
   terminal.write('\r');
   await wait(() => completedCount() === 1, 'pasted prompt completion');
-  assert.equal(prompts[0], pasted);
-  assert.equal(messageRows().filter(message => message.role === 'Reverie').at(-1).content, `UI_REPLY:\n${pasted}`);
+  assert.equal(prompts[0], expected);
+  const pastedMessages = messageRows();
+  assert.equal(pastedMessages.filter(message => message.role === 'Reverie').at(-1).content, `UI_REPLY:\n${expected}`);
+  if (checkTab) {
+    const persisted = pastedMessages.findLast(message => message.role.toLowerCase() === 'user');
+    assert.equal(persisted?.content, expected);
+    checks.push('ConPTY paste keeps literal Tab in the request and database, with four-cell display and aligned Up navigation');
+  }
   checks.push('Bracketed paste preserves CJK/emoji and multiple lines until explicit Enter');
   const splitHostMarkers = process.env.REVERIE_TUI_SPLIT_HOST_MARKERS === '1';
+  const markerDelay = splitHostMarkers ? Number(process.env.REVERIE_TUI_SPLIT_MARKER_DELAY_MS ?? 20) : 20;
+  assert(Number.isInteger(markerDelay) && markerDelay >= 0 && markerDelay <= 250);
+  const literalPrefix = '0~';
   terminal.write(splitHostMarkers ? '\x1b[20' : '\x1b[200~');
-  await delay(20);
-  terminal.write(`${splitHostMarkers ? '0~' : ''}PASTED_中文😀\r\n`);
+  await delay(markerDelay);
+  terminal.write(`${splitHostMarkers ? '0~' : ''}${literalPrefix}PASTED_中文😀\r\n`);
   terminal.write(`SECOND_CRLF${splitHostMarkers ? '\x1b[201' : ''}`);
-  await delay(20);
+  await delay(markerDelay);
   terminal.write(splitHostMarkers ? '~' : '\x1b[201~');
   await delay(200);
   assert.equal(prompts.length, 1, 'Fragmented CRLF paste submitted before Enter');
   terminal.write('\r');
   await wait(() => completedCount() === 2, 'fragmented CRLF prompt completion');
-  assert.equal(prompts[1], 'PASTED_中文😀\nSECOND_CRLF');
+  assert.equal(prompts[1], literalPrefix + 'PASTED_中文😀\nSECOND_CRLF');
   checks.push(`${splitHostMarkers ? 'Fragmented host paste markers' : 'Fragmented paste body'} and CRLF preserve text without an automatic action`);
   terminal.write('QUESTION\r');
   await wait(() => screenText().includes('Write a custom answer'), 'three-option question panel');
@@ -298,10 +335,12 @@ try {
   assert.equal(completedCount(), 3, 'Command output was only shown after completion');
   await wait(() => completedCount() === 4, 'native terminal command completion');
   checks.push('Actual command output reaches terminal scrollback before completion');
-  terminal.write('/model\r');
-  await wait(() => viewportText().includes('Choose model'), 'model panel');
-  terminal.write('\x1b');
-  await wait(() => !viewportText().includes('Choose model'), 'model panel cancellation');
+  if (!coreOnly) {
+    terminal.write('/model\r');
+    await wait(() => viewportText().includes('Choose model'), 'model panel');
+    terminal.write('\x1b');
+    await wait(() => !viewportText().includes('Choose model'), 'model panel cancellation');
+  }
   terminal.write('/permission strict\r');
   await wait(() => JSON.parse(database.prepare('SELECT metadata FROM conversations WHERE deleted=0 ORDER BY updated_at DESC LIMIT 1').get().metadata).runtime_config.settings.security.permission_mode === 'strict', 'strict mode change');
   terminal.write('WRITE\r');
@@ -311,7 +350,7 @@ try {
   assert(!fs.existsSync(path.join(project, 'must-not-exist.txt')));
   assert.match(messageRows().filter(message => message.role === 'Reverie').at(-1).content, /PLEASE_DO_NOT_WRITE/);
   await wait(()=>viewportText().includes('tui-fixture')&&!viewportText().includes('Approve create_file?')&&!viewportText().includes('Reverie is working'),'terminal result delivery after approval');
-  checks.push('Model panel, per-conversation Strict and custom denial with no file side effect');
+  checks.push(coreOnly ? 'Per-conversation Strict and custom denial without file writes' : 'Model panel, per-conversation Strict and custom denial with no file side effect');
   display.resize(42, 12);
   const beforeResize=output.length;
   terminal.resize(42, 12);
@@ -331,6 +370,7 @@ try {
   await wait(() => screenText().includes('Retrieval: basic') && screenText().includes('共享 Rust 内核返回的终端证据。'), 'actual terminal context evidence');
   assert.equal(requests.length, modelRequests, 'Context management invoked the remote model');
   checks.push('Terminal resources, cancellable background indexing and actual shared-kernel evidence without a model request');
+  if (!coreOnly) {
   display.resize(100,26); terminal.resize(100,26);
   const configFile=path.join(appRoot,'.reverie/config.json');
   const baseUrl='http://127.0.0.1:'+server.address().port+'/v1';
@@ -578,6 +618,7 @@ try {
   } finally {
     await admin.request('shutdown'); assert.equal((await admin.closed).code,0);
   }
+  }
   terminal.write('/quit\r');
   await wait(() => terminalExit !== undefined, 'normal terminal exit');
   assert.equal(terminalExit.exitCode, 0);
@@ -593,7 +634,7 @@ try {
   checks.push('Native single-prompt JSON entry and no implicit headless authorization');
   if (serverFailure) throw serverFailure;
   report = {schema: 'reverie.rust-tui-smoke.v1', passed: true, verified_at: new Date().toISOString(), executable,
-    executable_sha256: crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), root, platform: process.platform, checks, activationRoutes,
+    executable_sha256: crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), root, platform: process.platform, mode: coreOnly ? 'core-only' : 'full', checks, activationRoutes,
     scope: 'Actual native executable and pseudoterminal input/output, shared Rust kernel, SQLite transcript and loopback model fixture; not physical keyboard/IME, GUI, DPI or full terminal acceptance.'};
 } catch (error) {
   console.error(JSON.stringify({error:String(error),terminalExit,prompts,terminal_tail:stripVTControlCharacters(output).slice(-3500)}));
@@ -616,7 +657,15 @@ try {
   await closed;
 }
 markPhase('terminal, database and server closed');
-await wait(() => {const current=conptyResources();return Object.keys(conptyBaseline).every(name=>current[name]<=conptyBaseline[name]);}, 'ConPTY MessagePort/PipeWrap returned to baseline');
+try {
+  await wait(() => {const current=conptyResources();return Object.keys(conptyBaseline).every(name=>current[name]<=conptyBaseline[name]);}, 'ConPTY MessagePort/PipeWrap returned to baseline');
+} catch (error) {
+  fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({
+    passed:false, mode:coreOnly?'core-only':'full', checks, terminalExit,
+    error:String(error), resources:{baseline:conptyBaseline, after:conptyResources()},
+  }, null, 2) + '\n');
+  throw error;
+}
 report.resources = {baseline: conptyBaseline, after: conptyResources()};
 fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify({passed: true, checks: checks.length, report: path.join(root, 'report.json')}));

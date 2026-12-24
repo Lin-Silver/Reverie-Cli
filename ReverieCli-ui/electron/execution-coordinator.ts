@@ -36,7 +36,16 @@ export class ExecutionCoordinator {
   }
   async acquire(projectRoot:string,sessionId:string,readOnly=false,queue=true,isolated=false,assistantId?:'aio'):Promise<ExecutionEntry>{
     const root=await realpath(projectRoot);let checkout=pathKey(root);let gitCheckout=false;
-    try{const result=await runGit("git",["-C",root,"rev-parse","--show-toplevel"],{windowsHide:true,timeout:10000,maxBuffer:1024*1024});checkout=pathKey(await realpath(result.stdout.trim()));gitCheckout=true;}catch{/* Non-Git projects coordinate overlapping directories. */}
+    try{
+      const result=await runGit("git",["-C",root,"rev-parse","--show-toplevel"],{windowsHide:true,timeout:10000,maxBuffer:1024*1024});
+      const toplevel=await realpath(result.stdout.trim());
+      const relative=path.relative(toplevel,root).replace(/\\/g,"/");
+      let ignored=false;
+      if(relative && !relative.startsWith("..") && !path.isAbsolute(relative)){
+        try{await runGit("git",["-C",toplevel,"check-ignore","-q","--",relative],{windowsHide:true,timeout:10000,maxBuffer:1024*1024});ignored=true;}catch{/* Not ignored by ancestor Git repository. */}
+      }
+      if(!ignored){checkout=pathKey(toplevel);gitCheckout=true;}
+    }catch{/* Non-Git projects coordinate overlapping directories. */}
     this.roots.set(pathKey(projectRoot),checkout);this.roots.set(pathKey(root),checkout);
     this.owners.set(pathKey(projectRoot),pathKey(root));
     for(const key of [pathKey(projectRoot),pathKey(root)]){if(gitCheckout)this.gitRoots.add(key);else this.gitRoots.delete(key);}

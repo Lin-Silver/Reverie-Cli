@@ -99,6 +99,12 @@ fn load(owner: &Arc<PluginLease>, component: &Component) -> Result<MarkdownDefin
         if let Err(error) = substitution::names(&configuration["arguments"]) {
             diagnostics.push(Diagnostic::new("unsupported_arguments", error.to_string()));
         }
+        if model(&configuration).is_some() {
+            diagnostics.push(Diagnostic::new(
+                "requires_host_model",
+                "The current command runner cannot override the conversation model.",
+            ));
+        }
         if configuration["user-invocable"] == false {
             diagnostics.push(Diagnostic::new(
                 "not_user_invocable",
@@ -225,6 +231,19 @@ pub fn agent_definitions(
     definitions(leases, "agent", mode)
 }
 
+impl MarkdownDefinition {
+    // Valid Markdown can still require a host adapter we do not implement yet.
+    // Keep the parsed plan for inspection, but do not advertise it as runnable.
+    pub(crate) fn host_command_available(&self) -> bool {
+        self.identity.kind == "command"
+            && self.supported()
+            && !self
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.starts_with("requires_host_"))
+    }
+}
+
 pub fn augment_commands(catalog: &mut Value, leases: &[Arc<PluginLease>]) -> Result<()> {
     let mode = catalog["mode"]
         .as_str()
@@ -256,7 +275,7 @@ pub fn augment_commands(catalog: &mut Value, leases: &[Arc<PluginLease>]) -> Res
         if collision {
             diagnostics.push(Diagnostic::new("core_command_collision", "An existing catalogue row owns this exact command; it was preserved and the plugin component is unavailable."));
         }
-        let available = definition.supported() && !collision;
+        let available = definition.host_command_available() && !collision;
         items.push(json!({"id":format!("plugin:{}:command:{}",definition.identity.plugin_id,encoded(&definition.identity.name)),
             "command":command,"section":"Plugins","summary":definition.description,
             "overview":definition.configuration["argument-hint"].as_str().unwrap_or_default(),

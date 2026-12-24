@@ -231,6 +231,34 @@ impl LocalModels {
         Ok(())
     }
 
+    fn inference_guard(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        reason: &'static str,
+    ) -> Result<MutexGuard<'_, ModelState>> {
+        // An unrelated BGE batch can own the model for seconds. Poll only
+        // while contended, without spinning or interrupting that batch.
+        loop {
+            match self.state.try_lock() {
+                Ok(state) => {
+                    if cancelled() {
+                        return Err(reason.into());
+                    }
+                    return Ok(state);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if cancelled() {
+                        return Err(reason.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err("Semantic model lock was poisoned.".into());
+                }
+            }
+        }
+    }
+
     pub fn embed(
         &self,
         texts: &[String],
@@ -243,10 +271,10 @@ impl LocalModels {
         if cancelled() {
             return Err("Semantic embedding cancelled.".into());
         }
-        let mut state = lock(&self.state)?;
-        if cancelled() {
-            return Err("Semantic embedding cancelled while waiting for a model.".into());
-        }
+        let mut state = self.inference_guard(
+            cancelled,
+            "Semantic embedding cancelled while waiting for a model.",
+        )?;
         self.ensure_embedding(&mut state)?;
         let inputs = texts
             .iter()
@@ -308,10 +336,10 @@ impl LocalModels {
         if cancelled() {
             return Err("Semantic reranking cancelled.".into());
         }
-        let mut state = lock(&self.state)?;
-        if cancelled() {
-            return Err("Semantic reranking cancelled while waiting for a model.".into());
-        }
+        let mut state = self.inference_guard(
+            cancelled,
+            "Semantic reranking cancelled while waiting for a model.",
+        )?;
         self.ensure_reranker(&mut state)?;
         if cancelled() {
             return Err("Semantic reranking cancelled while loading a model.".into());
@@ -377,5 +405,86 @@ impl LocalModels {
             json!({"loaded":true,"models":self.status()?,"ort_build_info":ort::info(),"vector_dimensions":vectors.iter().map(Vec::len).collect::<Vec<_>>(),
             "vector_norms":vectors.iter().map(|vector|vector.iter().map(|value|value*value).sum::<f32>().sqrt()).collect::<Vec<_>>(),"reranked":scores,"elapsed_ms":started.elapsed().as_secs_f64()*1000.0}),
         )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_models() -> LocalModels {
+    let model = resources::Model {
+        id: "unused".into(),
+        revision: String::new(),
+        onnx: String::new(),
+        tokenizer_directory: String::new(),
+        max_length: 512,
+        precision: "fp32".into(),
+    };
+    let bundle = VerifiedBundle {
+        directory: Default::default(),
+        digest: "7".repeat(64),
+        manifest: resources::Manifest {
+            schema: String::new(),
+            version: String::new(),
+            platform: String::new(),
+            architecture: String::new(),
+            dimensions: 384,
+            runtime: resources::Runtime {
+                version: String::new(),
+                api_version: 24,
+                library: String::new(),
+            },
+            embedding: model.clone(),
+            reranker: model,
+            files: Default::default(),
+            licenses: Vec::new(),
+            provenance: Value::Null,
+        },
+    };
+    LocalModels::new(bundle, Device::Cpu, 1).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn queued_inference_can_cancel_before_the_active_request_releases_the_model() {
+        // No native session is needed: a queued request must never reach model loading.
+        let models = test_models();
+        for rerank in [false, true] {
+            let busy = models.state.lock().unwrap();
+            let (send, recv) = mpsc::channel();
+            let (started, ready) = mpsc::channel();
+            let models = &models;
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let polls = std::cell::Cell::new(0);
+                    let cancelled = || {
+                        polls.set(polls.get() + 1);
+                        if polls.get() == 1 {
+                            started.send(()).unwrap();
+                        }
+                        // Stay live through the first failed acquisition.
+                        polls.get() >= 3
+                    };
+                    let input = ["fixture".to_owned()];
+                    let error = if rerank {
+                        models.rerank("query", &input, &cancelled).unwrap_err()
+                    } else {
+                        models.embed(&input, true, &cancelled).unwrap_err()
+                    };
+                    let _ = send.send(error.to_string());
+                });
+                let began = ready.recv_timeout(Duration::from_secs(5));
+                let result = recv.recv_timeout(Duration::from_secs(2));
+                drop(busy);
+                began.unwrap();
+                assert!(
+                    result
+                        .expect("queued inference remained blocked")
+                        .contains("cancelled")
+                );
+            });
+        }
     }
 }

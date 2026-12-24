@@ -1,0 +1,20 @@
+// Compile-time contract only: these are returned catalogue metadata, not generation proof.
+import type { CoreResponse } from "./core-protocol";
+import type { ImageModelRecord, ImageModelSource, ImageModelSourcesState } from "./types";
+type Expect<T extends true> = T;
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type ImageCatalog = CoreResponse<"getImageModelSources">["imageModels"];
+type VideoCatalog = CoreResponse<"getVideoModelSources">["videoModels"];
+type Row = ImageCatalog["sources"][number]["models"][number];
+type Source = VideoCatalog["sources"][number];
+export type CatalogOrigin = Expect<Equal<Row["metadata_source"], "provider_catalog" | "configured_default" | undefined>>;
+export type CatalogCapability = Expect<Equal<Row["capability_verified"], false | undefined>>;
+export type CatalogCache = Expect<Equal<Source["catalog_current"], boolean | undefined>>;
+export type CatalogImage = Expect<Equal<ImageCatalog, ImageModelSourcesState>>;
+export type CatalogVideo = Expect<Equal<VideoCatalog, ImageModelSourcesState>>;
+export type RefreshImage = Expect<Equal<CoreResponse<"refreshImageModelSources">["imageModels"], ImageCatalog>>;
+export type RefreshVideo = Expect<Equal<CoreResponse<"refreshVideoModelSources">["videoModels"], VideoCatalog>>;
+export type SelectImage = Expect<Equal<CoreResponse<"selectImageModel">["imageModels"], ImageCatalog>>;
+export type SelectVideo = Expect<Equal<CoreResponse<"selectVideoModel">["videoModels"], VideoCatalog>>;
+export type LegacyRow = Expect<Omit<ImageModelRecord, "metadata_source" | "capability_verified"> extends Row ? true : false>;
+export type LegacySource = Expect<Omit<ImageModelSource, "catalog_current"> extends Source ? true : false>;

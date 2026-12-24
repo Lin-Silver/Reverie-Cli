@@ -60,32 +60,114 @@ fn defaults() -> Value {
     json!({"objective":"","delivery_mode":"full_delivery","complexity_tier":"tier3","contract_summary":"","user_requested_implementation":true,"contract_confirmed":false,"contract_confirmation":null,"confirmation_notes":"","master_document_path":"artifacts/Master Document.md","appendix_paths":[],"success_criteria":[],"constraints":[],"document_manifest":[],"slices":[],"verifications":[],"blockers":[],"checkpoints":[],"created_at":crate::session::now(),"updated_at":crate::session::now(),"last_action":"","final_report_path":"artifacts/atlas/final_delivery_report.md","native_revision":0})
 }
 
-fn load(root: &Path) -> Result<Value> {
-    let path = safe_path(root, STATE)?;
-    let state = if path.is_file() {
-        read_json(&path)?
-    } else {
-        defaults()
-    };
-    for key in [
-        "slices",
-        "verifications",
-        "blockers",
-        "checkpoints",
-        "appendix_paths",
-        "success_criteria",
-        "constraints",
-    ] {
-        if state.get(key).is_some_and(|field| !field.is_array()) {
-            return Err(format!("Invalid Atlas {key}; original state was preserved.").into());
+const SLICE_STATUSES: &[&str] = &[
+    "planned",
+    "in_progress",
+    "completed",
+    "blocked",
+    "cancelled",
+];
+const SLICE_LISTS: &[&str] = &[
+    "document_paths",
+    "implementation_targets",
+    "verification_plan",
+    "verification_results",
+    "delivered_changes",
+    "open_questions",
+    "dependencies",
+];
+
+fn valid_contract_kind(state: &Value) -> bool {
+    matches!(
+        state["delivery_mode"].as_str(),
+        Some("research_only" | "documentation_only" | "full_delivery" | "session_continuation")
+    ) && matches!(
+        state["complexity_tier"].as_str(),
+        Some("tier1" | "tier2" | "tier3" | "tier4")
+    )
+}
+
+// Older ledgers may omit fields. Only absent fields get defaults: malformed
+// values must not turn into an empty plan, a closed blocker or revision zero.
+fn valid_lists(item: &Value, keys: &[&str]) -> bool {
+    keys.iter().all(|key| {
+        item.get(*key).is_none_or(|value| {
+            value.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()))
+            })
+        })
+    })
+}
+
+fn validate_records(state: &Value, key: &str, valid: impl Fn(&Value) -> bool) -> Result<()> {
+    let records = state[key]
+        .as_array()
+        .ok_or_else(|| format!("Invalid Atlas {key}; original state was preserved."))?;
+    for (index, item) in records.iter().enumerate() {
+        if !item.is_object() || !valid(item) {
+            return Err(
+                format!("Invalid Atlas {key}[{index}]; original state was preserved.").into(),
+            );
         }
     }
-    let mut merged = defaults();
-    merged
+    Ok(())
+}
+
+fn load(root: &Path) -> Result<Value> {
+    let path = safe_path(root, STATE)?;
+    let mut state = defaults();
+    if !path.is_file() {
+        return Ok(state);
+    }
+    let mut saved = read_json(&path)?;
+    state
         .as_object_mut()
         .unwrap()
-        .extend(state.as_object().unwrap().clone());
-    Ok(merged)
+        .append(saved.as_object_mut().unwrap());
+    if !state["native_revision"].is_u64()
+        || !state["user_requested_implementation"].is_boolean()
+        || !state["contract_confirmed"].is_boolean()
+        || !valid_contract_kind(&state)
+        || !valid_lists(
+            &state,
+            &["appendix_paths", "success_criteria", "constraints"],
+        )
+    {
+        return Err("Invalid Atlas contract or revision; original state was preserved.".into());
+    }
+    validate_records(&state, "slices", |item| {
+        !text(item, "slice_id").is_empty()
+            && !text(item, "title").is_empty()
+            && item["status"]
+                .as_str()
+                .is_some_and(|s| SLICE_STATUSES.contains(&s))
+            && valid_lists(item, SLICE_LISTS)
+    })?;
+    validate_records(&state, "blockers", |item| {
+        !text(item, "blocker_id").is_empty()
+            && matches!(item["status"].as_str(), Some("open" | "resolved"))
+            && valid_lists(item, &["impacted_slices", "unblockers"])
+    })?;
+    validate_records(&state, "verifications", |item| {
+        !text(item, "slice_id").is_empty()
+            && !text(item, "summary").is_empty()
+            && item["passed"].is_boolean()
+            && valid_lists(item, &["evidence_paths"])
+            && item.get("evidence_hashes").is_none_or(|hashes| {
+                hashes
+                    .as_object()
+                    .is_some_and(|map| map.values().all(Value::is_string))
+            })
+    })?;
+    validate_records(&state, "checkpoints", |item| {
+        item["summary"].is_string() && valid_lists(item, &["open_risks", "updated_docs"])
+    })?;
+    validate_records(&state, "document_manifest", |item| {
+        !text(item, "path").is_empty() && item["exists"].is_boolean()
+    })?;
+    Ok(state)
 }
 
 pub(super) fn guidance(root: &Path, configuration: &Value) -> Result<String> {
@@ -253,15 +335,7 @@ fn apply_contract(root: &Path, state: &mut Value, args: &Value) -> Result<()> {
     if text(state, "objective").is_empty() {
         return Err("Atlas objective is required.".into());
     }
-    if ![
-        "research_only",
-        "documentation_only",
-        "full_delivery",
-        "session_continuation",
-    ]
-    .contains(&text(state, "delivery_mode"))
-        || !["tier1", "tier2", "tier3", "tier4"].contains(&text(state, "complexity_tier"))
-    {
+    if !valid_contract_kind(state) {
         return Err("Invalid Atlas delivery mode or complexity tier.".into());
     }
     if let Some(value) = args.get("user_requested_implementation") {
@@ -300,7 +374,7 @@ pub(crate) fn confirmation_request(root: &Path, args: &Value) -> Result<Confirma
         return Err("Atlas confirmation can only be requested for register_contract.".into());
     }
     let state = load(root)?;
-    let expected_revision = state["native_revision"].as_u64().unwrap_or(0);
+    let expected_revision = state["native_revision"].as_u64().unwrap();
     let mut candidate = state;
     apply_contract(root, &mut candidate, args)?;
     let create_placeholders = args["create_placeholders"] == true;
@@ -584,6 +658,48 @@ fn assess(root: &Path, state: &Value) -> Result<Value> {
     )
 }
 
+fn report_destination(root: &Path, state: &Value, requested: &str) -> Result<PathBuf> {
+    let target: PathBuf = safe_path(root, requested)?.components().collect();
+    let canonical_target = fs::canonicalize(&target).ok();
+    let mut protected = [
+        text(state, "master_document_path"),
+        STATE,
+        "artifacts/atlas/native.lock",
+        "artifacts/atlas/delivery_tracker.md",
+        "artifacts/task.md",
+        "artifacts/atlas/resume_index.md",
+        "artifacts/atlas/delivery_charter.md",
+        "artifacts/atlas/document_manifest.json",
+        "artifacts/atlas/document_manifest.md",
+        "artifacts/atlas/handoff_summary.md",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    protected.extend(strings(state, "appendix_paths")?);
+    for entry in state["verifications"].as_array().unwrap() {
+        protected.extend(strings(entry, "evidence_paths")?);
+        if let Some(hashes) = entry["evidence_hashes"].as_object() {
+            protected.extend(hashes.keys().cloned());
+        }
+    }
+    for relative in protected {
+        let input: PathBuf = safe_path(root, &relative)?.components().collect();
+        let names_match = target == input;
+        #[cfg(windows)]
+        let names_match = names_match
+            || target.to_string_lossy().to_lowercase() == input.to_string_lossy().to_lowercase();
+        let existing_alias = canonical_target.as_ref().is_some_and(|canonical| {
+            fs::canonicalize(&input).is_ok_and(|resolved| resolved == *canonical)
+        });
+        if names_match || existing_alias {
+            return Err(format!(
+                "Atlas report destination conflicts with a protected document, evidence or workspace file: {relative}. Choose a separate report path."
+            ).into());
+        }
+    }
+    Ok(target)
+}
+
 fn render(root: &Path, state: &Value) -> Result<()> {
     let mut tracker = format!(
         "# Atlas Delivery Tracker\n\n{}\n\n",
@@ -675,7 +791,11 @@ fn execute_inner(
         return Err("Atlas contract confirmation was cancelled before commit.".into());
     }
     let mut state = load(root)?;
-    let starting_revision = state["native_revision"].as_u64().unwrap_or(0);
+    let starting_revision = state["native_revision"].as_u64().unwrap();
+    // Reject overflow before an action writes a report, checkpoint or placeholder.
+    let next_revision = starting_revision
+        .checked_add(1)
+        .ok_or("Atlas revision overflow.")?;
     match action {
         "bootstrap_delivery" | "register_contract" => {
             apply_contract(root, &mut state, args)?;
@@ -765,15 +885,7 @@ fn execute_inner(
                 .unwrap();
             if args.get("status").is_some() {
                 let status = text(args, "status");
-                if ![
-                    "planned",
-                    "in_progress",
-                    "completed",
-                    "blocked",
-                    "cancelled",
-                ]
-                .contains(&status)
-                {
+                if !SLICE_STATUSES.contains(&status) {
                     return Err("Invalid Atlas slice status.".into());
                 }
                 slice["status"] = json!(status);
@@ -783,15 +895,7 @@ fn execute_inner(
                     slice[key] = json!(text(args, key));
                 }
             }
-            for key in [
-                "document_paths",
-                "implementation_targets",
-                "verification_plan",
-                "verification_results",
-                "delivered_changes",
-                "open_questions",
-                "dependencies",
-            ] {
+            for &key in SLICE_LISTS {
                 if args.get(key).is_some() {
                     slice[key] = json!(strings(args, key)?);
                 }
@@ -874,6 +978,12 @@ fn execute_inner(
             )?;
         }
         "prepare_final_report" => {
+            let report = if text(args, "report_path").is_empty() {
+                text(&state, "final_report_path")
+            } else {
+                text(args, "report_path")
+            };
+            let destination = report_destination(root, &state, report)?;
             let assessment = assess(root, &state)?;
             if args["strict"] != false && assessment["ready"] != true {
                 return Err(format!(
@@ -882,13 +992,8 @@ fn execute_inner(
                 )
                 .into());
             }
-            let report = if text(args, "report_path").is_empty() {
-                text(&state, "final_report_path")
-            } else {
-                text(args, "report_path")
-            };
             write_bytes(
-                &safe_path(root, report)?,
+                &destination,
                 format!(
                     "# Atlas Delivery Report\n\n{}\n\n{}\n",
                     text(&state, "objective"),
@@ -903,13 +1008,7 @@ fn execute_inner(
     }
     state["updated_at"] = json!(crate::session::now());
     state["last_action"] = json!(action);
-    state["native_revision"] = json!(
-        state["native_revision"]
-            .as_u64()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("Atlas revision overflow.")?
-    );
+    state["native_revision"] = json!(next_revision);
     if cancelled() {
         return Err("Atlas contract confirmation was cancelled before commit.".into());
     }
@@ -921,6 +1020,92 @@ fn execute_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_persisted_atlas_records_fail_without_rewriting_originals() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let master = p.join("artifacts/Master Document.md");
+        write_bytes(&master, "# 原始研究 😀\r\n\r\n  保留资料  \r\n".as_bytes()).unwrap();
+        let original = fs::read(&master).unwrap();
+        for state in [
+            json!({"slices":[null]}),
+            json!({"slices":[{"slice_id":"slice-001","title":"First","status":"unknown"}]}),
+            json!({"slices":[{"slice_id":"slice-001","title":"First","status":"planned","dependencies":[false]}]}),
+            json!({"blockers":[{"blocker_id":"b1","status":"unknown"}]}),
+            json!({"verifications":[false]}),
+            json!({"checkpoints":["lost"]}),
+            json!({"document_manifest":{}}),
+            json!({"native_revision":-1}),
+            json!({"native_revision":"3"}),
+        ] {
+            let bytes = serde_json::to_vec_pretty(&state).unwrap();
+            write_bytes(&p.join(STATE), &bytes).unwrap();
+            assert!(guidance(p, &json!({})).is_err(), "{state}");
+            assert!(
+                execute(
+                    &json!({"action":"checkpoint_delivery","summary":"Resume"}),
+                    p
+                )
+                .is_err(),
+                "{state}"
+            );
+            assert_eq!(fs::read(p.join(STATE)).unwrap(), bytes);
+            assert_eq!(fs::read(&master).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn exhausted_revision_cannot_replace_a_saved_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let handoff = root.path().join("artifacts/atlas/handoff_summary.md");
+        let state = json!({"native_revision":u64::MAX});
+        write_json(&root.path().join(STATE), &state).unwrap();
+        write_bytes(&handoff, b"original handoff").unwrap();
+        let result = execute(
+            &json!({"action":"checkpoint_delivery","summary":"replacement"}),
+            root.path(),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("revision overflow")
+        );
+        assert_eq!(fs::read(handoff).unwrap(), b"original handoff");
+        assert_eq!(read_json(&root.path().join(STATE)).unwrap(), state);
+    }
+
+    #[test]
+    fn legacy_partial_atlas_state_keeps_unknown_fields_and_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let state = json!({
+            "objective":"旧交付 😀",
+            "slices":[{"slice_id":"slice-001","title":"原计划","status":"planned"}],
+            "verifications":[{"slice_id":"slice-001","verification_id":"v1","summary":"旧记录","passed":true,"evidence_paths":["一.txt"]}],
+            "document_manifest":[{"path":"一.txt","exists":true,"role":"appendix","sections":[]}],
+            "checkpoints":[{"checkpoint_id":"c1","summary":"原进度","open_risks":[]}],
+            "legacy_metadata":{"原件":true}
+        });
+        let bytes = serde_json::to_vec(&state).unwrap();
+        write_bytes(&root.path().join(STATE), &bytes).unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded["native_revision"], 0);
+        assert_eq!(loaded["slices"], state["slices"]);
+        assert_eq!(fs::read(root.path().join(STATE)).unwrap(), bytes);
+        execute(
+            &json!({"action":"checkpoint_delivery","summary":"Explicit legacy resume"}),
+            root.path(),
+        )
+        .unwrap();
+        let resumed = load(root.path()).unwrap();
+        assert_eq!(resumed["native_revision"], 1);
+        assert_eq!(resumed["legacy_metadata"], state["legacy_metadata"]);
+        assert_eq!(resumed["slices"], state["slices"]);
+        assert_eq!(resumed["verifications"], state["verifications"]);
+        assert_eq!(resumed["document_manifest"], state["document_manifest"]);
+        assert_eq!(resumed["checkpoints"][0], state["checkpoints"][0]);
+    }
 
     #[test]
     fn slice_dependencies_and_open_blockers_prevent_premature_execution() {
@@ -1361,6 +1546,70 @@ mod tests {
                 .iter()
                 .any(|item| item.as_str().unwrap().contains("No implementation slice"))
         );
+    }
+
+    #[test]
+    fn atlas_report_does_not_replace_registered_originals_or_its_state() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let master = "sources/图书馆.md";
+        let appendix = "sources/附录.md";
+        let evidence = "sources/读回.txt";
+        let sources = [
+            (master, "\u{feff}# 台账\r\n\r\n封存原文 😀\r\n"),
+            (appendix, "# 附录\r\n\r\n已有原件\r\n"),
+            (evidence, "独立记录\r\n"),
+        ];
+        for (path, original) in sources {
+            write_bytes(&p.join(path), original.as_bytes()).unwrap();
+        }
+        execute(
+            &json!({"action":"bootstrap_delivery","objective":"Preserve archived records",
+            "delivery_mode":"research_only","user_requested_implementation":false,
+            "master_document_path":master,"appendix_paths":[appendix],
+            "success_criteria":["Preserve archived records"]}),
+            p,
+        )
+        .unwrap();
+        execute(
+            &json!({"action":"plan_slices","slice_titles":["Inspect originals"]}),
+            p,
+        )
+        .unwrap();
+        execute(&json!({"action":"record_verification","slice_id":"slice-001","summary":"Preserve archived records","passed":true,"evidence_paths":[evidence]}), p).unwrap();
+        let saved = fs::read(p.join(STATE)).unwrap();
+        let mut conflicts = vec![
+            master.to_owned(),
+            appendix.into(),
+            evidence.into(),
+            STATE.into(),
+            "artifacts/atlas/delivery_tracker.md".into(),
+            "sources/./图书馆.md".into(),
+        ];
+        conflicts.push(p.join(master).to_str().unwrap().to_owned());
+        #[cfg(windows)]
+        conflicts.push(r"SOURCES\图书馆.MD".into());
+        for (index, path) in conflicts.iter().enumerate() {
+            let error = execute(
+                &json!({"action":"prepare_final_report","strict":index % 2 == 0,
+                "report_path":path}),
+                p,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("protected"), "{error}");
+            assert_eq!(fs::read(p.join(STATE)).unwrap(), saved);
+            for (path, original) in sources {
+                assert_eq!(fs::read(p.join(path)).unwrap(), original.as_bytes());
+            }
+        }
+        let export = json!({"action":"prepare_final_report","report_path":"delivery/resume.md"});
+        execute(&export, p).unwrap();
+        let report = fs::read(p.join("delivery/resume.md")).unwrap();
+        execute(&export, p).unwrap();
+        assert_eq!(fs::read(p.join("delivery/resume.md")).unwrap(), report);
+        for (path, original) in sources {
+            assert_eq!(fs::read(p.join(path)).unwrap(), original.as_bytes());
+        }
     }
 
     #[test]

@@ -364,6 +364,21 @@ impl KernelHost {
         let turn = client
             .chat(&model, &config, &messages, &[], &request.cancel, |_| {})
             .await?;
+        // Inference is already complete, even if forwarding is later declined.
+        // Never bill the preflight context estimate or trigger a retry on a
+        // ledger error. Match ordinary chat's child and review exclusions.
+        if run.child.is_none()
+            && !run.acceptance_review
+            && !turn.usage.is_null()
+            && lock(&run.store)?
+                .record_mcp_sampling_usage(&request.binding, &model, &turn.usage)
+                .is_err()
+        {
+            emit(
+                json!({"type":"token.statistics.warning","source":"mcp_sampling",
+                "message":"Could not preserve provider usage for this request."}),
+            );
+        }
         if !turn.tool_calls.is_empty() {
             return Err(
                 "MCP sampling returned unadvertised tool calls; no tool was executed.".into(),

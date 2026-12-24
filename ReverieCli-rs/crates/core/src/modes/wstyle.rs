@@ -516,7 +516,7 @@ pub(crate) fn select_binding(
 }
 
 fn help() -> &'static str {
-    "/wstyle list | show <id> | current\n/wstyle use <id...> | add <id> | remove <id> | off\n/wstyle new <id> [--from <id>]\n/wstyle inherit\n/wstyle review [<novel-id>] [--chapter <n>]\n/wstyle extract <new-id> --sample <path> [--sample <path>...] [--layer <layer>]\nSelections accept --global or --novel <id>; they apply from the next generation. review/extract explicitly send bounded source text to the current model."
+    "/wstyle list | show <id> | current\n/wstyle use <id...> | add <id> | remove <id> | off\n/wstyle new <id> [--from <id>]\n/wstyle inherit [--novel <id>]\n/wstyle review [<novel-id>] [--chapter <n>]\n/wstyle extract <new-id> --sample <path> [--sample <path>...] [--layer <layer>]\nuse/add/remove/off accept --global or --novel <id>; changes apply from the next generation. off explicitly disables cards for the chosen scope.\ninherit restores application defaults for a bound novel or one selected with --novel <id>; it does not accept --global. review/extract explicitly send bounded source text to the current model."
 }
 
 pub(crate) fn offline(
@@ -962,7 +962,7 @@ mod tests {
             &command("review --chapter 1").unwrap(),
         )
         .unwrap();
-        let valid = json!({"summary":"动作的意义需要结合前章。","issues":[{"line_start":1,"line_end":1,"quote":"她把钥匙放在桌上。","category":"character","impact":"缺少片段内的动机。","suggestion":"结合已确认事实补足动作意图。","wstyle_ids":[]}],"limitations":["本次只见局部原文。"]});
+        let valid = json!({"summary":"动作的意义需要结合前章。","issues":[{"line_start":1,"line_end":2,"quote_line_locations":[999],"quote_line_count":999,"quote_line_locations_truncated":true,"quote":"她把钥匙放在桌上。","category":"character","impact":"缺少片段内的动机。","suggestion":"结合已确认事实补足动作意图。","wstyle_ids":[]}],"limitations":["本次只见局部原文。"]});
         model_result(
             &prepared,
             &serde_json::to_string(&valid).unwrap(),
@@ -970,6 +970,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&source).unwrap(), original);
+        let report = read_json(&prepared.folder.join("report.json")).unwrap();
+        assert_eq!(report["deterministic"]["passed"], false);
+        let markdown = fs::read_to_string(prepared.folder.join("report.md")).unwrap();
+        assert!(markdown.contains("状态：本次机械检查未通过"));
+        assert!(markdown.contains("不评价文学质量，不确认章节提交或全稿交付"));
+        assert!(markdown.contains("## 主观编辑建议"));
+        assert!(markdown.contains("## 审稿资料范围"));
+        assert!(markdown.contains("纳入的前章摘要（章节编号）：无（本次报告未纳入前章摘要）"));
+        assert!(markdown.contains("零省略记录不证明资料完整"));
+        assert!(markdown.contains("本次报告所列有效风格卡：无（报告明确未列有效卡）"));
+        assert!(markdown.contains("本条建议引用风格卡：无（未引用）"));
+        assert!(markdown.contains("引用不证明作品符合风格"));
+        let issue = &report["model_review"]["issues"][0];
+        assert_eq!(issue["line_start"], 1);
+        assert_eq!(issue["line_end"], 2);
+        assert_eq!(issue["quote_line_locations"], json!([1]));
+        assert_eq!(issue["quote_line_count"], 1);
+        assert_eq!(issue["quote_line_locations_truncated"], false);
+        assert!(
+            fs::read_to_string(prepared.folder.join("report.md"))
+                .unwrap()
+                .contains("\u{5b9e}\u{9645}\u{5f15}\u{7528}\u{884c}\u{ff1a}[1]")
+        );
         assert_eq!(
             latest_review(&novel, 1, "她把钥匙放在桌上。\n窗边的人选择了离开。")
                 .unwrap()

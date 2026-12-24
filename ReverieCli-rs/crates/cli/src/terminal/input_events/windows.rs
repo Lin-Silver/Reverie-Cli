@@ -6,8 +6,8 @@ use std::{
 };
 use termwiz::input::{InputEvent, InputParser, KeyCode as NativeKey, Modifiers};
 use windows_sys::Win32::System::Console::{
-    ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
-    ReadConsoleW, STD_INPUT_HANDLE, SetConsoleMode,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, INPUT_RECORD, PeekConsoleInputW,
+    ReadConsoleInputW, ReadConsoleW, STD_INPUT_HANDLE, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
 };
 
 pub struct InputEvents {
@@ -25,8 +25,8 @@ fn escape_deadline(text: &str) -> Option<Instant> {
 
 impl InputEvents {
     pub fn new() -> io::Result<Self> {
-        // VT input exposes terminal sequences through ReadConsole, not low-level
-        // INPUT_RECORDs; keep the synchronous read guarded by the input count.
+        // Keep keyboard input in the VT stream, including split paste sequences.
+        // Native resize records are handled separately in poll.
         let console = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         let mut saved_mode = 0;
         if unsafe { GetConsoleMode(console, &mut saved_mode) } == 0
@@ -58,9 +58,29 @@ impl InputEvents {
             if let Some(event) = self.queue.pop_front() {
                 return Ok(Some(event));
             }
+            let mut record = INPUT_RECORD::default();
             let mut count = 0;
-            if unsafe { GetNumberOfConsoleInputEvents(self.console as _, &mut count) } == 0 {
+            if unsafe { PeekConsoleInputW(self.console as _, &mut record, 1, &mut count) } == 0 {
                 return Err(io::Error::last_os_error());
+            }
+            // ConPTY queues resize records even without ENABLE_WINDOW_INPUT.
+            // ReadConsoleW discards them and waits for a key. This is the sole
+            // input reader: consume only an already-peeked resize record.
+            if count == 1 && u32::from(record.EventType) == WINDOW_BUFFER_SIZE_EVENT {
+                let mut read = 0;
+                if unsafe { ReadConsoleInputW(self.console as _, &mut record, 1, &mut read) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if read != 1 || u32::from(record.EventType) != WINDOW_BUFFER_SIZE_EVENT {
+                    return Err(io::Error::other(
+                        "Console resize record changed while reading",
+                    ));
+                }
+                let size = unsafe { record.Event.WindowBufferSizeEvent.dwSize };
+                return Ok(Some(Event::Resize(
+                    size.X.max(1) as u16,
+                    size.Y.max(1) as u16,
+                )));
             }
             if count > 0 {
                 let mut buffer = [0u16; 128];

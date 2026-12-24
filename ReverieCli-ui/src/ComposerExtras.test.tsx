@@ -65,3 +65,38 @@ it("does not preview changed copy bytes under the old hash", async () => {
   fireEvent.keyDown(within(dialog).getByRole("button", { name: "关闭" }), { key: "Escape", isComposing: true });
   expect(screen.getByRole("dialog")).toBeTruthy(); await user.keyboard("{Escape}"); expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("names failed and cancelled attachment chips even without an error detail", () => {
+  const workbench = vi.fn();
+  Object.defineProperty(window, "reverie", { configurable: true, value: { workbench } });
+  const items: ComposerAttachment[] = [
+    { name: "failed.txt", relativePath: "failed.txt", size: 0, status: "failed" },
+    { name: "cancelled.txt", relativePath: "cancelled.txt", size: 0, status: "cancelled" },
+    { name: "ready.txt", relativePath: "ready.txt", size: 0, status: "ready" },
+    { name: "legacy.txt", relativePath: "legacy.txt", size: 0 },
+  ];
+  render(<InputContext.Provider value={controls}><AttachmentCards items={items} remove={vi.fn()} /></InputContext.Provider>);
+  expect(screen.getByRole("button", { name: /failed\.txt.*\u5931\u8d25/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /cancelled\.txt.*\u5df2\u53d6\u6d88/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /(?:ready|legacy)\.txt.*(?:\u5931\u8d25|\u5df2\u53d6\u6d88)/ })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(workbench).not.toHaveBeenCalled();
+});
+
+it("shows an exact small byte count, distinguishing a measured zero from placeholders", () => {
+  const workbench = vi.fn();
+  Object.defineProperty(window, "reverie", { configurable: true, value: { workbench } });
+  const items: ComposerAttachment[] = [
+    { ...image, id: "single", name: "single", size: 1 },
+    { ...image, id: "empty", name: "empty", size: 0 },
+    { ...image, id: "mention", name: "mention", size: 0, version: undefined },
+    { ...image, id: "larger", name: "larger", size: 1536 },
+    { ...image, id: "invalid", name: "invalid", size: -1 },
+  ];
+  render(<InputContext.Provider value={controls}><AttachmentCards items={items} remove={vi.fn()} /></InputContext.Provider>);
+  for (const [name, label] of [["single", "1 B"], ["empty", "0 B"], ["mention", "未知"], ["larger", "1.5 KiB"], ["invalid", "未知"]]) {
+    const opener = screen.getByText(name, { selector: "strong" }).closest("button");
+    expect(opener?.textContent).toContain(label);
+  }
+  expect(workbench).not.toHaveBeenCalled();
+});

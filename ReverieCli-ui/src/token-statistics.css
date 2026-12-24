@@ -4,15 +4,19 @@
 .token-statistics h2 { font-size: 1rem; }
 .token-statistics p { color: var(--muted); line-height: 1.5; }
 .token-statistics-head { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 12px; }
-.token-statistics-head p, .token-chart > p { margin-top: 5px; }
+.token-statistics-head p, .token-chart > p, .token-ranking-main > p { margin-top: 5px; }
 .token-fields, .token-summary, .token-charts { display: grid; gap: 12px; }
 .token-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr)); align-items: end; }
 .token-fields label, .token-price-model { display: grid; gap: 5px; min-width: 0; color: var(--text-2); font-size: var(--font-small); }
 .token-fields :is(input, select), .token-price-model select { min-width: 0; width: 100%; min-height: 36px; padding: 5px 8px; background: var(--panel); color: var(--text); border: 1px solid var(--border-strong); border-radius: 7px; font: inherit; }
 .token-fields input[type="date"] { color-scheme: dark; }
 [data-theme="light"] .token-fields input[type="date"] { color-scheme: light; }
-.token-summary { grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); }
-.token-summary > div, .token-chart, .token-notice { min-width: 0; border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: var(--panel); }
+.token-summary { grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr)); }
+.token-summary > div, .token-chart, .token-notice { min-width: 0; border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; background: var(--panel); box-shadow: inset 0 1px 0 #ffffff08, 0 1px 3px #0000000d; transition: border-color 150ms ease, box-shadow 150ms ease; }
+.token-summary > div:hover { border-color: color-mix(in srgb, var(--border-strong) 85%, var(--accent-2) 15%); }
+.token-code-changes-card dd { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 8px; }
+.token-code-changes-card .diff-stat-badge { font-size: 1rem; padding: 4px 10px; }
+.token-code-changes-meta { font-size: var(--font-caption); font-weight: 450; color: var(--muted); }
 .token-summary dt, .token-breakdown-values dt, .token-provenance dt { color: var(--muted); font-size: var(--font-small); }
 .token-summary dd { margin-top: 4px; font-size: 1.3rem; font-weight: 650; overflow-wrap: anywhere; }
 .token-summary dd, .token-model-value, .token-chart-data td { font-variant-numeric: tabular-nums; }
@@ -29,6 +33,7 @@
 .token-part-input { background: var(--accent-2); }
 .token-part-cache { background: var(--green); }
 .token-part-output { background: var(--amber); }
+.token-part-unclassified { background: var(--muted); }
 .token-swatch { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
 .token-breakdown-values, .token-provenance { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr)); gap: 8px; padding: 8px 0; }
 .token-model-ranking { display: grid; gap: 4px; margin-top: 8px; }
@@ -41,3 +46,9 @@
 .token-ranking-bar > span { background: var(--accent-2); }
 .token-pricing { display: grid; gap: 10px; }
 .token-price-model { max-width: 360px; }
+
+.token-model-comparison { margin-top: 12px; }
+.token-comparison-scroll { max-width: 100%; overflow-x: auto; }
+.token-comparison-scroll th[scope="row"] { overflow-wrap: anywhere; }
+.token-comparison-scroll th[scope="row"] small { display: block; color: var(--muted); font-weight: 400; }
+.token-comparison-pages { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

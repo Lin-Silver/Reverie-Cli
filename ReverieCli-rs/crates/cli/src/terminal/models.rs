@@ -80,6 +80,75 @@ fn key_patch(input: &str) -> Result<Value> {
     Ok(json!({"api_key":input}))
 }
 
+struct ModelChoiceText<'a> {
+    name: Option<&'a str>,
+    model_id: Option<&'a str>,
+    detail: &'a str,
+    manual_profile_id: Option<&'a str>,
+}
+
+fn provider_vision_label(vision: Option<bool>) -> &'static str {
+    match vision {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
+}
+
+fn model_choice_labels(rows: &[ModelChoiceText<'_>]) -> Vec<String> {
+    // Only render catalog identifiers, not URLs, query strings or control
+    // characters from a malformed receipt. Selection still uses its original
+    // row and unchanged opaque identity, never this display string.
+    fn public_id(value: Option<&str>) -> Option<&str> {
+        value.filter(|value| {
+            !value.is_empty()
+                && !value.contains("://")
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_./:@+-".contains(&c))
+        })
+    }
+    let choices: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let id = public_id(row.model_id);
+            let title = row
+                .name
+                .filter(|s| !s.trim().is_empty())
+                .or(id)
+                .unwrap_or("Unnamed model");
+            (title, row.detail, id, public_id(row.manual_profile_id))
+        })
+        .collect();
+    let mut names = std::collections::HashMap::new();
+    let mut identities = std::collections::HashMap::new();
+    for &(title, detail, id, _) in &choices {
+        *names.entry((title, detail)).or_insert(0usize) += 1;
+        *identities.entry((title, detail, id)).or_insert(0usize) += 1;
+    }
+    choices
+        .into_iter()
+        .map(|(title, detail, id, profile)| {
+            let label = format!("{title} ({detail})");
+            if names[&(title, detail)] < 2 {
+                return label;
+            }
+            let Some(id) = id else { return label };
+            let label = if id == title {
+                label
+            } else {
+                format!("{id} · {label}")
+            };
+            if identities[&(title, detail, Some(id))] > 1
+                && let Some(profile) = profile
+            {
+                return format!("Profile {profile} · {label}");
+            }
+            label
+        })
+        .collect()
+}
+
 impl Tui {
     fn headers_panel(&mut self, action: &str, payload: Value, label: &str) {
         self.panel(
@@ -185,7 +254,7 @@ impl Tui {
             .request("getModelSources", json!({"sessionId":self.session}))
             .await?;
         let mut rows = Vec::new();
-        let mut labels = Vec::new();
+        let mut label_inputs = Vec::new();
         for source in catalog["models"]["sources"]
             .as_array()
             .ok_or("Missing model sources.")?
@@ -215,10 +284,16 @@ impl Tui {
                 } else {
                     source["display_name"].as_str().unwrap_or(id)
                 };
-                labels.push(format!(
-                    "{} ({detail})",
-                    model["display_name"].as_str().unwrap_or_default()
-                ));
+                label_inputs.push(ModelChoiceText {
+                    name: model["display_name"].as_str(),
+                    model_id: model["id"].as_str(),
+                    detail,
+                    manual_profile_id: if id == "standard" {
+                        model["profile_id"].as_str()
+                    } else {
+                        None
+                    },
+                });
                 rows.push(json!({"source":id,"id":model["id"],"profile_id":model["profile_id"]}));
             }
         }
@@ -228,7 +303,7 @@ impl Tui {
         self.panel(
             PanelKind::Models,
             "Choose model".into(),
-            labels,
+            model_choice_labels(&label_inputs),
             json!(rows),
             false,
         );
@@ -368,7 +443,7 @@ impl Tui {
         self.screen.print(&format!(
             "{label}\nActive source: {}\nEnabled: {}\nModel: {model}\nTransport: OpenAI Chat Completions\nContext: {context}\nVision: {}\nReasoning: {}\nAPI key: {origin}\nOpenAI base URL: {}\nMax output tokens: {}",
             reply["models"]["active_source"].as_str().unwrap_or("standard"),source["enabled"]==true,
-            row.is_some_and(|r|r["vision"]==true),source["selected_reasoning"]["value"].as_str().unwrap_or(""),
+            provider_vision_label(row.and_then(|r| r["vision"].as_bool())),source["selected_reasoning"]["value"].as_str().unwrap_or(""),
             values["api_url"].as_str().unwrap_or(""),values["max_tokens"]
         ))?;
         if id == "nvidia" {
@@ -503,6 +578,92 @@ impl Tui {
 }
 
 #[cfg(test)]
+mod catalog_choice_text_tests {
+    use super::{ModelChoiceText, model_choice_labels};
+    fn row<'a>(
+        name: Option<&'a str>,
+        id: Option<&'a str>,
+        detail: &'a str,
+        profile: Option<&'a str>,
+    ) -> ModelChoiceText<'a> {
+        ModelChoiceText {
+            name,
+            model_id: id,
+            detail,
+            manual_profile_id: profile,
+        }
+    }
+    #[test]
+    fn one_named_choice_keeps_its_old_text_and_does_not_disclose_its_profile() {
+        assert_eq!(
+            model_choice_labels(&[row(
+                Some("My model"),
+                Some("example/model"),
+                "openai-chat",
+                Some("a")
+            )]),
+            ["My model (openai-chat)"]
+        );
+    }
+    #[test]
+    fn absent_or_blank_names_fall_back_to_existing_public_model_ids() {
+        assert_eq!(
+            model_choice_labels(&[
+                row(None, Some("fixture/a"), "A", None),
+                row(Some(" \t "), Some("fixture/b:free"), "A", None),
+                row(None, None, "B", None)
+            ]),
+            ["fixture/a (A)", "fixture/b:free (A)", "Unnamed model (B)"]
+        );
+    }
+    #[test]
+    fn same_display_label_with_different_models_identifies_each_in_source_order() {
+        let rows = [
+            row(Some("Chat"), Some("fixture/z"), "A", Some("p1")),
+            row(Some("Chat"), Some("fixture/a"), "A", Some("p2")),
+            row(Some("Chat"), Some("third"), "B", None),
+        ];
+        assert_eq!(
+            model_choice_labels(&rows),
+            ["fixture/z · Chat (A)", "fixture/a · Chat (A)", "Chat (B)"]
+        );
+    }
+    #[test]
+    fn same_manual_model_and_transport_still_distinguish_public_profiles() {
+        let rows = [
+            row(Some("Chat"), Some("shared"), "openai-chat", Some("b")),
+            row(Some("Chat"), Some("shared"), "openai-chat", Some("a")),
+            row(Some("Chat"), Some("other"), "openai-chat", Some("c")),
+        ];
+        assert_eq!(
+            model_choice_labels(&rows),
+            [
+                "Profile b · shared · Chat (openai-chat)",
+                "Profile a · shared · Chat (openai-chat)",
+                "other · Chat (openai-chat)"
+            ]
+        );
+    }
+    #[test]
+    fn new_id_text_never_echoes_urls_or_control_strings_or_makes_up_missing_profiles() {
+        let rows = [
+            row(
+                None,
+                Some("https://unit.invalid/v1?token=fixture"),
+                "A",
+                None,
+            ),
+            row(Some("shared"), Some("shared"), "B", Some("line\nbreak")),
+            row(Some("shared"), Some("shared"), "B", None),
+        ];
+        assert_eq!(
+            model_choice_labels(&rows),
+            ["Unnamed model (A)", "shared (B)", "shared (B)"]
+        );
+    }
+}
+
+#[cfg(test)]
 mod header_tests {
     use super::*;
 
@@ -559,5 +720,23 @@ mod header_tests {
         }
         assert!(!private_headers_command("/model headers-other"));
         assert!(!private_headers_command("/opencode preset codex"));
+    }
+}
+
+#[cfg(test)]
+mod provider_vision_label_tests {
+    use super::provider_vision_label;
+
+    #[test]
+    fn an_empty_catalog_has_no_reported_vision_value() {
+        let supplied_vision_flags: &[bool] = &[];
+        let selected = supplied_vision_flags.first().copied();
+        assert_eq!(provider_vision_label(selected), "unknown");
+    }
+
+    #[test]
+    fn explicitly_returned_true_and_false_keep_the_existing_text() {
+        assert_eq!(provider_vision_label(Some(true)), "true");
+        assert_eq!(provider_vision_label(Some(false)), "false");
     }
 }

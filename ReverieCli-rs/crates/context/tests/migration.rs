@@ -74,6 +74,27 @@ fn version_two_migration_backs_up_committed_wal_and_preserves_rebuild_recovery()
             [source],
         )
         .unwrap();
+    let foreign = dir.path().join("foreign-project");
+    fs::create_dir(&foreign).unwrap();
+    let error = ContextEngine::open(&foreign, &database)
+        .err()
+        .expect("foreign workspace must not open the index");
+    assert!(error.to_string().contains("belongs to another workspace"));
+    assert_eq!(
+        original
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2,
+        "ownership rejection must occur before any schema migration"
+    );
+    assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("rust-context-v2-before-")
+    }));
+
     let mut engine = ContextEngine::open(&root, &database).unwrap();
     assert_eq!(engine.status().unwrap()["revision"], 7);
     assert_eq!(engine.status().unwrap()["structure_ready"], false);

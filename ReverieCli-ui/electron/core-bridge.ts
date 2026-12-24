@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -8,6 +9,11 @@ import type { JsonRecord } from "./core-actions";
 import {PluginStartupEvents} from './plugin-startup-events';
 
 type EventHandler = (message: JsonRecord) => void;
+type ViewBridgeCloseReason = "exited" | "restarted" | "closed";
+export type ViewHostLifecycleStamp = Readonly<{ bridgeIncarnation: string; generation: number }>;
+export type PassiveViewBridgeClosed = Readonly<{
+  type: "desktop.view-bridge-closed"; bridgeIncarnation: string; closedThrough: number; reason: ViewBridgeCloseReason;
+}>;
 type BridgeEnvironment = {
   settingsPath: string;
   tempRoot: string;
@@ -18,7 +24,32 @@ type BridgeEnvironment = {
 export class CoreBridge {
   private child: ChildProcessWithoutNullStreams | null = null;
   private starting: Promise<void> | null = null;
+  private readonly viewBridgeIncarnation = randomUUID();
+  private viewGeneration = 0;
+  private viewsClosedThrough = 0;
+  onPassiveViewBridgeClosed?: (notice: PassiveViewBridgeClosed) => void;
+
+  viewHostLifecycle(): ViewHostLifecycleStamp | null {
+    return this.child && this.child.exitCode === null && this.child.signalCode === null
+      && this.viewGeneration > this.viewsClosedThrough
+      ? { bridgeIncarnation: this.viewBridgeIncarnation, generation: this.viewGeneration } : null;
+  }
+
+  private retirePassiveViews(child: ChildProcessWithoutNullStreams, reason: ViewBridgeCloseReason): void {
+    if (child !== this.child || this.viewGeneration <= this.viewsClosedThrough) return;
+    this.viewsClosedThrough = this.viewGeneration;
+    try {
+      this.onPassiveViewBridgeClosed?.({
+        type: "desktop.view-bridge-closed",
+        bridgeIncarnation: this.viewBridgeIncarnation,
+        closedThrough: this.viewsClosedThrough,
+        reason,
+      });
+    } catch (error) { this.environment.log("Passive view close notice failed: " + String(error)); }
+  }
   private sequence = 0;
+  private mediaRevision = 0;
+  getMediaRevision(): number { return this.mediaRevision; }
   private actions: Set<string> | null = null;
   private closed = false;
   private readonly pluginStartupEvents=new PluginStartupEvents();
@@ -43,7 +74,7 @@ export class CoreBridge {
     private readonly environment: BridgeEnvironment,
   ) {}
 
-  setProjectRoot(projectRoot: string): void { this.projectRoot = path.resolve(projectRoot); }
+  setProjectRoot(projectRoot: string): void { this.mediaRevision++; this.projectRoot = path.resolve(projectRoot); }
   getProjectRoot(): string { return this.projectRoot; }
   setCoreAppRoot(coreAppRoot: string): void { this.coreAppRoot = path.resolve(coreAppRoot); }
   getCoreAppRoot(): string { return this.coreAppRoot; }
@@ -86,6 +117,7 @@ export class CoreBridge {
         },
       });
       this.child = child;
+      this.viewGeneration++;
       let ready = false;
       const timer = setTimeout(() => {
         if (ready) return;
@@ -139,6 +171,7 @@ export class CoreBridge {
         lines.close();
         const error = new Error(`Reverie core exited (${code ?? signal ?? "unknown"})`);
         if (this.child === child) {
+          this.retirePassiveViews(child, "exited");
           this.disconnectBrowser();
           for (const request of this.pending.values()) {
             if (request.timer) clearTimeout(request.timer);
@@ -156,6 +189,8 @@ export class CoreBridge {
   }
 
   async request(action: string, payload: JsonRecord = {}, onEvent?: EventHandler): Promise<JsonRecord> {
+    if (["initialize", "loadSession", "createSession", "deleteSession", "deleteSessions", "forkSession", "rewindSession", "deleteProjectData"].includes(action)
+      || (action === "getSession" && payload.select !== false && payload.before == null)) this.mediaRevision++;
     payload = { projectRoot: this.projectRoot, ...payload };
     await this.start();
     const child = this.child;
@@ -179,10 +214,11 @@ export class CoreBridge {
     });
   }
 
-  async stop(reason = "Core stopped", graceful = false, close = false): Promise<void> {
+  async stop(reason = "Core stopped", graceful = false, close = false, viewReason: ViewBridgeCloseReason = "closed"): Promise<void> {
     this.closed = close;
     const child = this.child;
     if (!child) return;
+    this.retirePassiveViews(child, viewReason);
     this.disconnectBrowser();
     for (const request of this.pending.values()) {
       if (request.timer) clearTimeout(request.timer);
@@ -203,7 +239,7 @@ export class CoreBridge {
   }
 
   async restart(): Promise<void> {
-    await this.stop("Prompt cancelled; core restarted.", true);
+    await this.stop("Prompt cancelled; core restarted.", true, false, "restarted");
     await this.start();
   }
 }

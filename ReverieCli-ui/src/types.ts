@@ -215,7 +215,8 @@ export interface WorkspaceState {
 
 export interface ActiveModel {
   id: string;
-  profile_id?: string;
+  /** Native may report null for models without a profile; older replies omit this key. */
+  profile_id?: string | null;
   display_name: string;
   provider: string;
 }
@@ -245,6 +246,8 @@ export interface ModelRecord {
   max_output_tokens?: number | null;
   vision: boolean;
   tool_calling: boolean;
+  /** Provider catalog claim for display only, not an effective capability or verification. */
+  tool_calling_declaration?: { source: "provider_catalog"; supported: boolean };
   thinking: boolean;
   base_url?: string;
   configured?: boolean;
@@ -394,6 +397,10 @@ export type ModelSelectionUpdate =
 
 /** One text-to-image model within a source's catalog (see desktop_catalog.py). */
 export interface ImageModelRecord {
+  /** Origin of the returned catalogue metadata; not a generation test. */
+  metadata_source?: "provider_catalog" | "configured_default";
+  /** Native media catalogue entries are not capability-tested. */
+  capability_verified?: false;
   id: string;
   display_name: string;
   description: string;
@@ -407,6 +414,8 @@ export interface ImageModelRecord {
 }
 
 export interface ImageModelSource {
+  /** Persisted catalogue connection key matches; does not establish live availability. */
+  catalog_current?: boolean;
   id: string;
   display_name: string;
   active: boolean;
@@ -426,6 +435,8 @@ export interface ActiveImageModel {
 }
 
 export interface ImageModelSourcesState {
+  /** Existing field/code migration notices. Older catalogues may omit them. */
+  diagnostics?: { field: string; code: string }[];
   active_source: string;
   active_model: ActiveImageModel | null;
   sources: ImageModelSource[];
@@ -476,12 +487,25 @@ export interface SessionMessage {
   }>;
 }
 
+/** One retained interrupted run/kind stream, not a completed message. */
+export interface InterruptedSessionStream {
+  session_id: string;
+  run_id: string;
+  kind: string;
+  content: string;
+  /** Raw stored timestamp of the last retained fragment. */
+  updated_at: string;
+  interrupted: true;
+}
+
 export interface SessionState {
   revision?: string | number;
   total?: number;
   before?: number | null;
   config_error?: string;
-  interrupted_streams?: Array<{run_id: string; kind: string; content: string}>;
+  /** Older JSON-backed session replies can omit this list. */
+  interrupted_streams?: InterruptedSessionStream[];
+  pending_steering?: Array<{ id: string; run_id: string; text: string; run_state: string }>;
   id: string;
   name: string;
   created_at: string;
@@ -532,7 +556,7 @@ export interface MediaConfigurationState {
   migration: { required: boolean; config_digest: string };
 }
 
-export interface PluginRecord extends Partial<Pick<NativePluginRecord,'active_sha256'|'approval_profile_sha256'|'hooks_enabled'|'auto_update'|'previous_sha256'|'source'|'candidates'>> {
+export interface PluginRecord extends Partial<Pick<NativePluginRecord,'description'|'active_sha256'|'approval_profile_sha256'|'hooks_enabled'|'auto_update'|'previous_sha256'|'source'|'candidates'>> {
   id: string;
   name: string;
   family: string;
@@ -562,6 +586,10 @@ export interface SkillDetail extends SkillRecord {
 }
 
 export interface CommandRecord {
+  /** Native help inventory fields, not Desktop execution permission; older receipts may omit them. */
+  available?: boolean;
+  status?: "native" | "migration_pending";
+  surface?: "terminal" | "cli";
   id: string;
   command: string;
   section: string;
@@ -573,6 +601,12 @@ export interface CommandRecord {
 }
 
 export interface CommandsState {
+  /** Reported catalog state; availability does not mean all legacy topics have migrated. */
+  available?: boolean;
+  status?: "partial";
+  mode?: string | null;
+  /** Counts apply to frozen legacy topics, not additional native catalog entries. */
+  legacy_topics?: { total: number; native: number; migration_pending: number };
   sections: string[];
   items: CommandRecord[];
 }
@@ -607,6 +641,19 @@ export interface FileChange {
 }
 
 export interface RecoveryState {
+  legacy?: {
+    session_id: string;
+    recoverable: false;
+    truncated: boolean;
+    checkpoints: {
+      id: string;
+      created_at: string;
+      message_count: number;
+      recoverable: false;
+      diagnostics: string[];
+      source_sha256: { meta: string; messages: string | null };
+    }[];
+  };
   available?: boolean;
   session_id?: string;
   revision?: number;
@@ -643,6 +690,8 @@ export interface PromptResult {
   provider_label: string;
   session_id: string;
   session_name: string;
+  /** Native run identity; older replies may omit it. */
+  run_id?: string;
   duration_seconds: number;
   ui_events: Array<Record<string, unknown>>;
   activity_events: Array<Record<string, unknown>>;
@@ -737,12 +786,25 @@ export interface TokenTotals {
   output_tokens: number;
   total_tokens: number;
   api_calls: number;
+  /** Native report: subset of API-reported calls, not an additional count. */
+  mcp_sampling_calls?: number;
   mixed_calls: number;
   local_calls: number;
   historical_calls: number;
   unknown_cache_calls: number;
+  /** Known provider-reported reasoning subtotal, already included in output_tokens. */
+  reasoning_tokens?: number;
+  /** Native coverage: requests without reported reasoning telemetry; absent on older receipts. */
+  unknown_reasoning_calls?: number;
+  /** Number of included Anthropic requests, independent of cache telemetry. */
+  anthropic_calls?: number;
+  /** Anthropic-only known cache-creation input subtotal, already included in input_tokens. */
+  anthropic_cache_creation_tokens?: number;
+  /** Included Anthropic requests with unreported cache creation; other protocols are not counted. */
+  unknown_anthropic_cache_creation_calls?: number;
   unpriced_calls: number;
   costs: Record<string, number>;
+  total_sources?: Partial<Record<"api" | "derived" | "unknown", number>>;
 }
 export interface TokenModelTotals extends TokenTotals { model_key: string; model: string; name: string; provider: string; price: TokenPrice | null }
 export interface TokenDailyTotals extends TokenTotals { date: string }
@@ -752,7 +814,8 @@ export interface TokenStatisticsData {
   totals: TokenTotals;
   models: TokenModelTotals[];
   daily: TokenDailyTotals[];
-  prices: Record<string, TokenPrice>;
+  /** Stored prices only. A model with no saved price has no key in this map. */
+  prices: Partial<Record<string, TokenPrice>>;
   options: {
     projects: Array<{ id: string; name: string; path: string }>;
     sessions: Array<{ id: string; session_id: string; name: string; project_id: string; project_name: string }>;
@@ -796,7 +859,7 @@ export interface ContextUsage {
 export interface DesktopPaths {
   pluginStartupEvents?: Record<string,unknown>[];
   desktopExecutable?: string;
-  desktopBuild?: {version:string;id:string;builtAt:string;platform:string;arch:string} | null;
+  desktopBuild?: {version:string;id:string;builtAt:string;platform:string;arch:string;source_sha?:string|null;source_dirty?:boolean|null} | null;
   projectRoot: string;
   kernelPath: string;
   coreAppRoot: string;

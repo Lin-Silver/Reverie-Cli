@@ -53,6 +53,28 @@ jobs:
         run: |
           node scripts/prepare-computer-use.mjs ReverieCli-rs/target/release
           node scripts/verification/rust-computer-use-smoke.mjs --status-only
+      - name: Verify builtin resource distribution scope
+        run: node scripts/verification/rust-builtin-distribution-smoke.mjs ReverieCli-rs/target/release/builtin_skills
+      - name: Stage required native smoke receipt
+        shell: bash
+        run: >-
+          node -e 'const fs = require("node:fs"); const [source, target] = process.argv.slice(1);
+          if (!fs.lstatSync(source).isFile()) throw new Error("Required native smoke receipt is not a regular file");
+          const report = JSON.parse(fs.readFileSync(source, "utf8"));
+          if (report?.schema !== "reverie.rust-basic-smoke.v1" || report.passed !== true)
+          throw new Error("Required native smoke receipt did not report success");
+          fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);'
+          .runtime/rust-candidate/native-smoke.json ReverieCli-rs/target/release/native-smoke.json
+      - name: Stage root license and third-party license notices
+        shell: bash
+        run: >-
+          node -e 'const fs = require("node:fs"); const path = require("node:path");
+          const releaseDir = "ReverieCli-rs/target/release";
+          fs.copyFileSync("LICENSE", path.join(releaseDir, "LICENSE.txt"));
+          for (const component of ["core", "context"]) {
+            fs.cpSync(path.join("ReverieCli-rs", "crates", component, "licenses"),
+              path.join(releaseDir, "third-party-licenses", component), { recursive: true });
+          }'
       - name: Upload candidate and actual verification record
         uses: actions/upload-artifact@v4
         with:
@@ -61,5 +83,7 @@ jobs:
             ReverieCli-rs/target/release/${{ matrix.binary }}
             ReverieCli-rs/target/release/builtin_skills/
             ReverieCli-rs/target/release/computer-use/
-            .runtime/rust-candidate/native-smoke.json
+            ReverieCli-rs/target/release/LICENSE.txt
+            ReverieCli-rs/target/release/third-party-licenses/
+            ReverieCli-rs/target/release/native-smoke.json
           if-no-files-found: error

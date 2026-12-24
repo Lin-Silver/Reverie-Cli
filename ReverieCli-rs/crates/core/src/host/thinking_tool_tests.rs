@@ -379,6 +379,83 @@ async fn thinking_tool_capability_and_child_restrictions_reject_every_alias() {
     );
 }
 
+async fn check_strict_approval_publication(fail_write: bool) {
+    let (project, _app, host) = fixture();
+    let PendingRun { mut run, control } = host
+        .begin_prompt(&json!({"prompt":"Check approval ordering","noIndex":true}))
+        .unwrap();
+    run.config["thinking_tool"] = json!(true);
+    run.config["security"]["permission_mode"] = json!("strict");
+    let args = json!({"thought":"Synthetic public progress summary."});
+    let call = thinking_call("think", args.clone());
+    let approval = host
+        .approval(&run, &control, &call, &args, None)
+        .unwrap()
+        .unwrap();
+    let database = lock(&run.store).unwrap().database_path.clone();
+    let observer =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let persisted = || {
+        observer
+            .query_row(
+                "SELECT state FROM task_runs WHERE id=? AND session_id=?",
+                rusqlite::params![run.id, run.session],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(persisted(), "running");
+    if fail_write {
+        lock(&run.store)
+            .unwrap()
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_wait BEFORE UPDATE ON task_runs
+                 WHEN NEW.state='waiting_user'
+                 BEGIN SELECT RAISE(ABORT,'fixture wait failure'); END;",
+            )
+            .unwrap();
+    }
+    let published = Mutex::new(Vec::new());
+    let emit = |event: Value| {
+        if event["type"] != "approval.request" {
+            return;
+        }
+        published.lock().unwrap().push(persisted());
+        host.resolve(
+            &json!({"approvalId":event["approval_id"],"projectRoot":project.path(),
+                "sessionId":run.session,"runId":run.id,"decision":"deny"}),
+            false,
+        )
+        .unwrap();
+    };
+    let error = host
+        .approve_tool(&run, &control, &call, &args, approval, &emit)
+        .await
+        .expect_err("No call should be approved")
+        .to_string();
+    if fail_write {
+        assert!(error.contains("fixture wait failure"), "{error}");
+        assert!(published.lock().unwrap().is_empty());
+    } else {
+        assert!(error.contains("denied"), "{error}");
+        assert_eq!(*published.lock().unwrap(), ["waiting_user"]);
+    }
+    assert_eq!(persisted(), "running");
+    assert!(lock(&control.approvals).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn strict_approval_publication_follows_durable_wait() {
+    check_strict_approval_publication(false).await;
+}
+
+#[tokio::test]
+async fn strict_approval_publication_skips_failed_wait_write() {
+    check_strict_approval_publication(true).await;
+}
+
 #[tokio::test]
 async fn thinking_tool_uses_strict_approval_and_revalidates_disabled_pending_calls() {
     let (project, _app, host) = fixture();
@@ -401,7 +478,7 @@ async fn thinking_tool_uses_strict_approval_and_revalidates_disabled_pending_cal
     let denied = json!({"approvalId":approval.id,"projectRoot":project.path(),"sessionId":run.session,"runId":run.id,"decision":"deny"});
     host.resolve(&denied, false).unwrap();
     let answer = approval
-        .answer(&run, &control, false)
+        .answer(&run, &control, false, &|_| panic!("Duplicate approval"))
         .await
         .unwrap()
         .unwrap();
@@ -414,7 +491,7 @@ async fn thinking_tool_uses_strict_approval_and_revalidates_disabled_pending_cal
     approval.present(&control, &|_| {}).unwrap();
     host.resolve(&json!({"approvalId":approval.id,"projectRoot":project.path(),"sessionId":run.session,"runId":run.id,"decision":"once"}), false).unwrap();
     let answer = approval
-        .answer(&run, &control, false)
+        .answer(&run, &control, false, &|_| panic!("Duplicate approval"))
         .await
         .unwrap()
         .unwrap();

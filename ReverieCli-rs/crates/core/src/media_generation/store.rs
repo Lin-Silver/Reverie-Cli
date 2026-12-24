@@ -379,3 +379,62 @@ pub fn read_call(identity: &MediaIdentity) -> Result<Option<MediaOutcome>> {
     }
     Ok(Some(outcome))
 }
+
+// Keep the low-level readback usable during persist, before the call is final.
+pub(crate) fn completed_artifact<'a>(
+    outcome: &'a MediaOutcome,
+    function: &Value,
+    relative_path: &str,
+) -> Result<&'a MediaArtifact> {
+    if outcome.status != MediaStatus::Completed
+        || outcome.delivery != MediaDelivery::Accepted
+        || outcome.issue.is_some()
+        || outcome.raw_response.is_some()
+        || outcome.create_response.is_some()
+    {
+        return Err("Media call is not a completed accepted delivery.".into());
+    }
+    let args = function["arguments"]
+        .as_str()
+        .ok_or("Missing original media arguments.")?;
+    let (output, limit, prompt) = match (outcome.kind, function["name"].as_str()) {
+        (MediaKind::Image, Some("text_to_image")) => {
+            let image: ImageRequest = serde_json::from_str(args)?;
+            (image.output_path, image.n, image.prompt)
+        }
+        (MediaKind::Video, Some("text_to_video")) => {
+            let video: VideoRequest = serde_json::from_str(args)?;
+            (video.output_path, 1, video.prompt)
+        }
+        _ => return Err("Generated media tool and call kind differ.".into()),
+    };
+    relative_parts(&output)?;
+    if prompt.trim().is_empty()
+        || !(1..=10).contains(&limit)
+        || outcome.artifacts.is_empty()
+        || outcome.artifacts.len() > limit as usize
+    {
+        return Err("Media call differs from its declared output contract.".into());
+    }
+    let key = digest(&serde_json::to_vec(&outcome.identity)?);
+    let mut selected = None;
+    for (i, artifact) in outcome.artifacts.iter().enumerate() {
+        let ext = match (outcome.kind, artifact.mime_type.as_str()) {
+            (MediaKind::Image, "image/png") => "png",
+            (MediaKind::Image, "image/jpeg") => "jpg",
+            (MediaKind::Image, "image/webp") => "webp",
+            (MediaKind::Video, "video/mp4") => "mp4",
+            _ => return Err("Unexpected generated media type.".into()),
+        };
+        let expected = format!("{output}/media-{key}-{:02}.{ext}", i + 1);
+        if artifact.relative_path != expected
+            || artifact.path != outcome.identity.execution_root.join(&expected)
+        {
+            return Err("Generated media path differs from its original call.".into());
+        }
+        if expected == relative_path {
+            selected = Some(artifact);
+        }
+    }
+    selected.ok_or_else(|| "Artifact is not an original output of this call.".into())
+}

@@ -12,6 +12,27 @@ pub(crate) async fn fetch(
     proxy: &str,
     builtin: &[Value],
 ) -> crate::Result<Vec<Value>> {
+    fetch_catalog(name, base, token, proxy, builtin, false).await
+}
+
+pub(crate) async fn fetch_with_tool_declarations(
+    name: &str,
+    base: &str,
+    token: &str,
+    proxy: &str,
+    builtin: &[Value],
+) -> crate::Result<Vec<Value>> {
+    fetch_catalog(name, base, token, proxy, builtin, true).await
+}
+
+async fn fetch_catalog(
+    name: &str,
+    base: &str,
+    token: &str,
+    proxy: &str,
+    builtin: &[Value],
+    include_tool_declarations: bool,
+) -> crate::Result<Vec<Value>> {
     let mut client = reqwest::Client::builder().timeout(Duration::from_secs(10));
     if !proxy.trim().is_empty() {
         client = client.proxy(reqwest::Proxy::all(proxy)?);
@@ -33,7 +54,12 @@ pub(crate) async fn fetch(
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse(&serde_json::from_slice(&bytes)?, builtin, name)
+    parse(
+        &serde_json::from_slice(&bytes)?,
+        builtin,
+        name,
+        include_tool_declarations,
+    )
 }
 
 fn integer(row: &Value, keys: &[&str]) -> Option<u64> {
@@ -51,7 +77,39 @@ fn flag(row: &Value, names: &[&str]) -> Option<bool> {
         .find_map(|fields| names.iter().find_map(|name| fields[*name].as_bool()))
 }
 
-fn parse(payload: &Value, builtin: &[Value], name: &str) -> crate::Result<Vec<Value>> {
+// This is presentation metadata only; it must not change the effective flag below.
+fn tool_calling_declaration(row: &Value) -> Option<bool> {
+    let names = ["tools", "tool_calling", "function_calling"];
+    let mut support = row["supported_features"]
+        .as_array()
+        .is_some_and(|features| {
+            features
+                .iter()
+                .any(|feature| names.iter().any(|name| feature == *name))
+        });
+    let mut deny = false;
+    for fields in [&row["capabilities"], row] {
+        for name in names {
+            match fields[name].as_bool() {
+                Some(true) => support = true,
+                Some(false) => deny = true,
+                None => {}
+            }
+        }
+    }
+    match (support, deny) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn parse(
+    payload: &Value,
+    builtin: &[Value],
+    name: &str,
+    include_tool_declarations: bool,
+) -> crate::Result<Vec<Value>> {
     let rows = payload
         .as_array()
         .or_else(|| {
@@ -175,6 +233,15 @@ fn parse(payload: &Value, builtin: &[Value], name: &str) -> crate::Result<Vec<Va
         {
             row["tool_calling"] = json!(v);
         }
+        if include_tool_declarations && let Some(fields) = row.as_object_mut() {
+            fields.remove("tool_calling_declaration");
+            if let Some(supported) = tool_calling_declaration(raw) {
+                fields.insert(
+                    "tool_calling_declaration".into(),
+                    json!({"source":"provider_catalog","supported":supported}),
+                );
+            }
+        }
         let thinking = raw["supported_features"]
             .as_array()
             .map(|m| m.iter().any(|v| v == "reasoning" || v == "thinking"))
@@ -212,4 +279,108 @@ fn parse(payload: &Value, builtin: &[Value], name: &str) -> crate::Result<Vec<Va
         models.entry(id.to_lowercase()).or_insert(row);
     }
     Ok(models.into_values().collect())
+}
+
+// In-memory model catalogue fixtures. These tests never send provider requests.
+#[cfg(test)]
+mod tool_calling_declaration_contract_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!("tool-calling-declaration-fixture.json")).unwrap()
+    }
+
+    fn assert_contract(row: &Value, expected: &Value) {
+        assert_eq!(
+            row["tool_calling"], expected["tool_calling"],
+            "legacy tool_calling changed: {}",
+            row["id"]
+        );
+        assert_eq!(
+            row.get("tool_calling_declaration"),
+            expected.get("tool_calling_declaration"),
+            "declaration mismatch: {}",
+            row["id"]
+        );
+    }
+
+    #[test]
+    fn p04_preserves_legacy_tool_flag_and_distinguishes_explicit_catalog_declaration() {
+        let f = fixture();
+        let parsed = parse(
+            &f["raw"],
+            f["builtin"].as_array().unwrap(),
+            "synthetic offline",
+            true,
+        )
+        .unwrap();
+        let rows = parsed
+            .iter()
+            .map(|row| (text(row, "id"), row))
+            .collect::<BTreeMap<_, _>>();
+        let expected = f["expected"].as_object().unwrap();
+        assert_eq!(rows.len(), expected.len());
+        for (id, entry) in expected {
+            assert_contract(rows[id.as_str()], entry);
+        }
+    }
+
+    #[test]
+    fn p04_exposes_only_typed_declaration_on_nvidia_public_catalog() {
+        let f = fixture();
+        let mut parsed = parse(
+            &f["raw"],
+            f["builtin"].as_array().unwrap(),
+            "synthetic offline",
+            true,
+        )
+        .unwrap();
+        parsed.extend([f["legacyCache"].clone(), f["badCache"].clone()]);
+        let mut config = json!({
+            "active_model_source":"nvidia",
+            "nvidia":{"api_url":"http://127.0.0.1:9/v1","api_key":"local-stub"}
+        });
+        config["nvidia"]["model_catalog"] = json!({
+            "connection_key": crate::nvidia::connection_key(&config["nvidia"]),
+            "models":parsed,
+        });
+        let source = crate::nvidia::source(&config);
+        assert_eq!(source["catalog_live"], true);
+        let rows = source["models"].as_array().unwrap();
+        for row in rows {
+            let id = text(row, "id");
+            match f["expected"].get(id) {
+                Some(expected) => assert_contract(row, expected),
+                None => {
+                    assert!(matches!(id, "old-cache-no-source" | "unrecognized-cache"));
+                    assert_contract(row, &json!({"tool_calling":true}));
+                }
+            }
+        }
+        assert_eq!(rows.len(), f["expected"].as_object().unwrap().len() + 2);
+        assert!(!source.to_string().contains("local-stub"));
+    }
+
+    #[test]
+    fn p04_modelscope_default_parser_does_not_persist_tool_declarations() {
+        let f = fixture();
+        let parsed = parse(
+            &f["raw"],
+            f["builtin"].as_array().unwrap(),
+            "ModelScope",
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), f["expected"].as_object().unwrap().len());
+        for row in &parsed {
+            let id = text(row, "id");
+            let expected = &f["expected"][id];
+            assert_eq!(row["tool_calling"], expected["tool_calling"]);
+            assert!(
+                row.get("tool_calling_declaration").is_none(),
+                "ModelScope default cache must omit declaration: {id}"
+            );
+        }
+    }
 }

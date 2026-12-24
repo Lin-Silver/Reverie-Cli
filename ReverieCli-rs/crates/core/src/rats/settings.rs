@@ -44,10 +44,7 @@ impl ProviderSpec {
             }
         };
         let id = text(field("providerId", "provider_id")).to_lowercase();
-        if !Regex::new(r"^[a-z][a-z0-9]{1,31}(\.[a-z0-9][a-z0-9_-]{0,31}){1,3}$")
-            .unwrap()
-            .is_match(&id)
-        {
+        if !PROVIDER_ID.is_match(&id) {
             return Err(failure("invalid_provider_id"));
         }
         if id == "reverie.engine" {

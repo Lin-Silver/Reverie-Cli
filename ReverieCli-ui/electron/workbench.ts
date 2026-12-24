@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { within } from "./attachments";
+import { isGeneratedMedia } from "./generated-media";
 
 const run = promisify(execFile);
 export type DiffScope = "working" | "staged" | "commit" | "branch" | "round";
@@ -25,7 +26,7 @@ export async function gitOutput(root: string, args: string[]): Promise<string> {
 const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 async function repository(root: string): Promise<string> { return realpath((await gitOutput(root, ["rev-parse", "--show-toplevel"])).trim()); }
 async function head(root: string): Promise<string> { try { return (await gitOutput(root, ["rev-parse", "--verify", "HEAD"])).trim(); } catch { return ""; } }
-async function safeFile(root: string, file: string, missing = false): Promise<string> {
+async function safeFile(root: string, file: string, missing = false, editor = false): Promise<string> {
   if (!file || file.includes("\0")) throw new Error("A file path is required.");
   const target = path.resolve(root, file);
   if (!within(root, target) || target === root) throw new Error("File is outside this workspace.");
@@ -33,6 +34,7 @@ async function safeFile(root: string, file: string, missing = false): Promise<st
   try { resolved = await realpath(target); }
   catch (error) { if (!missing || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; resolved = path.join(await realpath(path.dirname(target)), path.basename(target)); }
   if (!within(root, resolved)) throw new Error("Symlink target is outside this workspace.");
+  if (editor && (isGeneratedMedia(target) || isGeneratedMedia(resolved))) throw new Error("Use the original session to preview generated media.");
   return target;
 }
 function names(raw: string): GitFile[] {
@@ -100,7 +102,7 @@ export async function listDirectory(projectRoot: string, directory = "."): Promi
 }
 
 export async function readEditorFile(projectRoot: string, file: string): Promise<EditorFile> {
-  const root = await realpath(projectRoot); const target = await safeFile(root, file);
+  const root = await realpath(projectRoot); const target = await safeFile(root, file, false, true);
   if (path.relative(root, await realpath(target)).split(path.sep).includes(".git")) throw new Error("Git metadata cannot be edited here.");
   const info = await stat(target);
   if (!info.isFile() || info.size > PAGE_BYTES) throw new Error("Editing requires a UTF-8 text file up to 2 MiB. Use the preview or open it externally.");
@@ -113,7 +115,7 @@ export async function readEditorFile(projectRoot: string, file: string): Promise
 
 const editorWrites = new Map<string, Promise<unknown>>();
 export async function saveEditorFile(projectRoot: string, file: string, text: string, version: string): Promise<EditorFile> {
-  const root = await realpath(projectRoot); const target = await realpath(await safeFile(root, file));
+  const root = await realpath(projectRoot); const target = await realpath(await safeFile(root, file, false, true));
   const previous = editorWrites.get(target) || Promise.resolve();
   const saving = previous.catch(() => undefined).then(async () => {
     const current = await readEditorFile(root, file);
@@ -246,7 +248,7 @@ export async function gitPush(projectRoot: string, plan: PushPlan, confirmed: bo
   return {output,remoteHead};
 }
 export async function readPreview(projectRoot: string, file: string, offset = 0): Promise<Preview> {
-  const root=await realpath(projectRoot); const target=await safeFile(root,file);const info=await stat(target);if(!info.isFile()) throw new Error("Select a file to preview.");
+  const root=await realpath(projectRoot); const target=await safeFile(root,file,false,true);const info=await stat(target);if(!info.isFile()) throw new Error("Select a file to preview.");
   const extension=path.extname(target).toLowerCase();let kind:Preview["kind"]= /\.(png|jpg|jpeg|webp|gif|bmp)$/.test(extension) ? "image" : extension === ".pdf" ? "pdf" : [".html",".htm"].includes(extension) ? "html" : [".md",".markdown"].includes(extension) ? "markdown" : "text";
   const value:Preview={path:target,relativePath:path.relative(root,target).replaceAll("\\","/"),version:"",kind,size:info.size,modifiedAt:info.mtime.toISOString(),totalLines:0,offset:Math.max(0,Math.floor(offset)),next:null};
   if(["image","pdf"].includes(kind)) {if(info.size>20*1024*1024)throw new Error("This media file exceeds the preview limit (20 MiB). Open it externally.");const bytes=await readFile(target);value.version=digest(bytes);const mime=kind === "pdf" ? "application/pdf" : extension === ".jpg" || extension === ".jpeg" ? "image/jpeg" : `image/${extension.slice(1)}`;value.url=`data:${mime};base64,${bytes.toString("base64")}`;}

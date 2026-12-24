@@ -70,7 +70,15 @@ impl fmt::Display for BrowserFailure {
             FailureCode::Closed => "Browser runtime is closed.",
             FailureCode::StateUnavailable => "Browser runtime state is unavailable.",
         };
-        output.write_str(message)
+        output.write_str(message)?;
+        match self.delivery {
+            Delivery::NotStarted => output.write_str(" The browser action was not sent."),
+            Delivery::Unknown => output.write_str(concat!(
+                " The browser action may already have been sent. ",
+                "Check the page first; do not retry automatically."
+            )),
+            Delivery::Completed => Ok(()),
+        }
     }
 }
 
@@ -151,6 +159,7 @@ pub enum ActionKind {
     Upload,
     Download,
     Close,
+    DownloadPost,
 }
 
 impl ActionKind {
@@ -169,6 +178,7 @@ impl ActionKind {
         Self::Upload,
         Self::Download,
         Self::Close,
+        Self::DownloadPost,
     ];
 }
 
@@ -302,6 +312,13 @@ pub enum BrowserAction {
     Close {
         target: BrowserTarget,
     },
+    DownloadPost {
+        target: BrowserTarget,
+        element_id: String,
+        origin: String,
+        url: String,
+        path: String,
+    },
 }
 
 impl BrowserAction {
@@ -321,6 +338,7 @@ impl BrowserAction {
             Self::Upload { .. } => ActionKind::Upload,
             Self::Download { .. } => ActionKind::Download,
             Self::Close { .. } => ActionKind::Close,
+            Self::DownloadPost { .. } => ActionKind::DownloadPost,
         }
     }
 
@@ -336,6 +354,7 @@ impl BrowserAction {
             | Self::Reload { target }
             | Self::Upload { target, .. }
             | Self::Download { target, .. }
+            | Self::DownloadPost { target, .. }
             | Self::Close { target } => Some(target),
             _ => None,
         }
@@ -396,6 +415,17 @@ pub struct BrowserElement {
     pub name: String,
     pub text: String,
     pub editable: bool,
+    /// Document origin, including a cross-origin child frame. Opaque origins are omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin: Option<String>,
+    /// Present only for file inputs; true requires an explicitly approved directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upload_directory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub post_download_url: Option<String>,
     /// Visible clipped bounds in viewport CSS pixels.
     pub bounds: Rectangle,
 }
@@ -478,6 +508,17 @@ pub(super) fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+pub(crate) fn valid_post_download_url(origin: &str, url: &str) -> bool {
+    valid_url(url)
+        && reqwest::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.origin().ascii_serialization() == origin
+                && parsed.as_str() == url
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+        })
 }
 
 pub(super) fn valid_url(value: &str) -> bool {

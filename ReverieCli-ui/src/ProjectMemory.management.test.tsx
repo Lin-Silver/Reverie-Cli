@@ -11,7 +11,7 @@ function setup() {
   const request=vi.fn(async(action:string,payload?:Record<string,unknown>):Promise<Record<string,unknown>>=>{
     const base={operation_id:payload?.operationId,memory:{project_root:projectRoot,native_revision:revision+1}};
     if(action==='getMemoryManagement')return {...structuredClone(fixture.native),operation_id:payload?.operationId,memory:{...structuredClone(fixture.native.memory),project_root:projectRoot,snapshot:{...structuredClone(fixture.native.memory.snapshot),native_items:[structuredClone(item)]}}};
-    if(action==='previewLegacyMemoryImport')return {type:'memory.import-plan',operation_id:payload?.operationId,memory:{project_root:projectRoot,native_available:true,plan:structuredClone(plan)}};
+    if(action==='previewLegacyMemoryImport')return {type:'memory.import-plan',operation_id:payload?.operationId,memory:{project_root:projectRoot,native_available:true,write_allowed:true,plan:structuredClone(plan)}};
     if(action==='correctMemory')return {...base,type:'memory.mutation',memory:{...base.memory,changed:true,item:{...item,id:'corrected',content:payload?.content}}};
     if(action==='deleteMemory')return {...base,type:'memory.mutation',memory:{...base.memory,deleted:true,hard:payload?.hard??false}};
     if(action==='importLegacyMemory')return {...base,type:'memory.mutation',memory:{...base.memory,receipt:{source_digest:payload?.sourceDigest,imported:1,revision:revision+1,backup:{complete:true,sha256:'b'.repeat(64)}}}};
@@ -106,7 +106,11 @@ it.each(['deleted','superseded'])('allows explicit hard deletion of a %s raw ite
 });
 
 it('does not claim a new deletion commit when native reports an already deleted item at the same revision',async()=>{
-  const request=setup(),original=request.getMockImplementation()!;request.mockImplementation((action,payload)=>action==='deleteMemory'?Promise.resolve({type:'memory.mutation',operation_id:payload?.operationId,memory:{project_root:projectRoot,native_revision:revision,deleted:true,hard:false}}):original(action,payload));
+  const request=setup(),original=request.getMockImplementation()!;request.mockImplementation(async(action,payload)=>{
+    if(action==='deleteMemory')return {type:'memory.mutation',operation_id:payload?.operationId,memory:{project_root:projectRoot,native_revision:revision,deleted:true,hard:false}};
+    if(action==='getMemoryManagement')return {...structuredClone(fixture.native),operation_id:payload?.operationId,memory:{...structuredClone(fixture.native.memory),project_root:projectRoot,snapshot:{...structuredClone(fixture.native.memory.snapshot),native_items:[{...item,status:'deleted'}]}}};
+    return original(action,payload);
+  });
   await read();fireEvent.click(screen.getByRole('button',{name:'删除 '+item.id}));fireEvent.click(screen.getByRole('button',{name:'审阅删除'}));fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button',{name:'确认删除'}));
   expect(await screen.findByText('内核没有修改该记忆。')).toBeTruthy();expect(screen.queryByText('记忆删除已提交。')).toBeNull();expect(calls(request,'deleteMemory')).toHaveLength(1);
 });

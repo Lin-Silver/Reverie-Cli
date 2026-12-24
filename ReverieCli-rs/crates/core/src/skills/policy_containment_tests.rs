@@ -14,7 +14,8 @@ impl Fixture {
             .unwrap_or_else(|| {
                 std::env::current_dir()
                     .unwrap()
-                    .join(".runtime/skill-policy-containment-tests")
+                    .join(".runtime")
+                    .join("skill-policy-containment-tests")
             });
         fs::create_dir_all(&base).unwrap();
         let temporary = tempfile::tempdir_in(base).unwrap();

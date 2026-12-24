@@ -3,6 +3,28 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+fn wstyle_list_heading(
+    count: usize,
+    schema: Option<&str>,
+    matches: Option<bool>,
+    saved: Option<usize>,
+    effective: Option<usize>,
+) -> String {
+    // A directory listing alone does not explain whether saved cards took effect.
+    // Only the returned v1 snapshot can tell us that the selection differs.
+    let title = format!("WStyle cards: {count}");
+    match (schema, matches, saved, effective) {
+        (Some("reverie.writer.wstyle.selection.v1"), Some(false), Some(saved), Some(effective))
+            if effective <= saved =>
+        {
+            format!(
+                "{title}\nSelection differs: {saved} saved, {effective} effective. See /wstyle current in the same scope."
+            )
+        }
+        _ => title,
+    }
+}
+
 impl Tui {
     pub(super) async fn mode_command(&mut self, args: &[String]) -> Result<()> {
         if !args.is_empty() {
@@ -76,8 +98,14 @@ impl Tui {
             self.screen
                 .print(fields["error"].as_str().unwrap_or("WStyle command failed."))?;
         } else if let Some(items) = fields["data"]["items"].as_array() {
-            self.screen
-                .print(&format!("WStyle cards: {}", items.len()))?;
+            let state = &fields["data"]["state"];
+            self.screen.print(&wstyle_list_heading(
+                items.len(),
+                state["schema"].as_str(),
+                state["saved_matches_effective"].as_bool(),
+                state["saved_ids"].as_array().map(Vec::len),
+                state["cards"].as_array().map(Vec::len),
+            ))?;
             for card in items {
                 let state = if card["valid"] == false {
                     "invalid"
@@ -102,5 +130,52 @@ impl Tui {
                 .print(fields["output"].as_str().unwrap_or_default())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wstyle_heading_tests {
+    use super::wstyle_list_heading;
+
+    const V1: Option<&str> = Some("reverie.writer.wstyle.selection.v1");
+
+    #[test]
+    fn known_partial_selection_reports_both_counts_not_private_ids_or_causes() {
+        assert_eq!(
+            wstyle_list_heading(4, V1, Some(false), Some(2), Some(1)),
+            "WStyle cards: 4\nSelection differs: 2 saved, 1 effective. See /wstyle current in the same scope."
+        );
+        assert_eq!(
+            wstyle_list_heading(0, V1, Some(false), Some(1), Some(0)),
+            "WStyle cards: 0\nSelection differs: 1 saved, 0 effective. See /wstyle current in the same scope."
+        );
+    }
+
+    #[test]
+    fn equal_counts_alone_do_not_prove_the_same_selection() {
+        assert!(
+            wstyle_list_heading(4, V1, Some(false), Some(2), Some(2)).contains("Selection differs")
+        );
+        assert_eq!(
+            wstyle_list_heading(4, V1, Some(true), Some(2), Some(2)),
+            "WStyle cards: 4"
+        );
+    }
+
+    #[test]
+    fn no_claim_for_missing_unknown_or_impossible_selection_metadata() {
+        for (schema, matches, saved, effective) in [
+            (None, Some(false), Some(2), Some(1)),
+            (Some("unknown"), Some(false), Some(2), Some(1)),
+            (V1, None, Some(2), Some(1)),
+            (V1, Some(false), None, Some(1)),
+            (V1, Some(false), Some(2), None),
+            (V1, Some(false), Some(1), Some(2)),
+        ] {
+            assert_eq!(
+                wstyle_list_heading(4, schema, matches, saved, effective),
+                "WStyle cards: 4"
+            );
+        }
     }
 }

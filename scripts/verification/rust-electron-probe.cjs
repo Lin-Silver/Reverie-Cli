@@ -109,7 +109,10 @@ app.whenReady().then(async()=>{
     await evaluate(`Array.from(document.querySelectorAll('.main-nav button')).find(button=>button.textContent.trim()==='技能').click()`);
     await wait('!!document.querySelector(".skills-page") && document.body.innerText.includes("desktop-native-skill") && document.body.innerText.includes("photo-to-3d")','The native skill catalog did not reach the actual Skills page');
     await type('.skills-page input','desktop-native-skill');
-    await evaluate(`Array.from(document.querySelectorAll('.skills-page .plugin-card')).find(card=>card.innerText.includes('desktop-native-skill')).querySelector('.plugin-toggles button').click()`);
+    const pin = `Array.from(document.querySelectorAll('.skills-page .plugin-card')).find(card=>card.querySelector('strong')?.textContent==='desktop-native-skill')`;
+    const pinButton = `Array.from((${pin})?.querySelectorAll('.plugin-toggles button') || []).find(button=>button.textContent.trim()==='固定')`;
+    await wait(`(${pinButton})?.disabled===false`,'The workspace skill is not available to pin');
+    await evaluate(`(${pinButton}).click()`);
     await wait(`document.querySelector('.skills-page .skill-chip')?.innerText.includes('desktop-native-skill')`,'The native draft pin did not appear');
     await screenshot('native-skills.png');
     await evaluate(`Array.from(document.querySelectorAll('.main-nav button')).find(button=>button.textContent.trim()==='对话').click()`);

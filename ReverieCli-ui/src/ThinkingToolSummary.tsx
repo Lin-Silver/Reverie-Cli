@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, Brain, Check, ChevronDown, Copy, RefreshCw } from "lucide-react";
 import { AnswerMarkdown } from "./AnswerMarkdown";
 import { useI18n } from "./i18n";
@@ -21,18 +21,26 @@ export const ThinkingToolSummary = memo(function ThinkingToolSummary({ event, st
   const error = failed ? String(event.error || result?.error || t("摘要工具执行失败，请查看工具结果。")) : "";
   const defaultExpanded = failed || style === "full";
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const [copied, setCopied] = useState(false);
-  const [copyFailed, setCopyFailed] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
+  const copyAttempt = useRef(0);
+  const copied = copyStatus === "copied";
   useEffect(() => setExpanded(defaultExpanded), [defaultExpanded]);
-  useEffect(() => { setCopied(false); setCopyFailed(false); }, [text]);
+  useLayoutEffect(() => {
+    setCopyStatus(null);
+    // Changing the summary or unmounting invalidates any pending clipboard receipt.
+    return () => { copyAttempt.current += 1; };
+  }, [text]);
   if (!failed && (style === "hidden" || !text)) return null;
   const copy = async () => {
+    const attempt = ++copyAttempt.current;
+    setCopyStatus(null);
     try {
       if (!navigator.clipboard) throw new Error("Clipboard unavailable");
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setCopyFailed(false);
-    } catch { setCopyFailed(true); }
+      if (copyAttempt.current === attempt) setCopyStatus("copied");
+    } catch {
+      if (copyAttempt.current === attempt) setCopyStatus("failed");
+    }
   };
   return <details className={`thinking-tool-summary ${failed ? "error" : active ? "working" : finished ? "success" : "interrupted"}`} open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>
@@ -45,7 +53,9 @@ export const ThinkingToolSummary = memo(function ThinkingToolSummary({ event, st
       {text && <AnswerMarkdown>{text}</AnswerMarkdown>}
       {error && <p role="alert" className="thinking-tool-error">{error}</p>}
       {text && <button type="button" className="thinking-tool-copy" aria-label={t("复制摘要")} onClick={() => void copy()}>{copied ? <Check size={13} /> : <Copy size={13} />}{t(copied ? "已复制" : "复制摘要")}</button>}
-      {copyFailed && <p role="status" className="thinking-tool-error">{t("无法复制摘要，请选择正文后复制。")}</p>}
+      <span role="status" aria-live="polite" aria-atomic="true" className={copyStatus === "failed" ? "thinking-tool-error thinking-tool-copy-error" : "thinking-tool-copy-status-sr"}>
+        {copyStatus === "failed" ? t("无法复制摘要，请选择正文后复制。") : copied ? t("已复制") : ""}
+      </span>
     </div>}
   </details>;
 });

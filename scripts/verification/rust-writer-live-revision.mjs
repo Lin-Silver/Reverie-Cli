@@ -70,6 +70,10 @@ try {
   await start();
   for (let chapter = startChapter; chapter <= 3; chapter++) {
     const baseline = independentRead();
+    assert.equal(baseline.state.chapter_target_chars, 10000);
+    if (baseline.state.chapter_maximum_chars === undefined) assert.equal(baseline.state.chapter_minimum_chars, 5000);
+    else { assert.equal(baseline.state.chapter_minimum_chars, 3000); assert.equal(baseline.state.chapter_maximum_chars, 20000); }
+    const savedPolicy = '原生硬下限' + baseline.state.chapter_minimum_chars + (baseline.state.chapter_maximum_chars === undefined ? '' : '、上限' + baseline.state.chapter_maximum_chars);
     if (revisionContract?.fresh_session_per_chapter) {
       session = (await bridge.request('createSession', {name: `Explicit complete revision chapter ${chapter}`})).session.id;
       sessions.push(session);
@@ -80,14 +84,14 @@ try {
     assert.equal((await bridge.request('wstyleCommand', {sessionId: session, args: `use ${ids.join(' ')} --global`})).success, true);
     const prompt = revisionContract
       ? `这是依据全文阅读后新事实合同，对既有原生项目${novel}第${chapter}章的明确完整修订授权。只整章修订本章，其他章字节不变，保留所有旧稿及native revisions。` +
-        '\n先用status/context恢复并读取五份设定。上一轮三章有新证据证明不合格；以下合同替代旧稿冲突事实，可用原生configure更正五份设定和roadmap，不bootstrap、不降低总目标30000、章目标10000、硬下限5000。' +
+        '\n先用status/context恢复并读取五份设定。上一轮三章有新证据证明不合格；以下合同替代旧稿冲突事实，可用原生configure更正五份设定和roadmap，不bootstrap、不降低总目标30000、章目标10000、' + savedPolicy + '。' +
         '\n先实质prepare新的outline/scene_beats/continuity_requirements，再写完整data.content经原生commit，不用append遮盖语义错误，不用shell/通用编辑/任意插件。长度不足才遵循native append_only，三次失败必须实质更新控制卡。' +
         `\n全三章固定事实与边界：\n${revisionContract.shared}\n本章执行合同：\n${revisionContract.chapters[chapter - 1]}` +
         '\ncommit_chapter的数据对象必须实际包含data.summary（概括完整章而非开头两句）、data.key_events、data.character_updates、data.relationship_updates、data.timeline_updates以及实际新增/推进/回收的伏笔列表。连续性记录必须来自本次正文已发生事实，未发生计划和未知不能写成完成。提交后status核对summary_source=model且key_events/timeline_updates非空；不得仅声称保存。' +
         '\ndata.append_content的类型必须是新增正文字符串，不是true/false；完整稿用data.content并省略append_content，长度不足的恢复用data.append_content放实际新增正文，禁止用data.content加布尔标志代替。成功提交后立即status/audit并结束，不为追章目标重新prepare已经提交的本章。' +
         '\n目标10000、至少5000非空白字符，以完整场景中的动作、不同住户反应、实际障碍和带代价的决定支撑；不复制前章，不反复总结同一主题，不写D0/D1/第几章等创作标签到正文，不越过本章明确结束时刻。实际audit后结束，本轮不complete、不写下一章。'
       : `这是对既有原生小说${novel}第${chapter}章的明确完整修订授权。先用context/status实际恢复，不bootstrap新项目、不删除原稿。` +
-      '旧三章已经独立全文阅读，语义不合格，不能append修复，也不能只改摘要。保留原brief、总目标30000、章目标10000、原生硬下限5000；不要complete。' +
+      '旧三章已经独立全文阅读，语义不合格，不能append修复，也不能只改摘要。保留原brief、总目标30000、章目标10000、' + savedPolicy + '；不要complete。' +
       '请prepare_chapter指定原chapter编号，实质更新outline、scene_beats、continuity_requirements，完整重写本章data.content，通过原生commit_chapter替换已提交章并保留native revisions。' +
       '五份设定如有冲突，使用原生configure更正相应设定，保留完整文档。仅用Writer白名单工具，禁止shell/通用编辑。' +
       '所有章节共同时间线：D0第一夜断绳与通知；D1上午对账；D2上午换绳、下午有限供水、19时复课。以下是全三章必须同时一致的合同：\n' +
@@ -98,7 +102,9 @@ try {
     const reply = relay.sanitized(await bridge.request('runPrompt', {sessionId: session, prompt, noIndex: true}, 900000));
     save(`chapter-${chapter}-reply.json`, reply); assert.equal(reply.type, 'prompt.result'); assert.equal(reply.result.success, true);
     const actual = independentRead(); save(`chapter-${chapter}-independent.json`, actual);
-    assert.equal(actual.state.completed_chapters, 3); assert.equal(actual.state.chapter_minimum_chars, 5000);
+    assert.equal(actual.state.completed_chapters, 3);
+    assert.equal(actual.state.chapter_minimum_chars, baseline.state.chapter_minimum_chars);
+    assert.equal(actual.state.chapter_maximum_chars, baseline.state.chapter_maximum_chars);
     if (revisionContract) {
       const record = actual.state.chapters[String(chapter)];
       assert.equal(record.summary_source, 'model', 'The actual native record must contain a full-chapter model summary');
@@ -108,7 +114,8 @@ try {
     assert.notEqual(actual.chapters[chapter - 1].sha256, baseline.chapters[chapter - 1].sha256);
     for (const item of actual.chapters) {
       assert.equal(actual.state.chapters[String(item.chapter)].sha256, item.sha256); assert(item.export_contains_prose);
-      assert(actual.state.chapters[String(item.chapter)].chars >= 5000);
+      assert(actual.state.chapters[String(item.chapter)].chars >= 5000); // Literary sample contract.
+      if (actual.state.chapter_maximum_chars !== undefined) assert(actual.state.chapters[String(item.chapter)].chars <= actual.state.chapter_maximum_chars);
       if (item.chapter !== chapter) assert.equal(item.sha256, baseline.chapters[item.chapter - 1].sha256);
     }
     const oldHash = baseline.chapters[chapter - 1].sha256;

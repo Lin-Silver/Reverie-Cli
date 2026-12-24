@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AnswerMarkdown } from "./AnswerMarkdown";
-import type { MarkdownCommandOwner, MarkdownCommandRequest, MarkdownCommandResult } from "./markdown-command";
+import { replyCommandOwner, submitMarkdownCommand, type MarkdownCommandOwner, type MarkdownCommandRequest, type MarkdownCommandResult } from "./markdown-command";
 
 const ordinary: MarkdownCommandOwner = { projectRoot: "G:/项目 根目录", sessionId: "reply" };
 const aio: MarkdownCommandOwner = { ...ordinary, assistantId: "aio" };
@@ -80,4 +80,40 @@ for (const [kind, owner] of [["ordinary", ordinary], ["AiO", aio]] as const) {
       expect(workbench).toHaveBeenCalledExactlyOnceWith("terminal-run-block", { ...owner, code: "echo once\n", language: "sh", requestId: expect.any(String) });
     },
   );
+}
+
+it("keeps the viewed path for the same Windows project reported with a native drive prefix", async () => {
+  const viewed = { projectRoot: "G:/work space", sessionId: "reply" };
+  const native = { projectRoot: String.raw`\\?\G:\work space`, sessionId: viewed.sessionId };
+  const controls = { ...viewed, onStop: () => undefined };
+  const owner = replyCommandOwner({ id: viewed.sessionId, metadata: { workspace_path: native.projectRoot } }, controls);
+  expect(() => structuredClone(owner)).not.toThrow();
+  expect(owner).toEqual(viewed);
+  expect(replyCommandOwner({ id: viewed.sessionId, metadata: { workspace_path: native.projectRoot + "-other" } }, viewed)).toBeUndefined();
+  workbench.mockImplementation(async (_operation: string, request: MarkdownCommandRequest) => result(request, native));
+  await expect(submitMarkdownCommand({...viewed, requestId:"fixture", language:"sh", code:"echo fixture"})).resolves.toMatchObject({terminal:native});
+});
+
+
+it.each([undefined, null, "aio"])("keeps supported assistant ownership %j", assistantId => {
+  const viewed = assistantId === "aio" ? aio : ordinary;
+  expect(replyCommandOwner({ id: viewed.sessionId, metadata: { workspace_path: viewed.projectRoot, assistant_id: assistantId } }, viewed)).toEqual(viewed);
+});
+
+for (const viewed of [ordinary, aio]) {
+  it.each(["other", "", false, 0, [], {}])("keeps unknown assistant ownership %j unavailable for " + (viewed.assistantId || "ordinary"), async assistantId => {
+    const commandOwner = replyCommandOwner({ id: viewed.sessionId, metadata: { workspace_path: viewed.projectRoot, assistant_id: assistantId } }, viewed);
+    expect(commandOwner).toBeUndefined();
+    const copy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
+    render(<AnswerMarkdown commands commandOwner={commandOwner}>{"\x60\x60\x60sh\necho owned\n\x60\x60\x60"}</AnswerMarkdown>);
+    const run = screen.getByRole("button", { name: "运行命令" }) as HTMLButtonElement;
+    expect(run.disabled).toBe(true);
+    expect(screen.getByText("此回复的项目或会话不可用")).toBeTruthy();
+    fireEvent.click(run);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制代码" })); });
+    expect(copy).toHaveBeenCalledExactlyOnceWith("echo owned\n");
+    expect(workbench).not.toHaveBeenCalled();
+    expect(navigation).toEqual([]);
+  });
 }

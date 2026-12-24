@@ -189,6 +189,11 @@ impl Desktop {
         self.refs.clear();
         self.window = None;
         let current = self.live_window(&target.window, &control.cancel).await?;
+        if super::background::target_is_inactive_desktop(Some(&current)) {
+            if let Some(blocked) = super::background::enforce_policy(name, p, true) {
+                return Err(blocked);
+            }
+        }
         let displays = self
             .native
             .invoke("list-displays", &[], None, 5000, false, &control.cancel)

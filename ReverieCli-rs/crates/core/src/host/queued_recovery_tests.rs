@@ -34,6 +34,139 @@ fn task(host: &KernelHost, session: &str, run: &str) -> Value {
 }
 
 #[tokio::test]
+async fn desktop_workspace_skill_pin_follows_the_bound_task_checkout_only() {
+    use std::{fs, process::Command};
+
+    let (project, _app, host) = fixture();
+    let repo = crate::config::canonical_project(project.path()).unwrap();
+    let root = repo.join("nested");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "core.hooksPath=", "-c", "core.autocrlf=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    let file = ".agents/skills/desktop-native-skill/SKILL.md";
+    fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+    fs::write(root.join(file), "---\nname: desktop-native-skill\ndescription: Native desktop skills fixture.\n---\nDesktop instructions preserve their original source.\n").unwrap();
+    git(&["add", "-f", "--", "nested"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "Fixture",
+    ]);
+    let pin = request(
+        &host,
+        "pinSkill",
+        json!({"projectRoot":root,"skill":"desktop-native-skill","draft":true}),
+    )
+    .await;
+    assert_eq!(pin.fields["status"], "pinned", "{pin:?}");
+    let page = lock(&host.kernel)
+        .unwrap()
+        .create_session(None, None, None)
+        .unwrap();
+    let original = page.metadata["pinned_skill_bindings"].clone();
+    assert_eq!(original["desktop-native-skill"]["scope"], "Workspace");
+    let id = "044d999a-c828-4423-9f28-f54e2012217b";
+    let mut payload = json!({"projectRoot":root,"sessionId":page.id,"runId":id,
+        "prompt":"QUESTION","configuration":page.metadata["runtime_config"],"hostManaged":true,"noIndex":true});
+    let queued = request(
+        &host,
+        "queueConversationRun",
+        json!({"sessionId":page.id,
+        "runId":id,"configuration":payload["configuration"],"configurationRevision":page.revision,
+        "request":payload,"deferRecoveryBinding":true}),
+    )
+    .await;
+    assert_eq!(queued.kind, "conversation.run", "{queued:?}");
+    let relative = format!(".reverie/worktrees/task-{id}");
+    git(&["worktree", "add", "--detach", &relative, "HEAD"]);
+    let tree = repo.join(relative).join("nested");
+    let bound = request(
+        &host,
+        "updateConversationRun",
+        json!({"sessionId":page.id,"runId":id,
+        "state":"queued","revision":queued.fields["revision"],"executionRoot":tree}),
+    )
+    .await;
+    assert_eq!(bound.kind, "conversation.run", "{bound:?}");
+    payload["executionRoot"] = json!(tree);
+    let pending = host.begin_prompt(&payload).unwrap();
+    let run = &pending.run;
+    let (instructions, loaded) = lock(&run.skills)
+        .unwrap()
+        .guidance_bound(&run.skill_pins, &run.prompt)
+        .unwrap();
+    assert!(instructions.contains("Desktop instructions preserve their original source."));
+    assert_eq!(loaded[0]["name"], "desktop-native-skill");
+    let args =
+        json!({"operation":"inspect","skill_name":"desktop-native-skill","force_refresh":true});
+    let call = ToolCall {
+        id: "inspect".into(),
+        name: "skill_lookup".into(),
+        arguments: args.to_string(),
+    };
+    let lookup = host
+        .tool(run, &pending.control, &call, &args, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(lookup.data["pinned"], true);
+    assert_eq!(
+        lookup.data["path"],
+        json!(tree.join(file).canonicalize().unwrap())
+    );
+    fs::write(
+        tree.join(file),
+        "---\nname: desktop-native-skill\n---\nOTHER_BODY",
+    )
+    .unwrap();
+    let error = host
+        .tool(run, &pending.control, &call, &args, &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("no matching source binding"));
+    fs::copy(root.join(file), tree.join(file)).unwrap();
+    let saved = lock(&run.store)
+        .unwrap()
+        .page(&run.session, None, 1)
+        .unwrap();
+    assert_eq!(saved.metadata["pinned_skill_bindings"], original);
+    assert_eq!(
+        saved.metadata["runtime_config"]["pinned_skill_bindings"],
+        original
+    );
+    finish(&host, pending, "completed");
+
+    // A caller-supplied execution root and hostManaged flag cannot establish ownership.
+    payload["runId"] = json!("unbound");
+    let pending = host.begin_prompt(&payload).unwrap();
+    let run = &pending.run;
+    assert!(
+        lock(&run.skills)
+            .unwrap()
+            .guidance_bound(&run.skill_pins, &run.prompt)
+            .is_err()
+    );
+    finish(&host, pending, "failed");
+}
+
+#[tokio::test]
 async fn deferred_queue_persists_raw_input_without_binding_the_provisional_project_root() {
     let (project, app, host) = fixture();
     let page = lock(&host.kernel)

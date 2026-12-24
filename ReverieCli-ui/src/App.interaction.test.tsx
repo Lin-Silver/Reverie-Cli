@@ -4,14 +4,17 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import App from "./App";
+import App, { HistoryToolResult } from "./App";
+import { I18nProvider } from "./i18n";
+import { loadStructuredDraft } from "./drafts";
+import { loadQueue, ownerKey, saveQueue } from "./execution-state";
 import nativeCodexFixture from "./fixtures/native-c04-codex-source.json";
 import nativeRecoveryFixture from "./fixtures/native-c07-recovery.json";
 import nativeCustomFixture from "./fixtures/native-main14-custom-source.json";
 import { readFileSync } from "node:fs";
 import { DEFAULT_UI_PREFERENCES, normalizeUiPreferences, type UiPreferences } from "./preferences";
 import type { CustomProviderRecord, DesktopState, ImageModelSourcesState, ModelRecord, ModelSource, ModelSourcesState, ProviderProbe, RatsCustomProviderDefinition, RatsPermission, RatsState, RatsTaskRecord, SessionState, SubagentRunLog, SubagentsState } from "./types";
-import type { CoreContextUsage as ContextUsage } from "./core-protocol";
+import type { CoreContextUsage as ContextUsage, SessionSearchResult } from "./core-protocol";
 
 /** One stored manual ("Manual Model") entry, in the core's own config shape. */
 type StandardModelConfig = {
@@ -260,6 +263,7 @@ function installDesktopApi(options: {
   gatePrompt?: boolean;
   gateSession?: boolean;
   initialSession?: SessionState;
+  searchSessions?: (payload: Record<string, unknown>) => SessionSearchResult[] | Promise<SessionSearchResult[]>;
   initialPreferences?: Partial<UiPreferences>;
   contextUsage?: ContextUsage | null;
   revealedSecret?: string;
@@ -563,10 +567,14 @@ function installDesktopApi(options: {
       return { type: "session", session, sessions: desktopState.sessions };
     }
     if (action === "searchSessions") {
+      if (options.searchSessions) return {type:"session.search", query:String(payload.query), results:await options.searchSessions(payload)};
       return {
         type: "session.search",
         query: String(payload.query),
-        results: [{ session_id: searchSession.id, session_name: searchSession.name, message_index: 0, text: "Investigate cache invalidation" }],
+        results: payload.query === "missing keyboard" ? [] : [
+          { session_id: searchSession.id, session_name: searchSession.name, message_index: 0, text: "Investigate cache invalidation" },
+          ...(payload.query === "cache keyboard" ? [{ session_id: searchSession.id, session_name: searchSession.name, message_index: 1, text: "Cached rendered summary" }] : []),
+        ],
       };
     }
     if (action === "listTools") return { type: "tools", mode: "reverie", tools: [] };
@@ -845,7 +853,7 @@ function installDesktopApi(options: {
     gitStatus: vi.fn(async () => null as null | { repositoryRoot: string; currentBranch: string; dirtyCount: number; localBranches: string[]; remoteBranches: string[] }),
     switchGitBranch: vi.fn(async () => ({ repositoryRoot: "C:/workspace", currentBranch: "feature/ui", dirtyCount: 0, localBranches: ["main", "feature/ui"], remoteBranches: [] })),
     createGitBranch: vi.fn(async (name: string) => ({ repositoryRoot: "C:/workspace", currentBranch: name, dirtyCount: 0, localBranches: ["main", name], remoteBranches: [] })),
-    selectCoreData: vi.fn(async () => null),
+    selectCoreData: vi.fn(async () => null as string | null),
     paths: vi.fn(async () => ({ projectRoot: "C:/workspace", kernelPath: "C:/reverie.exe", coreAppRoot: "C:/core", runtimeRoot: "C:/runtime" })),
     appearance: vi.fn(async () => ({ theme: "dark" as const, resolved: "dark" as const })),
     setAppearance: vi.fn(async () => ({ theme: "dark" as const, resolved: "dark" as const })),
@@ -977,12 +985,12 @@ describe("Markdown command App ownership", () => {
 });
 
 describe("native c07 recovery consumption", () => {
-  function setup(initialSession: SessionState = baseSession) {
+  function setup(initialSession: SessionState = baseSession, language: UiPreferences["language"] = "zh-CN") {
     const wire = JSON.parse(JSON.stringify(nativeRecoveryFixture));
     const recovery = { ...wire.inspection.recovery, session_id: baseSession.id, checkpoints: wire.inspection.recovery.checkpoints.map((item: Record<string, unknown>) => ({ ...item, session_id: baseSession.id })) };
     wire.inspection.recovery = recovery;
     const initialState = { ...desktopState, capabilities: { actions: ["getRecovery", "rollbackCheckpoint", "stopContextOperation"] }, recovery };
-    const { request } = installDesktopApi({ initialState, initialSession });
+    const { request } = installDesktopApi({ initialState, initialSession, initialPreferences: { language } });
     const original = request.getMockImplementation()!;
     request.mockImplementation(async (action, payload) => {
       if (action === "getRecovery") return wire.inspection;
@@ -997,6 +1005,102 @@ describe("native c07 recovery consumption", () => {
     return screen.findByRole("heading", { name: "恢复与历史" });
   }
   const restoreButton = () => screen.getAllByRole("button", { name: /^恢复$/ }).find(button => button.closest(".recovery-item"))!;
+
+  it.each([
+    ["zh-CN", "恢复", "恢复与历史", "恢复到这个检查点？", "这里只显示历史记录，当前文件尚未核验。", "确认后将检查能否恢复。", "恢复成功后会回退会话消息和已跟踪的文件"],
+    ["en-US", "Recovery", "Recovery and history", "Restore this checkpoint?", "This preview shows history only. Current files have not been checked.", "After you confirm, Reverie checks whether the checkpoint can be restored.", "A successful restore rolls back chat messages and tracked files."],
+  ] as const)("distinguishes the %s recovery ledger from current file checks before confirmation", async (language, nav, title, dialogTitle, summary, check, effect) => {
+    const { request } = setup(baseSession, language), user = userEvent.setup(); render(<App />);
+    const navigation = await screen.findAllByRole("button", { name: nav });
+    await user.click(navigation.find(button => !button.closest(".recovery-item"))!);
+    await screen.findByRole("heading", { name: title });
+    const explanation = document.querySelector(".page-scroll .recovery-list")?.previousElementSibling;
+    expect(explanation?.textContent).toContain(summary);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getRecovery", expect.objectContaining({ projectRoot: "C:/workspace", sessionId: baseSession.id })));
+    const action = screen.getAllByRole("button").find(button => button.closest(".recovery-item"))!;
+    await user.click(action);
+    const dialog = await screen.findByRole("alertdialog", { name: dialogTitle });
+    expect(dialog.textContent).toContain(summary);
+    expect(dialog.textContent).toContain(check);
+    expect(dialog.textContent).toContain(effect);
+    expect(request.mock.calls.filter(([operation]) => operation === "rollbackCheckpoint")).toHaveLength(0);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(request.mock.calls.filter(([operation]) => operation === "rollbackCheckpoint")).toHaveLength(0);
+  });
+
+  it.each([
+    ["zh-CN", "恢复", "旧版检查点（只读）", "已记录 17 条消息", "实际消息数与记录不一致。", "旧版历史较多，此处仅显示部分检查结果。"],
+    ["en-US", "Recovery", "Legacy checkpoints (read-only)", "Saved message count: 17", "The message count differs from the saved count.", "Only part of the legacy history could be inspected or displayed."],
+  ] as const)("keeps %s legacy records separate from native restore actions", async (language, nav, title, count, mismatch, truncated) => {
+    const { request, recovery } = setup(baseSession, language);
+    recovery.legacy = { session_id: baseSession.id, recoverable: false, truncated: true, checkpoints: [{
+      id: "1a2b3c4d", created_at: "2026-01-03T12:34:56", message_count: 17, recoverable: false,
+      diagnostics: ["legacy_operation_chain_unverified", "legacy_message_count_mismatch"],
+      source_sha256: { meta: "1".repeat(64), messages: "2".repeat(64) },
+    }] };
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click((await screen.findAllByRole("button", { name: nav }))[0]);
+    const history = await screen.findByRole("region", { name: title });
+    for (const text of ["1a2b3c4d", count, mismatch, truncated]) expect(history.textContent).toContain(text);
+    expect(within(history).queryByRole("button")).toBeNull();
+    expect(document.querySelectorAll(".recovery-item button")).toHaveLength(1);
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(0);
+  });
+
+  it("rejects another session's legacy history even when no native ledger is available", async () => {
+    const { request, wire } = setup();
+    wire.inspection.recovery = { available: false, summary: {}, checkpoints: [], operations: [],
+      legacy: { session_id: "foreign-session", recoverable: false, truncated: false, checkpoints: [] } };
+    render(<App />);
+    await openRecovery(userEvent.setup());
+    await screen.findByText("Recovery reply does not match the inspected session.");
+    expect(screen.queryByRole("region", { name: "旧版检查点（只读）" })).toBeNull();
+    expect(document.querySelectorAll(".recovery-item button")).toHaveLength(0);
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(0);
+  });
+
+  const unfinishedNotice = "有恢复操作尚未结束。此页面不会自动重试。";
+  it.each(["removed", "undeclared"] as const)("hides an unfinished recovery notice when the same owner's getRecovery capability is %s", async status => {
+    const { request, wire, recovery } = setup();
+    wire.inspection.recovery.summary.pending_journals = 1;
+    const original = request.getMockImplementation()!;
+    let hydrate!: (reply: { type: "state"; state: DesktopState }) => void;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getState") return new Promise<{ type: "state"; state: DesktopState }>(resolve => { hydrate = resolve; });
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getState", {}));
+    await openRecovery(user);
+    expect((await screen.findByText(unfinishedNotice)).getAttribute("role")).toBe("status");
+    const reads = request.mock.calls.filter(([action]) => action === "getRecovery").length;
+    await act(async () => hydrate({ type: "state", state: { ...desktopState, recovery,
+      capabilities: status === "removed" ? { actions: ["rollbackCheckpoint", "stopContextOperation"] } : undefined } }));
+    expect(screen.queryByText(unfinishedNotice)).toBeNull();
+    if (status === "undeclared") {
+      expect(screen.getByRole("heading", { name: "恢复与历史" })).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "刷新" }));
+    } else {
+      expect(screen.getByText("这个功能正在迁移到 Rust 内核，完成后会在这里启用。")).toBeTruthy();
+    }
+    expect(request.mock.calls.filter(([action]) => action === "getRecovery")).toHaveLength(reads);
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(0);
+  });
+
+  it("keeps old recovery ledgers without a pending summary count neutral and inspectable", async () => {
+    const { request, wire } = setup();
+    delete wire.inspection.recovery.summary.pending_journals;
+    wire.inspection.recovery.journals = [{ id: "fixture-legacy", checkpoint_id: wire.inspection.recovery.checkpoints[0].id,
+      status: "recovery_required", paths: ["synthetic-old-file.txt"], error_count: 1 }];
+    const user = userEvent.setup(); render(<App />);
+    await openRecovery(user);
+    await screen.findByRole("heading", { name: "恢复日志" });
+    expect(screen.queryByText(unfinishedNotice)).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "rollbackCheckpoint")).toHaveLength(0);
+  });
 
   it("inspects the visible recovery owner and sends its exact revision only after explicit confirmation", async () => {
     const { request, recovery } = setup(), user = userEvent.setup(); render(<App />);
@@ -1325,6 +1429,165 @@ describe("desktop GUI interactions", () => {
     expect(request.mock.calls.filter(([action]) => action === "resolveUserInput")).toHaveLength(2);
   });
 
+  it.each(["stay", "tab", "blur", "switch", "receipt-first"] as const)("binds keyboard question cancellation focus to its current owner (%s)", async intent => {
+    const { request, emitCoreEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let authenticate!: () => void;
+    const pending = new Promise<void>(resolve => { authenticate = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action !== "resolveUserInput") return original(action, payload);
+      await pending;
+      return { type: "user.resolved", question_id: payload.questionId } as never;
+    });
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    try {
+      render(<App />);
+      await screen.findByRole("button", { name: "命令面板" });
+      const scope = { project_root: "C:/workspace", session_id: "session-1", run_id: "owned-cancel-focus-run" };
+      act(() => emitCoreEvent({ type: "run.started", ...scope }));
+      act(() => emitCoreEvent({ type: "user.question", ...scope, question_id: "owned-cancel-focus-question",
+        question: "Keyboard cancellation focus question", reason: "", options: [], custom_answer: true, multiple: false }));
+      const form = await screen.findByRole("form", { name: "Reverie 需要回答" });
+      const cancel = within(form).getByRole("button", { name: "取消询问" });
+      const editor = document.querySelector(".composer textarea");
+      expect(editor).toBeTruthy();
+      await user.tab();
+      expect(document.activeElement).toBe(cancel);
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(request).toHaveBeenCalledWith("resolveUserInput", {
+        projectRoot: "C:/workspace", sessionId: "session-1", runId: "owned-cancel-focus-run", questionId: "owned-cancel-focus-question", cancelled: true,
+      }));
+      if (intent === "tab") {
+        await user.tab();
+        if (document.activeElement === editor) await user.tab();
+        expect(document.activeElement).not.toBe(cancel);
+        expect(document.activeElement).not.toBe(editor);
+      }
+      if (intent === "blur") {
+        fireEvent.blur(window);
+        // The browser regained focus with no app control chosen; the old
+        // activation still must not steal focus based on its stale intent.
+      }
+      if (intent === "switch") {
+        const other = [...document.querySelectorAll(".session-item")].find(row => row.textContent?.includes("Cache investigation"))!;
+        await user.click(other);
+        await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("Cache investigation"));
+      }
+      if (intent !== "receipt-first") {
+        act(() => emitCoreEvent({ type: "run.control", ...scope, state: "running" }));
+        await waitFor(() => expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull());
+        if (intent === "stay") expect(document.activeElement).not.toBe(editor);
+      }
+      const chosen = document.activeElement;
+      await act(async () => authenticate());
+      await waitFor(() => expect(screen.queryByRole("form", { name: "Reverie 需要回答" })).toBeNull());
+      if (intent === "stay" || intent === "receipt-first") {
+        await waitFor(() => expect(document.activeElement).toBe(editor));
+      } else {
+        expect(document.activeElement).not.toBe(document.querySelector(".composer textarea"));
+        if (intent === "tab") expect(document.activeElement).toBe(chosen);
+      }
+      expect(request.mock.calls.filter(([action]) => action === "resolveUserInput")).toHaveLength(1);
+    } finally {
+      authenticate();
+      hasFocus.mockRestore();
+    }
+  });
+
+  it("does not dispatch a second answer or cancellation after returning to a question with pending IPC", async () => {
+    const { request, emitCoreEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let acceptAnswer!: () => void;
+    const pending = new Promise<void>(resolve => { acceptAnswer = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action !== "resolveUserInput") return original(action, payload);
+      await pending;
+      return { type: "user.resolved", question_id: payload.questionId } as never;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    act(() => emitCoreEvent({
+      type: "run.started", project_root: "C:/workspace", session_id: "session-1", run_id: "pending-answer-run",
+    }));
+    act(() => emitCoreEvent({
+      type: "user.question", project_root: "C:/workspace", session_id: "session-1", run_id: "pending-answer-run",
+      question_id: "pending-answer-question", question: "Question with pending IPC", reason: "",
+      options: [], custom_answer: true, multiple: false,
+    }));
+    const panel = () => screen.getByRole("form", { name: "Reverie 需要回答" });
+    const answers = () => request.mock.calls.filter(([action]) => action === "resolveUserInput");
+    const openSession = async (name: string) => {
+      await user.click([...document.querySelectorAll(".session-item")].find(row => row.textContent?.includes(name))!);
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe(name));
+    };
+    await screen.findByText("Question with pending IPC");
+    fireEvent.change(within(panel()).getByRole("textbox"), { target: { value: "Answer once" } });
+    await user.click(within(panel()).getByRole("button", { name: "\u63d0\u4ea4\u56de\u7b54" }));
+    expect(answers()).toHaveLength(1);
+    await openSession("Cache investigation");
+    expect(screen.queryByText("Question with pending IPC")).toBeNull();
+    await openSession("Initial session");
+    expect((within(panel()).getByRole("textbox") as HTMLTextAreaElement).value).toBe("Answer once");
+    expect((within(panel()).getByRole("button", { name: "\u53d6\u6d88\u8be2\u95ee" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.submit(panel());
+    expect(answers()).toHaveLength(1);
+
+    await act(async () => { acceptAnswer(); });
+    await waitFor(() => expect(screen.queryByText("Question with pending IPC")).toBeNull());
+    await openSession("Cache investigation");
+    await openSession("Initial session");
+    expect(screen.queryByText("Question with pending IPC")).toBeNull();
+    expect(answers()).toEqual([["resolveUserInput", {
+      questionId: "pending-answer-question", projectRoot: "C:/workspace", sessionId: "session-1",
+      runId: "pending-answer-run", answer: "Answer once",
+    }]]);
+  });
+
+  it.each(["same session", "another session"] as const)("holds the final sidebar state after a delayed question cancellation (%s)", async destination => {
+    const { request, emitCoreEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let finishCancel!: () => void;
+    const cancelPending = new Promise<void>(resolve => { finishCancel = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "resolveUserInput") {
+        await cancelPending;
+        return { type: "user.resolved", question_id: payload.questionId } as never;
+      }
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const row = (name: string) => [...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === name)!;
+    await waitFor(() => expect(row(baseSession.name)).toBeTruthy());
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, run_id: "cancelled-question-run" };
+    act(() => {
+      emitCoreEvent({ type: "run.started", ...scope });
+      emitCoreEvent({ type: "user.question", ...scope, question_id: "delayed-cancel-ack", question: "Cancel this pending question", reason: "", options: [], custom_answer: true, multiple: false });
+    });
+    const form = (await screen.findByText("Cancel this pending question")).closest("form")!;
+    await user.click(within(form).getByRole("button", { name: "\u53d6\u6d88\u8be2\u95ee" }));
+    expect(request).toHaveBeenCalledWith("resolveUserInput", { questionId: "delayed-cancel-ack", projectRoot: "C:/workspace", sessionId: baseSession.id, runId: scope.run_id, cancelled: true });
+    act(() => emitCoreEvent({ type: "run.control", ...scope, state: "running" }));
+
+    if (destination === "another session") {
+      await user.click(row("Cache investigation"));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("Cache investigation"));
+    }
+    act(() => emitCoreEvent({ type: "conversation.saved", ...scope, state: "completed" }));
+    const badge = () => row(baseSession.name).querySelector(".session-state")?.textContent ?? null;
+    await waitFor(() => expect(badge()).toBe(destination === "same session" ? null : "\u5b8c\u6210\u672a\u8bfb"));
+    const confirmed = badge();
+
+    await act(async () => finishCancel());
+    expect(badge()).toBe(confirmed);
+    expect(screen.queryByText("Cancel this pending question")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "resolveUserInput")).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+
   it.each([[undefined, false], [undefined, true], ["aio", false], ["aio", true]] as const)("resolves a question in its originating run and clears its cache: assistant=%s cancelled=%s", async (assistantId, cancelled) => {
     const { request, emitCoreEvent } = installDesktopApi({ initialSession: { ...baseSession, metadata: assistantId ? { assistant_id: assistantId } : {} } });
     const original = request.getMockImplementation()!;
@@ -1393,6 +1656,66 @@ describe("desktop GUI interactions", () => {
     await user.click(within(panel).getByRole('button',{name:'关闭'}));
     expect(screen.queryByRole('region',{name:'WStyle 命令结果'})).toBeNull();
   });
+  it.each([
+    { route: "session-roundtrip", editAndRetype: true, success: true },
+    { route: "settings-roundtrip", editAndRetype: true, success: true },
+    { route: "reselect", editAndRetype: false, success: true },
+    { route: "failed-workspace", editAndRetype: false, success: true },
+    { route: "unchanged", editAndRetype: true, success: true },
+    { route: "unchanged", editAndRetype: false, success: true },
+    { route: "unchanged", editAndRetype: false, success: false },
+  ])("P14 WStyle command receipt keeps composer ownership (route=$route retype=$editAndRetype success=$success)", async ({route,editAndRetype,success})=>{
+    const otherRoot="C:/synthetic-p14-wstyle-unavailable";
+    const {request,api}=installDesktopApi({initialPreferences:{recentProjects:["C:/workspace",otherRoot]}});
+    const original=request.getMockImplementation()!;
+    if(route==="failed-workspace") api.switchWorkspace.mockRejectedValueOnce(new Error("Synthetic WStyle workspace selection failed"));
+    let release!:(value:unknown)=>void;
+    const pending=new Promise(resolve=>{release=resolve;});
+    request.mockImplementation(async(action,payload)=>action==="wstyleCommand"?await pending as never:original(action,payload));
+    const user=userEvent.setup();
+    render(<App/>);
+    const getComposer=()=>screen.findByRole("textbox",{name:/Test Model/}) as Promise<HTMLTextAreaElement>;
+    let composer=await getComposer();
+    const draft="/wstyle show delicate-prose";
+    fireEvent.change(composer,{target:{value:draft}});
+    await user.click(screen.getByRole("button",{name:"\u53d1\u9001"}));
+    await waitFor(()=>expect(request.mock.calls.filter(([action])=>action==="wstyleCommand")).toHaveLength(1));
+    const switchTo=async(title:string)=>{
+      const row=[...document.querySelectorAll(".session-item")].find(item=>item.getAttribute("title")===title)!;
+      await user.click(row);
+      await waitFor(()=>expect(document.querySelector(".conversation-header strong")?.textContent).toBe(title));
+    };
+    const leaveAndReturn=route==="session-roundtrip"||route==="settings-roundtrip";
+    if(route==="session-roundtrip") {
+      await switchTo("Cache investigation");
+      await switchTo("Initial session");
+    } else if(route==="settings-roundtrip"){
+      await user.click(screen.getByRole("button",{name:"\u8bbe\u7f6e"}));
+      await screen.findByText("\u901a\u7528\u8bbe\u7f6e");
+      await user.click(screen.getByRole("button",{name:"\u8bbe\u7f6e"}));
+    } else if(route==="reselect"){
+      await switchTo("Initial session");
+    } else if(route==="failed-workspace"){
+      await user.click(screen.getByRole("button",{name:"synthetic-p14-wstyle-unavailable"}));
+      await waitFor(()=>expect(api.switchWorkspace).toHaveBeenCalledExactlyOnceWith(otherRoot));
+      await screen.findByText("Synthetic WStyle workspace selection failed");
+    }
+    composer=await getComposer();
+    if(editAndRetype){
+      fireEvent.change(composer,{target:{value:""}});
+      fireEvent.change(composer,{target:{value:draft}});
+    }
+    composer.focus();
+    expect(document.activeElement).toBe(composer);
+    const receipt="synthetic local WStyle fixture receipt";
+    await act(async()=>release({type:"wstyle.result",success,output:success?receipt:"",error:success?"":receipt,data:{},session_id:baseSession.id}));
+    expect(composer.value).toBe(editAndRetype||!success?draft:"");
+    expect(document.activeElement).toBe(composer);
+    expect(screen.queryByText(receipt,{exact:true})!==null).toBe(!leaveAndReturn);
+    expect(screen.queryByRole("region",{name:"WStyle \u547d\u4ee4\u7ed3\u679c"})!==null).toBe(!leaveAndReturn);
+    expect(request.mock.calls.filter(([action])=>action==="wstyleCommand")).toHaveLength(1);
+    expect(request.mock.calls.some(([action])=>action==="runPrompt")).toBe(false);
+  });
   it('preserves the next draft typed while a WStyle command is pending', async () => {
     const {request}=installDesktopApi();const original=request.getMockImplementation()!;
     let release!: (value: unknown) => void;
@@ -1410,6 +1733,98 @@ describe("desktop GUI interactions", () => {
     expect((composer as HTMLTextAreaElement).value).toBe('依据审稿建议继续写下一场');
     expect(request.mock.calls.some(([action])=>action==='runPrompt')).toBe(false);
   });
+  it('clears a previous WStyle catalog read error after a fresh local lookup', async () => {
+    const mode = { ...desktopState.workspace, mode: "writer" };
+    const {request}=installDesktopApi({initialState:{...desktopState,workspace:mode}});
+    const fallback=request.getMockImplementation()!;
+    let catalogReads=0;
+    const catalogError='Synthetic WStyle catalog temporarily unreadable';
+    request.mockImplementation(async (action,payload)=>{
+      if(action!=='listCommands') return fallback(action,payload);
+      catalogReads++;
+      if(catalogReads===1) throw new Error(catalogError);
+      return {type:'commands',commands:desktopState.commands} as never;
+    });
+    render(<App/>);
+    const composer=await screen.findByRole('textbox',{name:/向 Test Model 提问/});
+    fireEvent.change(composer,{target:{value:'/wstyle show first-card'}});
+    expect(await screen.findByText(/Synthetic WStyle catalog temporarily unreadable/)).toBeTruthy();
+    expect((composer as HTMLTextAreaElement).value).toBe('/wstyle show first-card');
+    fireEvent.change(composer,{target:{value:'只改这句自写草稿'}});
+    fireEvent.change(composer,{target:{value:'/wstyle show next-card'}});
+    await waitFor(()=>expect(catalogReads).toBe(2));
+    expect((composer as HTMLTextAreaElement).value).toBe('/wstyle show next-card');
+    await waitFor(()=>expect(screen.queryByText(/Synthetic WStyle catalog temporarily unreadable/)).toBeNull());
+    expect(request.mock.calls.some(([action])=>action==='runPrompt'||action==='wstyleCommand')).toBe(false);
+  });
+
+  it('keeps an unrelated desktop validation error while a WStyle catalog retry succeeds', async () => {
+    const mode = { ...desktopState.workspace, mode: "writer" };
+    const {request}=installDesktopApi({initialState:{...desktopState,workspace:mode}});
+    const fallback=request.getMockImplementation()!;
+    let reads=0;
+    request.mockImplementation(async (action,payload)=>{
+      if(action!=='listCommands') return fallback(action,payload);
+      reads++;
+      if(reads===1) throw new Error('Synthetic WStyle metadata read rejected');
+      return {type:'commands',commands:desktopState.commands} as never;
+    });
+    const user=userEvent.setup();
+    render(<App/>);
+    const composer=await screen.findByRole('textbox',{name:/向 Test Model 提问/});
+    fireEvent.change(composer,{target:{value:'/fixture-unsupported-desktop-command'}});
+    await user.click(screen.getByRole('button',{name:'发送'}));
+    expect(await screen.findByText(/此终端指令不能在桌面输入框执行/)).toBeTruthy();
+    fireEvent.change(composer,{target:{value:'/wstyle show first-card'}});
+    expect(await screen.findByText(/Synthetic WStyle metadata read rejected/)).toBeTruthy();
+    expect(screen.getByText(/此终端指令不能在桌面输入框执行/)).toBeTruthy();
+    fireEvent.change(composer,{target:{value:'自写内容不提交'}});
+    fireEvent.change(composer,{target:{value:'/wstyle show next-card'}});
+    await waitFor(()=>expect(reads).toBe(2));
+    await waitFor(()=>expect(screen.queryByText(/Synthetic WStyle metadata read rejected/)).toBeNull());
+    expect(screen.getByText(/此终端指令不能在桌面输入框执行/)).toBeTruthy();
+    expect((composer as HTMLTextAreaElement).value).toBe('/wstyle show next-card');
+    expect(request.mock.calls.some(([action])=>action==='runPrompt'||action==='wstyleCommand')).toBe(false);
+  });
+
+  it.each([false,true])('discards a late WStyle local catalog rejection after the newest success (switch session: %s)', async (switchSession)=>{
+    const mode={...desktopState.workspace,mode:"writer"};
+    const {request}=installDesktopApi({initialState:{...desktopState,workspace:mode}});
+    const fallback=request.getMockImplementation()!;
+    let rejectOld!: (cause: unknown) => void;
+    const prior=new Promise<never>((_,reject)=>{rejectOld=reject;});
+    let reads=0;
+    let delivered=false;
+    request.mockImplementation(async (action,payload)=>{
+      if(action!=='listCommands') return fallback(action,payload);
+      reads++;
+      if(reads===1) return await prior;
+      delivered=true;
+      return {type:'commands',commands:desktopState.commands} as never;
+    });
+    const user=userEvent.setup();
+    render(<App/>);
+    const composer=await screen.findByRole('textbox',{name:/向 Test Model 提问/});
+    fireEvent.change(composer,{target:{value:'/wstyle show old-card'}});
+    await waitFor(()=>expect(reads).toBe(1));
+    if(switchSession){
+      await user.click(screen.getAllByRole('button',{name:/Cache investigation/})[0]);
+      await waitFor(()=>expect(screen.getByText('Cache investigation',{selector:'strong'})).toBeTruthy());
+      expect(request).toHaveBeenCalledWith('getSession',{projectRoot:'C:/workspace',sessionId:'session-2'});
+    }else{
+      fireEvent.change(composer,{target:{value:'继续编辑合成草稿'}});
+    }
+    const current=await screen.findByRole('textbox',{name:/向 Test Model 提问/});
+    fireEvent.change(current,{target:{value:'/wstyle show newest-card'}});
+    await waitFor(()=>expect(delivered).toBe(true));
+    expect(request).toHaveBeenCalledWith('listCommands',expect.objectContaining({sessionId:switchSession?'session-2':baseSession.id}));
+    await act(async()=>{rejectOld(new Error('Obsolete WStyle catalog rejection'));});
+    expect(screen.queryByText(/Obsolete WStyle catalog rejection/)).toBeNull();
+    expect((current as HTMLTextAreaElement).value).toBe('/wstyle show newest-card');
+    expect(reads).toBe(2);
+    expect(request.mock.calls.some(([action])=>action==='runPrompt'||action==='wstyleCommand')).toBe(false);
+  });
+
   it('keeps a failed WStyle command available for correction', async () => {
     const {request}=installDesktopApi();const original=request.getMockImplementation()!;
     request.mockImplementation(async (action,payload)=>action==='wstyleCommand'?{type:'wstyle.result',success:false,output:'',error:'Card missing: removed-card',data:{},session_id:baseSession.id} as never:original(action,payload));
@@ -1451,6 +1866,21 @@ describe("desktop GUI interactions", () => {
     }
   });
 
+  it.each(["custom", "none"] as const)("distinguishes a selected background without a preview from plain mode (%s)", async preset => {
+    const { api } = installDesktopApi({ initialPreferences: { backgroundPreset: preset, backgroundUrl: "", backgroundName: "" } });
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "外观" }));
+    const preview = container.querySelector(".background-preview")!;
+    expect(preview.querySelector("strong")?.textContent).toBe(preset === "custom" ? "我的图片" : "纯净主题背景");
+    expect(preview.querySelector("span")?.textContent).toBe(preset === "custom" ? "已选择导入的图片，但预览不可用。你可以重新导入图片或选择其他背景。" : "选择上方背景即可立即预览");
+    expect(api.setUiPreferences).not.toHaveBeenCalled();
+    expect(api.selectBackground).not.toHaveBeenCalled();
+    expect(api.clearBackground).not.toHaveBeenCalled();
+  });
+
   it("keeps a newer preference choice after a delayed failure recovery", async () => {
     const { api } = installDesktopApi();
     const user = userEvent.setup();
@@ -1485,6 +1915,69 @@ describe("desktop GUI interactions", () => {
     expect(screen.getByText("Synthetic preference save failed")).toBeTruthy();
     expect(api.setUiPreferences).toHaveBeenCalledTimes(1);
   });
+
+  it.each([false, true])("distinguishes language save recovery from an unconfirmed reread (%s)", async readFails => {
+    const { api, request } = installDesktopApi({ initialPreferences: { language: "zh-CN" } });
+    const user = userEvent.setup();
+    const pane = () => within(document.querySelector<HTMLElement>(".language-section")!);
+    const active = () => pane().getAllByRole("button").find(button => button.getAttribute("aria-pressed") === "true");
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "\u8bbe\u7f6e" }));
+    const chooseEnglish = pane().getByRole("button", { name: "English" });
+    expect(chooseEnglish.getAttribute("aria-pressed")).toBe("false");
+    api.setUiPreferences.mockRejectedValueOnce(new Error("Synthetic language save failed"));
+    let recover!: (preferences: UiPreferences) => void, failRead!: (error: Error) => void;
+    api.uiPreferences.mockImplementationOnce(() => new Promise((resolve, reject) => { recover = resolve; failRead = reject; }));
+
+    await user.click(chooseEnglish);
+    expect(api.setUiPreferences).toHaveBeenCalledExactlyOnceWith({ language: "en-US" });
+    expect(await screen.findByText("Synthetic language save failed")).toBeTruthy();
+    expect(active()).toBe(chooseEnglish);
+    await waitFor(() => expect(recover).toBeTypeOf("function"));
+    if (readFails) {
+      await act(async () => failRead(new Error("Synthetic language recovery read failed")));
+      expect(await screen.findByText("Synthetic language recovery read failed")).toBeTruthy();
+      await waitFor(() => expect(active()).toBe(chooseEnglish));
+      expect(pane().getByRole("status").textContent).toBe("Could not confirm whether the language choice was saved. Choose a language to retry.");
+    } else {
+      await act(async () => recover({ ...DEFAULT_UI_PREFERENCES, language: "zh-CN" }));
+      await waitFor(() => expect(active()).not.toBe(chooseEnglish));
+      expect(pane().getByRole("status").textContent).toContain("\u65e0\u6cd5\u786e\u8ba4");
+    }
+    await user.click(pane().getByRole("button", { name: "English" }));
+    await waitFor(() => expect(pane().queryByRole("status")).toBeNull());
+    expect(active()?.textContent).toBe("English");
+    expect(api.setUiPreferences.mock.calls).toEqual([[{ language: "en-US" }], [{ language: "en-US" }]]);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+
+  it("keeps newer language changes ahead of an older recovery read and status", async () => {
+    const { api } = installDesktopApi({ initialPreferences: { language: "zh-CN" } });
+    const user = userEvent.setup();
+    const pane = () => within(document.querySelector<HTMLElement>(".language-section")!);
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "\u8bbe\u7f6e" }));
+    let finishOldRead!: (preferences: UiPreferences) => void;
+    api.setUiPreferences.mockRejectedValueOnce(new Error("Synthetic old language write receipt failed"));
+    api.uiPreferences.mockImplementationOnce(() => new Promise(resolve => { finishOldRead = resolve; }));
+    await user.click(pane().getByRole("button", { name: "English" }));
+    await waitFor(() => expect(finishOldRead).toBeTypeOf("function"));
+
+    let finishNew!: (preferences: UiPreferences) => void;
+    api.setUiPreferences.mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+    const chinese = pane().getAllByRole("button").find(button => button !== pane().getByRole("button", { name: "English" }))!;
+    await user.click(chinese);
+    expect(api.setUiPreferences).toHaveBeenLastCalledWith({ language: "zh-CN" });
+    expect(pane().getByRole("button", { name: "English" }).getAttribute("aria-pressed")).toBe("false");
+    expect(pane().getByRole("status").textContent).toBe("\u6b63\u5728\u4fdd\u5b58\u8bed\u8a00\u9009\u62e9\u2026");
+    await act(async () => finishNew({ ...DEFAULT_UI_PREFERENCES, language: "zh-CN" }));
+    await act(async () => finishOldRead({ ...DEFAULT_UI_PREFERENCES, language: "en-US" }));
+    expect(pane().getByRole("button", { name: "English" }).getAttribute("aria-pressed")).toBe("false");
+    expect(pane().queryByRole("status")).toBeNull();
+    expect(api.setUiPreferences).toHaveBeenCalledTimes(2);
+  });
+
 
   it("dispatches parameterized desktop settings and retains terminal-only commands", async () => {
     const {request}=installDesktopApi();const user=userEvent.setup();render(<App/>);
@@ -1562,6 +2055,213 @@ describe("desktop GUI interactions", () => {
     expect(screen.getByText("必须使用")).toBeTruthy();
     expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
   });
+
+  it("preserves the new composer draft when a pin acknowledges after returning to the same chat", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let resolvePin!: (value: never) => void;
+    const pending = new Promise<never>(resolve => { resolvePin = resolve; });
+    request.mockImplementation(async (action, payload) => action === "pinSkill" ? pending : original(action, payload));
+    const user = userEvent.setup();
+    render(<App />);
+    const originalComposer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.type(originalComposer, "/");
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("option", { name: /photo-to-3d/ }));
+    expect(request.mock.calls.filter(([action]) => action === "pinSkill")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    expect(originalComposer.isConnected).toBe(false);
+    await user.click(screen.getByRole("button", { name: "对话" }));
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    expect(composer).not.toBe(originalComposer);
+    await user.clear(composer);
+    await user.type(composer, "New draft");
+    expect(document.activeElement).toBe(composer);
+    await act(async () => {
+      resolvePin({
+        type: "skill.pinned", status: "pinned", name: "photo-to-3d",
+        skills: { ...desktopState.skills, pinned: { max: 4, keys: ["photo-to-3d"], names: ["photo-to-3d"], unresolved: [] } },
+      } as never);
+    });
+    await waitFor(() => expect(document.querySelector(".composer .skill-chip")?.textContent).toContain("photo-to-3d"));
+    expect(composer.value).toBe("New draft");
+    expect(document.activeElement).toBe(composer);
+    expect(request.mock.calls.filter(([action]) => action === "pinSkill")).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+
+  it("keeps focus outside the composer when its pending pin completes", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let resolvePin!: (value: never) => void;
+    const pending = new Promise<never>(resolve => { resolvePin = resolve; });
+    request.mockImplementation(async (action, payload) => action === "pinSkill" ? pending : original(action, payload));
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    await user.type(composer, "/");
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("option", { name: /photo-to-3d/ }));
+    const settings = screen.getByRole("button", { name: "设置" });
+    settings.focus();
+    expect(document.activeElement).toBe(settings);
+
+    await act(async () => {
+      resolvePin({
+        type: "skill.pinned", status: "pinned", name: "photo-to-3d",
+        skills: { ...desktopState.skills, pinned: { max: 4, keys: ["photo-to-3d"], names: ["photo-to-3d"], unresolved: [] } },
+      } as never);
+    });
+    await waitFor(() => expect(document.querySelector(".composer .skill-chip")?.textContent).toContain("photo-to-3d"));
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(composer.value).toBe("");
+    expect(document.activeElement).toBe(settings);
+    expect(request.mock.calls.filter(([action]) => action === "pinSkill")).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+
+  it("keeps a delayed ordinary pin out of the same-ID AiO session", async () => {
+    const { request, emitDesktopEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let resolvePin!: (value: never) => void;
+    const pending = new Promise<never>(resolve => { resolvePin = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "pinSkill") return pending;
+      if (action === "getSession" && payload.assistantId === "aio") {
+        return { type: "session", session: { ...baseSession, name: "AiO shared session", metadata: { assistant_id: "aio" } }, sessions: desktopState.sessions } as never;
+      }
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.type(composer, "/");
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("option", { name: /photo-to-3d/ }));
+    expect(request).toHaveBeenCalledWith("pinSkill", { skill: "photo-to-3d", projectRoot: "C:/workspace", sessionId: baseSession.id });
+
+    act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: baseSession.id }));
+    await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+    expect(document.querySelector(".composer .skill-chip")).toBeNull();
+    await act(async () => {
+      resolvePin({
+        type: "skill.pinned", status: "pinned", name: "photo-to-3d",
+        skills: { ...desktopState.skills, pinned: { max: 4, keys: ["photo-to-3d"], names: ["photo-to-3d"], unresolved: [] } },
+      } as never);
+    });
+    expect(document.querySelector(".composer .skill-chip")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "pinSkill")).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+
+  it("retains the selected AiO project while its same-ID conversation configuration is pending", async () => {
+    const rootA = "C:/workspace";
+    const rootB = "C:/other";
+    const labeledState = (root: string) => ({
+      ...desktopState,
+      workspace: { ...desktopState.workspace, project_root: root, project_name: root === rootA ? "Project A" : "Project B" },
+    });
+    const options: Parameters<typeof installDesktopApi>[0] = { initialState: labeledState(rootA) };
+    const { request, emitDesktopEvent, api } = installDesktopApi(options);
+    const original = request.getMockImplementation()!;
+    const configurationRoot = (root: string) => {
+      const state = labeledState(root);
+      return {
+        type: "conversation.config", configuration: { version: 1, settings: { mode: state.workspace.mode } },
+        revision: 1, error: "", models: state.models, workspace: state.workspace, settings: state.settings,
+      } as never;
+    };
+    let resolveA!: (value: never) => void;
+    let resolveB!: (value: never) => void;
+    const configA = new Promise<never>(done => { resolveA = done; });
+    const configB = new Promise<never>(done => { resolveB = done; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getConversationConfig" && payload.assistantId === "aio") {
+        if (payload.projectRoot === rootA) return configA;
+        if (payload.projectRoot === rootB) return configB;
+      }
+      if (action === "getSession" && payload.assistantId === "aio") {
+        const root = String(payload.projectRoot);
+        return { type: "session", session: { ...baseSession, name: "AiO " + root, metadata: { assistant_id: "aio" } }, sessions: labeledState(root).sessions } as never;
+      }
+      return original(action, payload);
+    });
+    api.switchWorkspace.mockImplementation(async root => {
+      options.initialState = labeledState(root);
+      return root;
+    });
+    const configRequest = (projectRoot: string) => ({
+      projectRoot, sessionId: baseSession.id, assistantId: "aio",
+    });
+    const heading = () => document.querySelector(".conversation-header strong")?.textContent;
+    const activeWorkspace = () => document.querySelector(".workspace-breadcrumb strong")?.textContent;
+    render(<App />);
+    await waitFor(() => expect(activeWorkspace()).toBe("Project A"));
+    act(() => emitDesktopEvent({ type: "aio.open", project_root: rootA, session_id: baseSession.id }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getConversationConfig", configRequest(rootA)));
+    await act(async () => { resolveA(configurationRoot(rootA)); });
+    expect(heading()).toBe("AiO " + rootA);
+    expect(activeWorkspace()).toBe("Project A");
+
+    act(() => emitDesktopEvent({ type: "aio.open", project_root: rootB, session_id: baseSession.id }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", configRequest(rootB)));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getConversationConfig", configRequest(rootB)));
+    expect(heading()).toBe("AiO " + rootB);
+    // The workspace already switched. A cached configuration is not authority
+    // to roll back the workspace while B's current-owner config is pending.
+    const workspaceWhilePending = activeWorkspace();
+    await act(async () => { resolveB(configurationRoot(rootB)); });
+    expect(workspaceWhilePending).toBe("Project B");
+    expect(activeWorkspace()).toBe("Project B");
+  });
+
+  it("keeps a delayed AiO pin out of the same-ID session after a project change", async () => {
+    const options: Parameters<typeof installDesktopApi>[0] = {};
+    const { request, emitDesktopEvent, api } = installDesktopApi(options);
+    const original = request.getMockImplementation()!;
+    let resolvePin!: (value: never) => void;
+    const pending = new Promise<never>(resolve => { resolvePin = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "pinSkill") return pending;
+      if (action === "getSession" && payload.assistantId === "aio") {
+        return { type: "session", session: { ...baseSession, name: "AiO " + payload.projectRoot, metadata: { assistant_id: "aio" } }, sessions: desktopState.sessions } as never;
+      }
+      return original(action, payload);
+    });
+    api.switchWorkspace.mockImplementation(async root => {
+      options.initialState = { ...desktopState, workspace: { ...desktopState.workspace, project_root: root, project_name: "other" } };
+      return root;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    const openAiO = async (root: string) => {
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: root, session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO " + root));
+    };
+    await openAiO("C:/workspace");
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+    await user.type(composer, "/");
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("option", { name: /photo-to-3d/ }));
+    expect(request).toHaveBeenCalledWith("pinSkill", { skill: "photo-to-3d", projectRoot: "C:/workspace", sessionId: baseSession.id, assistantId: "aio" });
+
+    await openAiO("C:/other");
+    expect(document.querySelector(".composer .skill-chip")).toBeNull();
+    await act(async () => {
+      resolvePin({
+        type: "skill.pinned", status: "pinned", name: "photo-to-3d",
+        skills: { ...desktopState.skills, pinned: { max: 4, keys: ["photo-to-3d"], names: ["photo-to-3d"], unresolved: [] } },
+      } as never);
+    });
+    expect(document.querySelector(".composer .skill-chip")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "pinSkill")).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
 
   it("preserves a failed pin draft, empty-search Enter, and IME composition", async () => {
     const { request } = installDesktopApi();
@@ -1685,7 +2385,7 @@ describe("desktop GUI interactions", () => {
     expect(screen.queryByRole("button", { name: /上下文窗口已用 99%/ })).toBeNull();
     expect(screen.getByRole("button", { name: /上下文窗口已用 7%/ })).toBeTruthy();
     expect(request.mock.calls.filter(([action]) => action === "getContextUsage").every(([, payload]) => !("draftText" in payload) && !("attachments" in payload) && !("liveAssistantText" in payload))).toBe(true);
-    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "暂停回复" })).toBeTruthy();
     await act(async () => releasePrompt());
   });
 
@@ -1727,7 +2427,7 @@ describe("desktop GUI interactions", () => {
     expect(steer.getAttribute("aria-checked")).toBe("true");
     expect(document.activeElement).toBe(steer);
     expect(document.querySelectorAll(".composer-action")).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "停止" }).getAttribute("data-action")).toBe("pause");
+    expect(screen.getByRole("button", { name: "暂停回复" }).getAttribute("data-action")).toBe("pause");
     fireEvent.keyDown(steer, { key: "ArrowLeft", isComposing: true });
     expect(steer.getAttribute("aria-checked")).toBe("true");
     await user.keyboard("{Enter}{ArrowLeft}");
@@ -1794,6 +2494,28 @@ describe("desktop GUI interactions", () => {
     act(() => resized());
     expect(transcript.scrollTop).toBe(0);
   });
+
+  it("shows a local wait receipt only until the first visible ordinary reply", async () => {
+    const { request, emitCoreEvent, releasePrompt } = installDesktopApi({gatePrompt:true});
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", {name:/向 Test Model 提问/});
+    const label = "正在等待本次请求返回…";
+    expect(screen.queryByText(label)).toBeNull();
+    await user.type(composer, "synthetic ordinary wait{Enter}");
+    const status = await screen.findByText(label);
+    expect(status.getAttribute("role")).toBe("status");
+    expect(request.mock.calls.filter(([action]) => action === "runPrompt")).toHaveLength(1);
+    try {
+      act(() => emitCoreEvent({type:"assistant.delta",text:"Synthetic visible reply"}));
+      await screen.findByText("Synthetic visible reply");
+      expect(screen.queryByText(label)).toBeNull();
+      expect(screen.getAllByText("synthetic ordinary wait")).toHaveLength(1);
+    } finally {
+      await act(async () => releasePrompt());
+    }
+  });
+
 
   it("observes the real message column when an empty conversation receives its first reply", async () => {
     const observe = vi.fn();
@@ -1880,11 +2602,11 @@ describe("desktop GUI interactions", () => {
       emitCoreEvent({ type: "assistant.delta", text: "Partial before stop" });
       await new Promise(resolve => setTimeout(resolve, 80));
     });
-    await user.click(screen.getByRole("button", { name: "停止" }));
-    expect(await screen.findByText("正在停止，等待当前操作结束")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "暂停回复" }));
+    expect(await screen.findByText("正在暂停，等待当前请求结束")).toBeTruthy();
     await act(async () => releasePrompt());
     expect(await screen.findByText("已停止")).toBeTruthy();
-    expect(screen.queryByText("正在停止，等待当前操作结束")).toBeNull();
+    expect(screen.queryByText("正在暂停，等待当前请求结束")).toBeNull();
     expect(screen.queryByText("本轮出错")).toBeNull();
     expect(screen.queryByText("失败")).toBeNull();
     expect(screen.getByText("Partial before stop")).toBeTruthy();
@@ -1937,10 +2659,10 @@ describe("desktop GUI interactions", () => {
       emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: baseSession.id, assistant_id: assistantId ? undefined : "aio", run_id: "other-owner-run" });
     });
     await screen.findByText(partial);
-    await user.click(screen.getByRole("button", { name: "停止" }));
-    expect(await screen.findByText("正在停止，等待当前操作结束")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: assistantId ? "停止" : "暂停回复" }));
+    expect(await screen.findByText(assistantId ? "正在停止，等待当前操作结束" : "正在暂停，等待当前请求结束")).toBeTruthy();
     await act(async () => releasePrompt());
-    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: assistantId ? "停止" : "暂停回复" })).toBeNull());
     const row = () => [...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === baseSession.name)!;
     if (stopped) {
       expect(screen.getByText("已停止")).toBeTruthy();
@@ -1955,7 +2677,7 @@ describe("desktop GUI interactions", () => {
     }
     expect(screen.getAllByText(partial)).toHaveLength(1);
     expect(screen.getAllByText(prompt, { selector: ".user-text" })).toHaveLength(1);
-    expect(screen.queryByText("正在停止，等待当前操作结束")).toBeNull();
+    expect(screen.queryByText(assistantId ? "正在停止，等待当前操作结束" : "正在暂停，等待当前请求结束")).toBeNull();
     expect(screen.queryByRole("button", { name: "强制停止" })).toBeNull();
     expect(composer.disabled).toBe(false);
     await waitFor(() => expect(document.querySelector(".conversation-header")?.textContent).toContain("2 条记录"));
@@ -2003,9 +2725,9 @@ describe("desktop GUI interactions", () => {
       emitCoreEvent({ type: "run.started", ...scope, prompt: "Verify the task's acceptance conditions", history_message_count: saved.length });
     });
     await screen.findByText(output);
-    await user.click(screen.getByRole("button", { name: "停止" }));
+    await user.click(screen.getByRole("button", { name: assistantId ? "停止" : "暂停回复" }));
     await act(async () => releasePrompt());
-    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: assistantId ? "停止" : "暂停回复" })).toBeNull());
     expect(screen.getAllByText(output)).toHaveLength(1);
     expect(screen.getAllByText(prompt, { selector: ".user-text" })).toHaveLength(1);
     expect(screen.getByText("Earlier boundary request")).toBeTruthy();
@@ -2151,6 +2873,38 @@ describe("desktop GUI interactions", () => {
     expect(await navigator.clipboard.readText()).toBe(detail);
   });
 
+  it("reports a failed diagnostic copy without retrying, and clears old success for the same visible error", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    const detail = "Synthetic provider diagnostic, for feedback only.";
+    request.mockImplementation(async (action, payload) => {
+      if (action === "runPrompt") throw new Error(detail);
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("TEST_ONLY_CLIPBOARD_DETAIL")).mockResolvedValueOnce(undefined);
+    try {
+      render(<App />);
+      await user.type(await screen.findByRole("textbox", { name: /向 Test Model 提问/ }), "test error feedback{Enter}");
+      const errorText = await screen.findByText(detail, { selector: ".inline-error-body" });
+      const panel = errorText.closest(".inline-error") as HTMLElement;
+      const copy = within(panel).getByRole("button", { name: "复制" });
+      await user.click(copy);
+      expect(copy.textContent).toContain("已复制");
+      await user.click(copy);
+      expect((await within(panel).findByRole("status")).textContent).toContain("未能复制错误详情");
+      expect(copy.textContent).not.toContain("已复制");
+      expect(panel.textContent).not.toContain("TEST_ONLY_CLIPBOARD_DETAIL");
+      expect(errorText.textContent).toBe(detail);
+      expect(write.mock.calls).toEqual([[detail], [detail]]);
+      await user.click(copy);
+      expect(copy.textContent).toContain("已复制");
+      expect(within(panel).queryByRole("status")).toBeNull();
+      expect(write.mock.calls).toEqual([[detail], [detail], [detail]]);
+    } finally { write.mockRestore(); }
+  });
+
   it.each([false, true])("keeps failed-turn diagnostics in the transcript and leaves the composer available for retry (transport error: %s)", async (transportError) => {
     const resizes: Array<() => void> = [];
     vi.stubGlobal("ResizeObserver", class { constructor(private callback: () => void) {} observe(element: Element) { if (element.classList.contains("transcript")) resizes.push(this.callback); } disconnect() {} });
@@ -2202,6 +2956,162 @@ describe("desktop GUI interactions", () => {
     expect(document.querySelector(".message.user .message-heading strong")).toBeNull();
     expect(screen.queryByText("Lin")).toBeNull();
   });
+
+
+  it("keeps the last acknowledged photo when avatar removal and the offline settings reread both fail", async () => {
+    const oldAvatar = "data:image/png;base64,Yg==";
+    const { api } = installDesktopApi({ initialPreferences: { userAvatarUrl: oldAvatar } });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "对话显示" }));
+    const editor = document.querySelector<HTMLElement>(".avatar-settings")!;
+    const avatar = () => editor.querySelector(".user-avatar img")?.getAttribute("src");
+    expect(avatar()).toBe(oldAvatar);
+    let fail!: (error:Error)=>void;
+    api.setUiPreferences.mockImplementationOnce(() => new Promise((_resolve,reject)=>{fail=reject;}));
+    const readsBefore = api.uiPreferences.mock.calls.length;
+    api.uiPreferences.mockRejectedValueOnce(new Error("Synthetic offline read failed"));
+    const remove=within(editor).getByRole("button",{name:"移除头像"});
+    await user.click(remove);
+    expect(avatar()).toBe(oldAvatar);
+    expect(remove.getAttribute("aria-busy")).toBe("true");
+    await act(async()=>fail(new Error("Synthetic avatar write failed")));
+    expect(await screen.findByText("Synthetic avatar write failed")).toBeTruthy();
+    expect(api.uiPreferences).toHaveBeenCalledTimes(readsBefore);
+    expect((await within(editor).findByRole("alert")).textContent).toBe("设置未保存");
+    expect(avatar()).toBe(oldAvatar);
+    expect(within(editor).queryByText("设置已保存")).toBeNull();
+    await user.keyboard("{Enter}");
+    await waitFor(()=>expect(avatar()).toBeUndefined());
+    expect(api.setUiPreferences.mock.calls.map(([patch])=>patch)).toEqual([{userAvatarUrl:""},{userAvatarUrl:""}]);
+  });
+
+
+
+
+  it("does not report the avatar saved when the acknowledgement still contains the previous photo", async () => {
+    const previous = "data:image/png;base64,Yg==";
+    const {api}=installDesktopApi({initialPreferences:{userAvatarUrl:previous}});
+    const user=userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button",{name:"设置"}));
+    await user.click(screen.getByRole("button",{name:"对话显示"}));
+    const editor=document.querySelector<HTMLElement>(".avatar-settings")!;
+    const before=api.uiPreferences.mock.calls.length;
+    api.setUiPreferences.mockResolvedValueOnce({...DEFAULT_UI_PREFERENCES,userAvatarUrl:previous});
+    const remove=within(editor).getByRole("button",{name:"移除头像"});
+    await user.click(remove);
+    expect((await within(editor).findByRole("alert")).textContent).toBe("设置未保存");
+    expect(editor.querySelector(".user-avatar img")?.getAttribute("src")).toBe(previous);
+    expect(document.activeElement).toBe(remove);
+    expect(within(editor).queryByText("设置已保存")).toBeNull();
+    expect(api.setUiPreferences).toHaveBeenCalledExactlyOnceWith({userAvatarUrl:""});
+    expect(api.uiPreferences).toHaveBeenCalledTimes(before);
+  });
+
+
+  it.each([true,false])("keeps independently acknowledged avatar and font choices when replies arrive in opposite order (%s)",async avatarFirst => {
+    const oldAvatar="data:image/png;base64,Yg==";
+    const {api}=installDesktopApi({initialPreferences:{userAvatarUrl:oldAvatar}});
+    const user=userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button",{name:"设置"}));
+    let avatarAck!:(prefs:UiPreferences)=>void;
+    let fontAck!:(prefs:UiPreferences)=>void;
+    api.setUiPreferences.mockImplementation(patch=>{
+      if(Object.hasOwn(patch,"userAvatarUrl"))return new Promise(resolve=>{avatarAck=resolve;});
+      if(Object.hasOwn(patch,"fontSize"))return new Promise(resolve=>{fontAck=resolve;});
+      throw new Error("Unexpected preference write in this fixture");
+    });
+    const chooseAvatar=async()=>{
+      await user.click(screen.getByRole("button",{name:"对话显示"}));
+      await user.click(screen.getByRole("button",{name:"移除头像"}));
+      expect(document.querySelector(".avatar-settings .user-avatar img")?.getAttribute("src")).toBe(oldAvatar);
+    };
+    const chooseFont=async()=>{
+      await user.click(screen.getByRole("button",{name:"外观"}));
+      await user.click(screen.getByRole("button",{name:"大字体"}));
+    };
+    if(avatarFirst){await chooseAvatar();await chooseFont();}
+    else {await chooseFont();await chooseAvatar();}
+    const avatarResponse={...DEFAULT_UI_PREFERENCES,userAvatarUrl:""};
+    const fontResponse={...DEFAULT_UI_PREFERENCES,userAvatarUrl:oldAvatar,fontSize:"large" as const};
+    if(avatarFirst){
+      await act(async()=>fontAck(fontResponse));
+      await act(async()=>avatarAck(avatarResponse));
+    }else{
+      await act(async()=>avatarAck(avatarResponse));
+      await act(async()=>fontAck(fontResponse));
+    }
+    expect(document.documentElement.dataset.fontSize).toBe("large");
+    await user.click(screen.getByRole("button",{name:"对话显示"}));
+    expect(document.querySelector(".avatar-settings .user-avatar img")).toBeNull();
+    expect(screen.queryByRole("button",{name:"移除头像"})).toBeNull();
+    expect(api.setUiPreferences.mock.calls.map(([patch])=>patch))
+      .toEqual(avatarFirst?[{userAvatarUrl:""},{fontSize:"large"}]:[{fontSize:"large"},{userAvatarUrl:""}]);
+  });
+
+
+  it("acknowledges a pending display name save and does not duplicate it or steal newer keyboard focus", async () => {
+    const { api } = installDesktopApi();
+    let finish!: (value: UiPreferences) => void;
+    api.setUiPreferences.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "对话显示" }));
+    const field = screen.getByRole("textbox", { name: "显示名称" });
+    const region = within(field.closest(".display-name-section")! as HTMLElement);
+    const save = region.getByRole("button", { name: "保存" });
+    await user.type(field, "  纸鸢  ");
+    await user.tab();
+    expect(document.activeElement).toBe(save);
+    await user.keyboard("{Enter}");
+    expect(region.getByRole("status").textContent).toBe("正在保存设置…");
+    expect(save.getAttribute("aria-disabled")).toBe("true");
+    expect(save.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(save);
+    await user.keyboard("{Enter} ");
+    await user.click(save);
+    expect(api.setUiPreferences).toHaveBeenCalledExactlyOnceWith({ userDisplayName: "  纸鸢  " });
+    await user.click(field);
+    await act(async () => finish({ ...DEFAULT_UI_PREFERENCES, userDisplayName: "纸鸢" }));
+    expect(region.getByRole("status").textContent).toBe("设置已保存");
+    expect(document.activeElement).toBe(field);
+    expect(field).toHaveProperty("value", "纸鸢");
+    expect(api.setUiPreferences).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the rejected display name draft for an explicit retry and never acknowledges a failed save", async () => {
+    const { api } = installDesktopApi();
+    let fail!: (error: Error) => void;
+    api.setUiPreferences.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "对话显示" }));
+    const field = screen.getByRole("textbox", { name: "显示名称" });
+    const region = within(field.closest(".display-name-section")! as HTMLElement);
+    const save = region.getByRole("button", { name: "保存" });
+    await user.type(field, "Name kept for retry");
+    await user.tab();
+    await user.keyboard("{Enter}");
+    await act(async () => fail(new Error("Synthetic file save failed")));
+    expect(region.getByRole("status").textContent).toBe("设置未保存");
+    expect(region.queryByText("设置已保存")).toBeNull();
+    expect(field).toHaveProperty("value", "Name kept for retry");
+    expect(document.activeElement).toBe(save);
+    expect(save.getAttribute("aria-disabled")).not.toBe("true");
+    expect(api.setUiPreferences).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(region.getByRole("status").textContent).toBe("设置已保存"));
+    expect(api.setUiPreferences.mock.calls).toEqual([
+      [{ userDisplayName: "Name kept for retry" }],
+      [{ userDisplayName: "Name kept for retry" }],
+    ]);
+  });
+
 
   it("shows Git branches and switches to a selected branch", async () => {
     const { api } = installDesktopApi();
@@ -2290,7 +3200,7 @@ describe("desktop GUI interactions", () => {
     const first = "甲😀\r\n", last = "尾0~", hash = "a".repeat(64);
     request.mockImplementation(async (action, payload) => action === "lookupSkill" ? {
       type: "skill.lookup", data: {
-        name: "photo-to-3d", path: desktopState.skills.records[0].path, content_hash: hash,
+        ...desktopState.skills.records[0], content_hash: hash,
         body: payload.body_offset === 4 ? last : first, body_offset: payload.body_offset,
         total_body_chars: 7, complete: payload.body_offset === 4,
         next_body_offset: payload.body_offset === 4 ? null : 4,
@@ -2385,6 +3295,57 @@ describe("desktop GUI interactions", () => {
     expect((await screen.findAllByText("New session")).length).toBeGreaterThan(0);
   });
 
+  it.each(["button", "Escape"] as const)("cancels active project deletion by %s without touching the project, conversation or draft", async method => {
+    const { api, request } = installDesktopApi({
+      initialSession: { ...baseSession, messages: [{ role: "user", content: "Existing project record" }] },
+    });
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /Test Model/ }) as HTMLTextAreaElement;
+    const draft = "Keep this unsent project draft.";
+    await user.type(composer, draft);
+    const scopeReads = () => request.mock.calls.filter(([action]) => action === "initialize" || action === "getSession").length;
+    const before = scopeReads();
+
+    await user.click(screen.getByRole("button", { name: "\u7ba1\u7406\u9879\u76ee workspace" }));
+    await user.click(screen.getByRole("button", { name: "\u5220\u9664\u9879\u76ee\u4e0e\u8bb0\u5f55" }));
+    const confirmation = await screen.findByRole("alertdialog", { name: /workspace/ });
+    expect(api.deleteWorkspace).not.toHaveBeenCalled();
+    expect(within(confirmation).getByText(/Context Engine/)).toBeTruthy();
+
+    if (method === "Escape") await user.keyboard("{Escape}");
+    else await user.click(within(confirmation).getByRole("button", { name: "\u53d6\u6d88" }));
+
+    expect(screen.queryByRole("alertdialog", { name: /workspace/ })).toBeNull();
+    expect(api.deleteWorkspace).not.toHaveBeenCalled();
+    expect(api.switchWorkspace).not.toHaveBeenCalled();
+    expect(scopeReads()).toBe(before);
+    expect(container.querySelector(".project-group.active .project-row span")?.textContent).toBe("workspace");
+    expect(container.querySelector(".conversation-header strong")?.textContent).toBe(baseSession.name);
+    expect(screen.getByText("Existing project record")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: /Test Model/ }) as HTMLTextAreaElement).value).toBe(draft);
+  });
+
+  it("dispatches confirmed project deletion once to the explicitly selected root", async () => {
+    // installDesktopApi supplies a mock deleteWorkspace returning null; this
+    // test only observes the bridge arguments and cannot delete any records.
+    const inactiveRoot = "C:/target-project";
+    const { api } = installDesktopApi({
+      initialPreferences: { recentProjects: ["C:/workspace", inactiveRoot] },
+    });
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    await user.click(await screen.findByRole("button", { name: "\u7ba1\u7406\u9879\u76ee target-project" }));
+    await user.click(screen.getByRole("button", { name: "\u5220\u9664\u9879\u76ee\u4e0e\u8bb0\u5f55" }));
+    const confirmation = await screen.findByRole("alertdialog", { name: /target-project/ });
+    expect(api.deleteWorkspace).not.toHaveBeenCalled();
+    await user.click(within(confirmation).getByRole("button", { name: "\u5220\u9664\u9879\u76ee\u4e0e\u8bb0\u5f55" }));
+    await waitFor(() => expect(api.deleteWorkspace.mock.calls).toEqual([[inactiveRoot]]));
+    expect(api.switchWorkspace).not.toHaveBeenCalled();
+    expect(container.querySelector(".project-group.active .project-row span")?.textContent).toBe("workspace");
+    expect(screen.queryByRole("alertdialog", { name: /target-project/ })).toBeNull();
+  });
+
   it("searches session content and opens the selected session", async () => {
     const { request } = installDesktopApi();
     const user = userEvent.setup();
@@ -2396,10 +3357,294 @@ describe("desktop GUI interactions", () => {
     await user.type(within(dialog).getByRole("textbox", { name: "搜索所有会话内容…" }), "cache");
     const result = await within(dialog).findByRole("button", { name: /Cache investigation/ }, { timeout: 1500 });
     await user.click(result);
+    expect(request).toHaveBeenCalledWith("searchSessions", { projectRoot:"C:/workspace", query:"cache", limit:50, offset:0 });
 
     await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", { projectRoot:"C:/workspace", sessionId: searchSession.id }));
     expect(screen.getAllByText("Cache investigation").length).toBeGreaterThan(0);
   });
+
+
+  it("pages session search with the keyboard, preserving row order and ending at an empty page", async () => {
+    const numbered = (offset: number) => Array.from({length: 50}, (_, n) => ({
+      session_id: 'fixture-' + (offset + n), session_name: 'Synthetic match ' + (offset + n), message_index: 0, text: 'Only local fixture',
+    }));
+    let finish: ((rows: SessionSearchResult[]) => void) | undefined;
+    const { request } = installDesktopApi({searchSessions: payload => {
+      const offset = Number(payload.offset ?? 0);
+      if (offset === 0) return numbered(0);
+      if (offset === 50) return new Promise(resolve => { finish = resolve; });
+      return [];
+    }});
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", {name: /搜索对话/}));
+    const dialog = await screen.findByRole("dialog", {name: "搜索所有会话内容…"});
+    const input = within(dialog).getByRole("textbox");
+    fireEvent.change(input, {target:{value:"fixture catalogue"}});
+    const more = await within(dialog).findByRole("button", {name:"加载更多结果"}, {timeout: 1500});
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions")).toEqual([
+      ["searchSessions",{projectRoot:"C:/workspace",query:"fixture catalogue",limit:50,offset:0}],
+    ]);
+    within(dialog).getByText("Synthetic match 49",{exact:true}).closest("button")!.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(more);
+    await user.keyboard("{Enter}{Enter}");
+    await waitFor(()=>expect(finish).toBeTypeOf("function"));
+    expect(more.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(more);
+    expect(within(dialog).getAllByRole("button",{name:/Synthetic match/})).toHaveLength(50);
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions")).toHaveLength(2);
+    await act(async()=>finish?.(numbered(50)));
+    expect(within(dialog).getAllByRole("button",{name:/Synthetic match/}).map(b=>b.querySelector("strong")?.textContent))
+      .toEqual(Array.from({length:100},(_,i)=>'Synthetic match '+i));
+    expect(document.activeElement).toBe(more);
+    await user.keyboard("{Enter}");
+    await waitFor(()=>expect(within(dialog).queryByRole("button",{name:"加载更多结果"})).toBeNull());
+    expect(within(dialog).getAllByRole("button",{name:/Synthetic match/})).toHaveLength(100);
+    expect(document.activeElement).toBe(input);
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions").map(([,payload])=>payload))
+      .toEqual([0,50,100].map(offset=>({projectRoot:"C:/workspace",query:"fixture catalogue",limit:50,offset})));
+  });
+
+  it("retries the same session search offset after an append failure, without clearing or duplicating the previous page", async () => {
+    const first = Array.from({length:50},(_,i)=>({
+      session_id:'retry-'+i,session_name:'Retry catalogue '+i,message_index:0,text:'Synthetic entry',
+    }));
+    let attempts=0;
+    const {request}=installDesktopApi({searchSessions:payload=>{
+      if(!payload.offset)return first;
+      if(attempts++===0)throw new Error("Synthetic search page error");
+      return [{session_id:'retry-more',session_name:'One remaining fixture',message_index:1,text:'Local only'}];
+    }});
+    const user=userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button",{name:/搜索对话/}));
+    const dialog=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+    fireEvent.change(within(dialog).getByRole("textbox"),{target:{value:"retry catalogue"}});
+    await user.click(await within(dialog).findByRole("button",{name:"加载更多结果"},{timeout:1500}));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("Synthetic search page error");
+    expect(within(dialog).getAllByRole("button",{name:/Retry catalogue/})).toHaveLength(50);
+    const retry=within(dialog).getByRole("button",{name:"重试"});
+    expect(document.activeElement).toBe(retry);
+    await user.keyboard("{Enter}");
+    await within(dialog).findByRole("button",{name:/One remaining fixture/});
+    expect(within(dialog).getAllByRole("button",{name:/Retry catalogue/})).toHaveLength(50);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(within(dialog).queryByRole("button",{name:"加载更多结果"})).toBeNull();
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions").map(([,payload])=>payload?.offset)).toEqual([0,50,50]);
+  });
+
+  it.each([false,true])("ignores a late session search append after a newer keyword (older rejection %s)", async rejectOld => {
+    let finish: (() => void) | undefined;
+    const {request}=installDesktopApi({searchSessions:payload=>{
+      if(payload.query==="new scope")return [{session_id:'new',session_name:'New current fixture',message_index:0,text:'Fresh owner'}];
+      if(!payload.offset)return Array.from({length:50},(_,i)=>({session_id:'old-'+i,session_name:'Old fixture '+i,message_index:0,text:'Old owner'}));
+      return new Promise<SessionSearchResult[]>((resolve,reject)=>{
+        finish=()=>rejectOld?reject(new Error('Late old fixture error')):
+          resolve([{session_id:'old-append',session_name:'Old late appended fixture',message_index:0,text:'Stale owner'}]);
+      });
+    }});
+    const user=userEvent.setup();
+    render(<App />);
+    const opener=await screen.findByRole("button",{name:/搜索对话/});
+    await user.click(opener);
+    const search=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+    const input=within(search).getByRole("textbox");
+    fireEvent.change(input,{target:{value:"old scope"}});
+    await user.click(await within(search).findByRole("button",{name:"加载更多结果"},{timeout:1500}));
+    await waitFor(()=>expect(finish).toBeTypeOf("function"));
+    fireEvent.change(input,{target:{value:"new scope"}});
+    await within(search).findByRole("button",{name:/New current fixture/},{timeout:1500});
+    await act(async()=>finish?.());
+    expect(within(search).queryByRole("button",{name:/Old .*fixture/})).toBeNull();
+    expect(within(search).queryByRole("alert")).toBeNull();
+    expect(within(search).queryByRole("button",{name:"加载更多结果"})).toBeNull();
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions").map(([,payload])=>[payload?.query,payload?.offset])).toEqual([["old scope",0],["old scope",50],["new scope",0]]);
+    input.focus();
+    await user.keyboard("{Control>}k{/Control}");
+    const command=await screen.findByRole("dialog",{name:"命令面板"});
+    expect(command.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog",{name:"命令面板"})).toBeNull();
+    expect(document.activeElement).toBe(input);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog",{name:"搜索所有会话内容…"})).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+
+
+  it("restarts session search at offset zero after a workspace switch and discards an older append for the same query", async () => {
+    let finish: ((rows: SessionSearchResult[])=>void) | undefined;
+    const options: Parameters<typeof installDesktopApi>[0]={searchSessions:payload=>{
+      if(payload.projectRoot==="C:/other")return [{session_id:'fixture-b',session_name:'Other owner fixture',message_index:0,text:'New owner'}];
+      if(!payload.offset)return Array.from({length:50},(_,i)=>({session_id:'fixture-a-'+i,session_name:'Initial owner fixture '+i,message_index:0,text:'Initial owner'}));
+      return new Promise(resolve=>{finish=resolve;});
+    }};
+    const {request,api}=installDesktopApi(options);
+    api.selectWorkspace.mockImplementationOnce(async()=>{
+      options.initialState={...desktopState,workspace:{...desktopState.workspace,project_root:"C:/other",project_name:"other"}};
+      return "C:/other";
+    });
+    const user=userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button",{name:/搜索对话/}));
+    const search=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+    fireEvent.change(within(search).getByRole("textbox"),{target:{value:"same query"}});
+    await user.click(await within(search).findByRole("button",{name:"加载更多结果"},{timeout:1500}));
+    await waitFor(()=>expect(finish).toBeTypeOf("function"));
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button",{name:"添加工作区"}));
+    await waitFor(()=>expect(document.querySelector(".project-group.active .project-row span")?.textContent).toBe("other"));
+    await user.click(await screen.findByRole("button",{name:/搜索对话/}));
+    const next=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+    fireEvent.change(within(next).getByRole("textbox"),{target:{value:"same query"}});
+    await within(next).findByRole("button",{name:/Other owner fixture/},{timeout:1500});
+    await act(async()=>finish?.([{session_id:'old-late',session_name:'Old foreign fixture',message_index:0,text:'Must remain hidden'}]));
+    expect(within(next).queryByText("Old foreign fixture")).toBeNull();
+    expect(within(next).queryByRole("alert")).toBeNull();
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions").map(([,p])=>[p?.projectRoot,p?.query,p?.offset]))
+      .toEqual([["C:/workspace","same query",0],["C:/workspace","same query",50],["C:/other","same query",0]]);
+  });
+
+  it("allows explicit retry of a first search page while retaining the normalized query", async () => {
+    let attempts=0;
+    const {request}=installDesktopApi({searchSessions:()=>{
+      if(attempts++===0)throw new Error("Initial synthetic failure");
+      return [];
+    }});
+    const user=userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button",{name:/搜索对话/}));
+    const search=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+    const input=within(search).getByRole("textbox") as HTMLInputElement;
+    fireEvent.change(input,{target:{value:"  retry empty  "}});
+    expect((await within(search).findByRole("alert")).textContent).toContain("Initial synthetic failure");
+    expect(within(search).queryByText("没有匹配的会话内容")).toBeNull();
+    await user.click(within(search).getByRole("button",{name:"重试"}));
+    await within(search).findByText("没有匹配的会话内容");
+    expect(input.value).toBe("  retry empty  ");
+    expect(request.mock.calls.filter(([action])=>action==="searchSessions").map(([,p])=>[p?.query,p?.offset]))
+      .toEqual([["retry empty",0],["retry empty",0]]);
+  });
+
+
+  it("navigates session search results with arrows without taking over composition or Tab", async () => {
+    const { request } = installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    const opener = await screen.findByRole("button", { name: /搜索对话/ });
+    await user.click(opener);
+    const dialog = await screen.findByRole("dialog", { name: "搜索所有会话内容…" });
+    const input = within(dialog).getByRole("textbox");
+    expect(document.activeElement).toBe(input);
+    await user.type(input, "cache keyboard");
+    const first = await within(dialog).findByRole("button", { name: /Cache investigation.*Investigate cache/ }, { timeout: 1500 });
+    const second = within(dialog).getByRole("button", { name: /Cached rendered summary/ });
+    fireEvent.keyDown(input, { key: "ArrowDown", isComposing: true });
+    expect(document.activeElement).toBe(input);
+    const clear = within(dialog).getByRole("button", { name: "清除搜索" });
+    await user.tab();
+    expect(document.activeElement).toBe(clear);
+    await user.tab();
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "关闭" }));
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(clear);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(input);
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(first);
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(input);
+    await user.keyboard("{ArrowDown}{ArrowDown}");
+    expect(document.activeElement).toBe(second);
+    await user.keyboard("{ArrowUp}{Escape}");
+    expect(screen.queryByRole("dialog", { name: "搜索所有会话内容…" })).toBeNull();
+    expect(document.activeElement).toBe(opener);
+    expect(request.mock.calls.filter(call => call[0] === "getSession" && call[1]?.sessionId === searchSession.id)).toHaveLength(0);
+  });
+
+  it("clears the session search by keyboard without replaying a late page or closing", async () => {
+    const oldQuery = "\u6d4b\u8bd5\u65e7\u67e5\u8be2";
+    const newQuery = "\u6d4b\u8bd5\u65b0\u67e5\u8be2";
+    let finishOld: ((rows: SessionSearchResult[]) => void) | undefined;
+    const firstPage = Array.from({ length: 50 }, (_, index) => ({
+      session_id: "clear-fixture-" + index, session_name: "Search fixture " + index, message_index: 0, text: "Synthetic only",
+    }));
+    const { request } = installDesktopApi({ searchSessions: payload => {
+      if (payload.query === newQuery) return [{...firstPage[0], session_name:"Fresh search fixture"}];
+      if (payload.offset === 50) return new Promise(resolve => { finishOld = resolve; });
+      return firstPage;
+    } });
+    const user = userEvent.setup();
+    render(<App />);
+    const opener = await screen.findByRole("button", { name: /\u641c\u7d22\u5bf9\u8bdd/ });
+    await user.click(opener);
+    const label = "\u641c\u7d22\u6240\u6709\u4f1a\u8bdd\u5185\u5bb9\u2026";
+    const dialog = screen.getByRole("dialog", { name: label });
+    const modal = within(dialog);
+    const input = modal.getByRole("textbox", { name: label }) as HTMLInputElement;
+    const clearName = "\u6e05\u9664\u641c\u7d22";
+    expect(modal.queryByRole("button", { name: clearName })).toBeNull();
+    fireEvent.change(input, { target: { value: oldQuery } });
+    await user.click(await modal.findByRole("button", { name: "\u52a0\u8f7d\u66f4\u591a\u7ed3\u679c" }));
+    await waitFor(() => expect(finishOld).toBeTypeOf("function"));
+
+    input.focus();
+    fireEvent.compositionStart(input, { data: "\u6c49" });
+    expect(fireEvent.keyDown(input, { key: "Escape", isComposing: true })).toBe(true);
+    await user.tab();
+    const clear = modal.getByRole("button", { name: clearName });
+    expect(document.activeElement).toBe(clear);
+    expect(fireEvent.keyDown(clear, { key: "Enter", isComposing: true })).toBe(false);
+    expect(fireEvent.keyDown(clear, { key: " ", code: "Space", keyCode: 229 })).toBe(false);
+    expect(input.value).toBe(oldQuery);
+    fireEvent.compositionEnd(input);
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: label })).toBe(dialog);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("");
+    expect(modal.queryByRole("button", { name: clearName })).toBeNull();
+
+    await act(async () => finishOld?.([{...firstPage[0], session_name:"Obsolete search fixture"}]));
+    expect(modal.queryByText("Search fixture 0")).toBeNull();
+    expect(modal.queryByText("Obsolete search fixture")).toBeNull();
+    fireEvent.change(input, { target: { value: newQuery } });
+    expect(await modal.findByText("Fresh search fixture")).toBeTruthy();
+    expect(request.mock.calls.filter(([action]) => action === "searchSessions")).toEqual([
+      ["searchSessions", {projectRoot:"C:/workspace", query:oldQuery, limit:50, offset:0}],
+      ["searchSessions", {projectRoot:"C:/workspace", query:oldQuery, limit:50, offset:50}],
+      ["searchSessions", {projectRoot:"C:/workspace", query:newQuery, limit:50, offset:0}],
+    ]);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("returns to the session search input if the focused result is removed, without moving other focus", async () => {
+    installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /搜索对话/ }));
+    const dialog = await screen.findByRole("dialog", { name: "搜索所有会话内容…" });
+    const input = within(dialog).getByRole("textbox");
+    await user.type(input, "cache keyboard");
+    const result = await within(dialog).findByRole("button", { name: /Cached rendered summary/ }, { timeout: 1500 });
+    result.focus();
+    expect(document.activeElement).toBe(result);
+    fireEvent.change(input, { target: { value: "missing keyboard" } });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    await within(dialog).findByText("没有匹配的会话内容", undefined, { timeout: 1500 });
+    fireEvent.change(input, { target: { value: "cache keyboard" } });
+    const next = await within(dialog).findByRole("button", { name: /Cached rendered summary/ }, { timeout: 1500 });
+    next.focus();
+    const close = within(dialog).getByRole("button", { name: "关闭" });
+    close.focus();
+    fireEvent.change(input, { target: { value: "missing keyboard" } });
+    await within(dialog).findByText("没有匹配的会话内容", undefined, { timeout: 1500 });
+    expect(document.activeElement).toBe(close);
+  });
+
 
   it.each([true, false])("uses the selected catalog entry for manual-model photo capability (%s)", async vision => {
     const source = desktopState.models.sources[0];
@@ -2425,7 +3670,7 @@ describe("desktop GUI interactions", () => {
     await screen.findByRole("button", { name: "移除附件 running.png" });
     await userEvent.setup().click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByRole("button", { name: "打开文件预览 running.png" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "暂停回复" })).toBeTruthy();
   });
 
   it("shows a pure local photo in history and opens its workspace preview", async () => {
@@ -2446,7 +3691,9 @@ describe("desktop GUI interactions", () => {
     ] }] } });
     const mounted = render(<App />);
     await screen.findByRole("button", { name: "打开文件预览 second.png" });
-    expect([...mounted.container.querySelectorAll(".message.user .message-body > *")].map(node => node.textContent)).toEqual(["before photo", "first.png", "between photos", "second.png"]);
+    const parts = [...mounted.container.querySelectorAll(".message.user .message-body > *")];
+    expect(parts.map(node => (node.querySelector("span") ?? node).textContent)).toEqual(["before photo", "first.png", "between photos", "second.png"]);
+    expect(parts.filter(node => node.matches("button.message-attachment")).map(node => node.querySelector("small")?.textContent)).toEqual(["未知", "未知"]);
   });
 
   it("opens a fresh conversation when an empty transcript has an unsent photo draft", async () => {
@@ -2522,7 +3769,7 @@ describe("desktop GUI interactions", () => {
   it.each(["queue", "steer"] as const)("preserves exact composer text for a running %s submission", async behavior => {
     const { request, releasePrompt } = installDesktopApi({ gatePrompt: true });
     const original = request.getMockImplementation()!;
-    request.mockImplementation(async (action, payload) => action === "steerPrompt" ? { type: "prompt.steered" } as never : original(action, payload));
+    request.mockImplementation(async (action, payload) => action === "steerPrompt" ? { type: "run.control", state: "waiting", run_id: payload.runId || "test-run", message_id: "saved-guidance" } as never : original(action, payload));
     const user = userEvent.setup();
     render(<App />);
     const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
@@ -2537,6 +3784,201 @@ describe("desktop GUI interactions", () => {
     if (behavior === "queue") await act(async () => releasePrompt());
     await waitFor(() => expect(request).toHaveBeenCalledWith(behavior === "steer" ? "steerPrompt" : "runPrompt", expect.objectContaining({ prompt: text })));
     if (behavior === "steer") await act(async () => releasePrompt());
+  });
+
+  it("locks a pending steering submission and keeps text typed before the receipt", async () => {
+    const { request, releasePrompt } = installDesktopApi({ gatePrompt: true });
+    const original = request.getMockImplementation()!;
+    let releaseReceipt!: () => void;
+    const receipt = new Promise<void>(resolve => { releaseReceipt = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action !== "steerPrompt") return original(action, payload);
+      await receipt;
+      return { type:"run.control", state:"waiting", run_id:payload.runId || "test-run", message_id:"saved-guidance" } as never;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    await user.type(composer, "first turn{Enter}");
+    await user.click(await screen.findByRole("radio",{name:"补充当前任务"}));
+    fireEvent.change(composer, {target:{ value:"send once" }});
+    fireEvent.keyDown(composer, {key:"Enter",code:"Enter"});
+    fireEvent.keyDown(composer, {key:"Enter",code:"Enter"});
+    expect(request.mock.calls.filter(([action]) => action==="steerPrompt")).toHaveLength(1);
+    fireEvent.change(composer, {target:{ value:"newer draft" }});
+    await act(async () => { releaseReceipt(); });
+    expect(composer.value).toBe("newer draft");
+    await act(async () => releasePrompt());
+    expect(composer.value).toBe("newer draft");
+  });
+
+  it("copies only into an empty draft and discards only after explicit confirmation", async () => {
+    const id = "0".repeat(32);
+    const initialSession: SessionState = {
+      ...baseSession, pending_steering: [{ id, run_id:"cold-run", text:"retained unsent text", run_state:"interrupted" }],
+    };
+    const { request } = installDesktopApi({ initialSession });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action,payload) => action === "discardPendingSteering"
+      ? {type:"steering.discarded",session_id:payload.sessionId,message_id:payload.messageId,discarded:true} as never
+      : original(action,payload));
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox",{name:/向 Test Model 提问/}) as HTMLTextAreaElement;
+    const open = await screen.findByText(/未发出的补充指令/);
+    await user.click(open);
+    const copy=screen.getByRole("button",{name:"复制到空草稿"}) as HTMLButtonElement;
+    fireEvent.change(composer,{target:{value:"existing draft"}});
+    expect(copy.disabled).toBe(true);
+    fireEvent.change(composer,{target:{value:""}});
+    await user.click(copy);
+    expect(composer.value).toBe("retained unsent text");
+    expect(request.mock.calls.some(([action])=>action==="runPrompt"||action==="steerPrompt")).toBe(false);
+    const label="移除未发指令";
+    await user.click(screen.getByRole("button",{name:label}));
+    let dialog=screen.getByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button",{name:"取消"}));
+    expect(request.mock.calls.some(([action])=>action==="discardPendingSteering")).toBe(false);
+    await user.click(screen.getByRole("button",{name:label}));
+    dialog=screen.getByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button",{name:label}));
+    await waitFor(()=>expect(document.querySelector(".unsent-steering")).toBeNull());
+    expect(request).toHaveBeenCalledWith("discardPendingSteering",{
+      projectRoot:"C:/workspace",sessionId:baseSession.id,messageId:id,confirmed:true,
+    });
+    expect(composer.value).toBe("retained unsent text");
+  });
+
+  it("does not restore an explicitly discarded steering item from an older same-revision read", async () => {
+    const removedId = "1".repeat(32);
+    const removedText = "Synthetic steering item removed by explicit confirmation";
+    const keptText = "Synthetic steering sibling retained";
+    const saved: SessionState = {
+      ...baseSession, revision: 17, total: 1, before: null,
+      messages: [{ role: "user", content: "Ordinary transcript before steering discard" }],
+      pending_steering: [
+        { id: removedId, run_id: "synthetic-run", text: removedText, run_state: "interrupted" },
+        { id: "2".repeat(32), run_id: "synthetic-run", text: keptText, run_state: "interrupted" },
+      ],
+    };
+    const { request } = installDesktopApi({ initialSession: saved });
+    const original = request.getMockImplementation()!;
+    let persisted = saved.pending_steering!;
+    let holdReturn = false;
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>(resolve => { releaseStale = resolve; });
+    const startedOldRead = vi.fn();
+    const deliveredOldRead = vi.fn();
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.sessionId === saved.id && payload.select !== false) {
+        // Copy the owned list before waiting; acknowledgement changes the mock
+        // backend's current list, not this outstanding consistent snapshot.
+        const snapshot = { ...saved, pending_steering: [...persisted] };
+        if (holdReturn) {
+          startedOldRead(payload);
+          await staleGate;
+          deliveredOldRead();
+        }
+        return { type: "session", session: snapshot, sessions: desktopState.sessions } as never;
+      }
+      if (action === "discardPendingSteering") {
+        expect(payload).toEqual({ projectRoot: "C:/workspace", sessionId: saved.id, messageId: removedId, confirmed: true });
+        persisted = persisted.filter(item => item.id !== removedId);
+        return { type: "steering.discarded", session_id: saved.id, message_id: removedId, discarded: true } as never;
+      }
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    const open = (name: string) => {
+      const row = [...document.querySelectorAll(".session-item")].find(item => item.textContent?.includes(name));
+      if (!row) throw new Error("No owned session row for " + name);
+      return user.click(row);
+    };
+    render(<App />);
+    await screen.findByText("Ordinary transcript before steering discard");
+    await open(searchSession.name);
+    await screen.findByText("Investigate cache invalidation");
+    holdReturn = true;
+    await open(saved.name);
+    await waitFor(() => expect(startedOldRead).toHaveBeenCalledWith({ projectRoot: "C:/workspace", sessionId: saved.id }));
+    expect(startedOldRead).toHaveBeenCalledTimes(1);
+    expect(deliveredOldRead).not.toHaveBeenCalled();
+
+    await user.click(screen.getByText(/未发出的补充指令/));
+    const label = "移除未发指令";
+    const removedRow = screen.getByText(removedText).closest<HTMLElement>(".unsent-steering-item");
+    expect(removedRow).not.toBeNull();
+    await user.click(within(removedRow!).getByRole("button", { name: label }));
+    expect(request.mock.calls.some(([action]) => action === "discardPendingSteering")).toBe(false);
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: label }));
+    await waitFor(() => expect(screen.queryByText(removedText)).toBeNull());
+    expect(screen.getByText(keptText)).toBeTruthy();
+    expect(persisted.map(item => item.text)).toEqual([keptText]);
+    const readsBeforeOldReply = request.mock.calls.filter(([action]) => action === "getSession").length;
+
+    await act(async () => releaseStale());
+    expect(deliveredOldRead).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Ordinary transcript before steering discard")).toBeTruthy();
+    expect(screen.getByText(keptText)).toBeTruthy();
+    expect(request.mock.calls.filter(([action]) => action === "discardPendingSteering")).toHaveLength(1);
+    expect(request.mock.calls.filter(([action]) => action === "getSession")).toHaveLength(readsBeforeOldReply);
+    expect(request.mock.calls.some(([action]) => ["runPrompt", "resumePrompt", "steerPrompt", "stopPrompt"].includes(action))).toBe(false);
+    expect(screen.queryByText(removedText)).toBeNull();
+  });
+
+  it("merges current steering from a same-revision read when the local queue is unchanged", async () => {
+    const oldText = "Synthetic unchanged steering item";
+    const newText = "Synthetic fresh steering item";
+    const saved: SessionState = {
+      ...baseSession, revision: 18, total: 1, before: null,
+      messages: [{ role: "user", content: "Ordinary transcript before steering refresh" }],
+      pending_steering: [{ id: "3".repeat(32), run_id: "synthetic-run", text: oldText, run_state: "interrupted" }],
+    };
+    const fresh: SessionState = {
+      ...saved, pending_steering: [
+        ...saved.pending_steering!,
+        { id: "4".repeat(32), run_id: "synthetic-run", text: newText, run_state: "interrupted" },
+      ],
+    };
+    const { request } = installDesktopApi({ initialSession: saved });
+    const original = request.getMockImplementation()!;
+    let holdReturn = false;
+    let releaseFresh!: () => void;
+    const freshGate = new Promise<void>(resolve => { releaseFresh = resolve; });
+    const startedRead = vi.fn();
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.sessionId === saved.id && payload.select !== false && holdReturn) {
+        startedRead(payload);
+        await freshGate;
+        return { type: "session", session: fresh, sessions: desktopState.sessions } as never;
+      }
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    const open = (name: string) => {
+      const row = [...document.querySelectorAll(".session-item")].find(item => item.textContent?.includes(name));
+      if (!row) throw new Error("No owned session row for " + name);
+      return user.click(row);
+    };
+    render(<App />);
+    await screen.findByText("Ordinary transcript before steering refresh");
+    await open(searchSession.name);
+    await screen.findByText("Investigate cache invalidation");
+    holdReturn = true;
+    await open(saved.name);
+    await waitFor(() => expect(startedRead).toHaveBeenCalledWith({ projectRoot: "C:/workspace", sessionId: saved.id }));
+    expect(startedRead).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByText(/未发出的补充指令/));
+    expect(screen.getByText(oldText)).toBeTruthy();
+    expect(screen.queryByText(newText)).toBeNull();
+    const readsBeforeFresh = request.mock.calls.filter(([action]) => action === "getSession").length;
+
+    await act(async () => releaseFresh());
+    expect(screen.getByText(oldText)).toBeTruthy();
+    expect(screen.getByText(newText)).toBeTruthy();
+    expect(screen.getByText("Ordinary transcript before steering refresh")).toBeTruthy();
+    expect(request.mock.calls.filter(([action]) => action === "getSession")).toHaveLength(readsBeforeFresh);
+    expect(request.mock.calls.some(([action]) => ["discardPendingSteering", "runPrompt", "resumePrompt", "steerPrompt", "stopPrompt"].includes(action))).toBe(false);
   });
 
   it("switches output mode from the composer, preserves the draft and uses the saved core preference", async () => {
@@ -2602,7 +4044,7 @@ describe("desktop GUI interactions", () => {
     await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("false"));
     expect(request.mock.calls.filter(([action]) => ["runPrompt", "resumePrompt"].includes(action))).toHaveLength(1);
     expect(request.mock.calls.filter(([action]) => ["stopPrompt", "steerPrompt"].includes(action))).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "暂停回复" })).toBeTruthy();
     expect(composer.value).toBe("下一轮草稿");
     await act(async () => releasePrompt());
   });
@@ -2655,6 +4097,543 @@ describe("desktop GUI interactions", () => {
       attachments: [expect.objectContaining({ relativePath: "photo.png" })],
     })));
     expect(composer.value).toBe("other project draft");
+  });
+
+  describe("queued submission races", () => {
+    const root = desktopState.workspace.project_root;
+    const pending: Array<() => void> = [];
+    afterEach(async () => {
+      await act(async () => { for (const release of pending.splice(0)) release(); });
+    });
+
+    async function startTurn(holdHistoryFor?: string, source: "composer" | "host" = "composer") {
+      const { request, releasePrompt, emitCoreEvent } = installDesktopApi({ gatePrompt: source === "composer" });
+      const original = request.getMockImplementation()!;
+      const historyStarted = vi.fn();
+      const configStarted = vi.fn();
+      let releaseHistory!: () => void;
+      let releaseConfig!: () => void;
+      const history = new Promise<void>(resolve => { releaseHistory = resolve; });
+      const config = new Promise<void>(resolve => { releaseConfig = resolve; });
+      pending.push(releasePrompt, releaseHistory, releaseConfig);
+      let holdConfig = false;
+      let returnedPrompt = "";
+      request.mockImplementation(async (action, payload) => {
+        if (action === "getSession" && payload.markRead && payload.select === false && returnedPrompt === holdHistoryFor) {
+          historyStarted();
+          await history;
+        }
+        if (action === "getConversationConfig" && holdConfig && payload.sessionId === baseSession.id) {
+          configStarted();
+          await config;
+        }
+        const response = await original(action, payload);
+        if (action === "runPrompt") returnedPrompt = String(payload.prompt);
+        return response;
+      });
+      const user = userEvent.setup();
+      const { unmount } = render(<App />);
+      const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+      const prompts = () => request.mock.calls.filter(([action]) => action === "runPrompt").map(([, payload]) => payload.prompt);
+      const submit = (text: string) => {
+        fireEvent.change(composer, { target: { value: text } });
+        fireEvent.keyDown(composer, { key: "Enter", code: "Enter" });
+      };
+      const scope = { project_root: root, session_id: baseSession.id, run_id: "queue-host-run" };
+      const finishHost = (state: "completed" | "failed" | "cancelled") => emitCoreEvent({ type: "conversation.saved", ...scope, state });
+      if (source === "host") {
+        returnedPrompt = "host turn";
+        act(() => emitCoreEvent({ type: "run.started", ...scope, prompt: returnedPrompt }));
+        await screen.findByRole("radio", { name: "排队下一轮" });
+      } else {
+        await user.type(composer, "first{Enter}");
+        await waitFor(() => expect(prompts()).toEqual(["first"]));
+      }
+      const queueWithDelayedConfig = () => {
+        holdConfig = true;
+        submit("queued B");
+        expect(configStarted).toHaveBeenCalledTimes(1);
+      };
+      return { user, request, composer, prompts, submit, finishHost, queueWithDelayedConfig, configStarted, historyStarted, releasePrompt, releaseHistory, releaseConfig, unmount };
+    }
+
+    it("never replays a completed queue head when the next configuration arrives late", async () => {
+      const turn = await startTurn("queued A");
+      turn.submit("queued A");
+      await screen.findByText("queued A", { selector: ".queue-summary" });
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.historyStarted).toHaveBeenCalled(), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued A"]);
+      turn.queueWithDelayedConfig();
+      // A leaves the queue while the read for B is outstanding.
+      await act(async () => turn.releaseHistory());
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]));
+      await act(async () => turn.releaseConfig());
+      await waitFor(() => expect(turn.prompts()).toContain("queued B"), { timeout: 2500 });
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]));
+      expect(turn.prompts()).toEqual(["first", "queued A", "queued B"]);
+    });
+
+    it("waits for the foreground history read before starting the next turn", async () => {
+      const turn = await startTurn("first");
+      await act(async () => turn.releasePrompt());
+      expect(turn.historyStarted).toHaveBeenCalled();
+      turn.queueWithDelayedConfig();
+      await act(async () => turn.releaseConfig());
+      expect(turn.prompts()).toEqual(["first"]);
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      await act(async () => turn.releaseHistory());
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "queued B"]));
+    });
+
+    it("keeps a late enqueue bound to its submitting conversation and preserves the current draft", async () => {
+      const turn = await startTurn();
+      turn.queueWithDelayedConfig();
+      await turn.user.click(screen.getAllByRole("button", { name: /Cache investigation/ })[0]);
+      await screen.findByText(searchSession.name, { selector: "strong" });
+      await turn.user.type(turn.composer, "other draft");
+      await act(async () => turn.releaseConfig());
+      expect(turn.composer.value).toBe("other draft");
+      expect(loadStructuredDraft(root, searchSession.id).text).toBe("other draft");
+      expect(loadQueue(root, searchSession.id)).toEqual([]);
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      expect(document.querySelector(".queue-row")).toBeNull();
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({
+        sessionId: baseSession.id, projectRoot: root, prompt: "queued B",
+      })), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued B"]);
+      expect(turn.composer.value).toBe("other draft");
+    });
+
+    it("keeps the queue paused if Stop precedes the configuration receipt", async () => {
+      const turn = await startTurn();
+      turn.queueWithDelayedConfig();
+      await turn.user.click(screen.getByRole("button", { name: "暂停回复" }));
+      expect(turn.request).toHaveBeenCalledWith("stopPrompt", expect.objectContaining({ sessionId: baseSession.id }));
+      await act(async () => turn.releasePrompt());
+      await act(async () => turn.releaseConfig());
+      expect(turn.prompts()).toEqual(["first"]);
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      await turn.user.click(screen.getByRole("button", { name: "继续队列" }));
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "queued B"]));
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]));
+    });
+
+    it.each(["failed", "interrupted"] as const)("does not let an older configuration receipt restart a later %s queue head", async state => {
+      const turn = await startTurn();
+      const original = turn.request.getMockImplementation()!;
+      let releaseHead!: () => void;
+      const head = new Promise<void>(resolve => { releaseHead = resolve; });
+      pending.push(releaseHead);
+      let firstAttempt = true;
+      turn.request.mockImplementation(async (action, payload) => {
+        const response = await original(action, payload);
+        if (action !== "runPrompt" || payload.prompt !== "queued A" || !firstAttempt) return response;
+        firstAttempt = false;
+        await head;
+        const run = response as Extract<typeof response, { result: { success: boolean } }>;
+        return { ...run, result: { ...run.result, state, success: false, output_text: "",
+          error: state === "failed" ? "Provider disconnected" : "Run stopped by user; resume is available." } };
+      });
+      turn.submit("queued A");
+      await screen.findByText("queued A", { selector: ".queue-summary" });
+      // B belongs to the first run. Its configuration arrives after A has replaced that run.
+      turn.queueWithDelayedConfig();
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "queued A"]), { timeout: 2500 });
+      if (state === "interrupted") {
+        await turn.user.click(screen.getByRole("button", { name: "暂停回复" }));
+        expect(turn.request).toHaveBeenCalledWith("stopPrompt", expect.objectContaining({ sessionId: baseSession.id }));
+      }
+      const queue = () => loadQueue(root, baseSession.id).map(item => item.text);
+      await act(async () => releaseHead());
+      await waitFor(() => expect(document.querySelector(".send-behavior")).toBeNull());
+      // Pause retains A in its own checkpoint. A failed head remains queued for manual retry.
+      const retained = state === "failed" ? ["queued A"] : [];
+      expect(queue()).toEqual(retained);
+      await act(async () => turn.releaseConfig());
+      expect(turn.prompts()).toEqual(["first", "queued A"]);
+      expect(queue()).toEqual([...retained, "queued B"]);
+      await turn.user.click(screen.getByRole("button", { name: "继续队列" }));
+      await waitFor(() => expect(queue()).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued A", ...retained, "queued B"]);
+      expect(turn.request.mock.calls.some(([action]) => action === "resumePrompt")).toBe(false);
+    });
+
+    it("keeps a completed queue head out of manual retries when only the history read failed", async () => {
+      const turn = await startTurn();
+      const original = turn.request.getMockImplementation()!;
+      let failHistory = false;
+      const rejected = vi.fn();
+      turn.request.mockImplementation(async (action, payload) => {
+        if (failHistory && action === "getSession" && payload.sessionId === baseSession.id && payload.select === false && payload.markRead) {
+          failHistory = false;
+          rejected();
+          throw new Error("History temporarily unavailable after A");
+        }
+        const response = await original(action, payload);
+        if (action === "runPrompt" && payload.prompt === "queued A") failHistory = true;
+        return response;
+      });
+      turn.submit("queued A");
+      await screen.findByText("queued A", { selector: ".queue-summary" });
+      turn.submit("queued B");
+      await screen.findByText("queued B", { selector: ".queue-summary" });
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(rejected).toHaveBeenCalledTimes(1), { timeout: 2500 });
+      const resume = await screen.findByRole("button", { name: "继续队列" });
+      expect(turn.prompts()).toEqual(["first", "queued A"]);
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      await turn.user.click(resume);
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued A", "queued B"]);
+    });
+
+    it("retires an unchanged submitted draft after switching away and back before its receipt", async () => {
+      const turn = await startTurn();
+      turn.queueWithDelayedConfig();
+      await turn.user.click(screen.getAllByRole("button", { name: /Cache investigation/ })[0]);
+      await screen.findByText(searchSession.name, { selector: "strong" });
+      await turn.user.type(turn.composer, "separate draft");
+      await turn.user.click(screen.getAllByRole("button", { name: /Initial session/ })[0]);
+      await screen.findByText(baseSession.name, { selector: "strong" });
+      expect(turn.composer.value).toBe("queued B");
+      await act(async () => turn.releaseConfig());
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      expect(turn.composer.value).toBe("");
+      expect(loadStructuredDraft(root, baseSession.id)).toEqual({ text: "", attachments: [] });
+      expect(loadStructuredDraft(root, searchSession.id).text).toBe("separate draft");
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "queued B"]));
+    });
+
+    it("preserves identical text retyped before switching away from a pending submission", async () => {
+      const turn = await startTurn();
+      turn.queueWithDelayedConfig();
+      await turn.user.clear(turn.composer);
+      await turn.user.type(turn.composer, "queued B");
+      await turn.user.click(screen.getAllByRole("button", { name: /Cache investigation/ })[0]);
+      await screen.findByText(searchSession.name, { selector: "strong" });
+      await act(async () => turn.releaseConfig());
+      expect(turn.composer.value).toBe("");
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      expect(loadStructuredDraft(root, baseSession.id).text).toBe("queued B");
+      await turn.user.click(screen.getAllByRole("button", { name: /Initial session/ })[0]);
+      await screen.findByText(baseSession.name, { selector: "strong" });
+      expect(turn.composer.value).toBe("queued B");
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued B"]);
+      expect(turn.composer.value).toBe("queued B");
+    });
+
+    it.each(["failed", "cancelled"] as const)("keeps a host-owned %s turn from restarting the queue", async state => {
+      const turn = await startTurn(undefined, "host");
+      if (state === "failed") {
+        turn.queueWithDelayedConfig();
+      } else {
+        turn.submit("queued B");
+        await screen.findByText("queued B", { selector: ".queue-summary" });
+      }
+      await act(async () => turn.finishHost(state));
+      await act(async () => turn.releaseConfig());
+      const resume = await screen.findByRole("button", { name: "继续队列" });
+      expect(turn.prompts()).toEqual([]);
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      await turn.user.click(resume);
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["queued B"]);
+    });
+
+    it.each(["success", "failure"] as const)("waits for the host-owned foreground history read on %s", async outcome => {
+      const turn = await startTurn("host turn", "host");
+      const original = turn.request.getMockImplementation()!;
+      let failRead = outcome === "failure";
+      turn.request.mockImplementation(async (action, payload) => {
+        const response = await original(action, payload);
+        if (failRead && action === "getSession" && payload.select === false && payload.markRead) {
+          failRead = false;
+          throw new Error("Cannot read host history");
+        }
+        return response;
+      });
+      turn.submit("queued B");
+      await screen.findByText("queued B", { selector: ".queue-summary" });
+      await act(async () => turn.finishHost("completed"));
+      expect(turn.historyStarted).toHaveBeenCalledTimes(1);
+      expect(turn.prompts()).toEqual([]);
+      await act(async () => turn.releaseHistory());
+      if (outcome === "failure") {
+        const resume = await screen.findByRole("button", { name: "继续队列" });
+        expect(turn.prompts()).toEqual([]);
+        expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+        await turn.user.click(resume);
+      }
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["queued B"]);
+    });
+
+    it("requires explicit resume after appending to a cold paused queue during a new turn", async () => {
+      expect(saveQueue(root, baseSession.id, [{
+        id: "restored", projectRoot: root, sessionId: baseSession.id, text: "restored A", attachments: [], createdAt: 1,
+      }])).toBe("");
+      const turn = await startTurn();
+      await screen.findByText("restored A", { selector: ".queue-summary" });
+      turn.submit("queued B");
+      await screen.findByText("queued B", { selector: ".queue-summary" });
+      await act(async () => turn.releasePrompt());
+      const resume = await screen.findByRole("button", { name: "继续队列" });
+      expect(turn.prompts()).toEqual(["first"]);
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["restored A", "queued B"]);
+      await turn.user.click(resume);
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "restored A", "queued B"]);
+    });
+
+    it.each(["same window", "cold restart"] as const)("never repeats a completed head when persisting its removal fails (%s)", async recovery => {
+      const turn = await startTurn();
+      turn.submit("queued A");
+      await screen.findByText("queued A", { selector: ".queue-summary" });
+      turn.submit("queued B");
+      await screen.findByText("queued B", { selector: ".queue-summary" });
+      const original = Storage.prototype.setItem;
+      const key = "reverie.queue.v1:" + ownerKey(root, baseSession.id);
+      const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, name, value) {
+        if (name === key) throw new Error("Queue storage unavailable");
+        original.call(this, name, value);
+      });
+      try {
+        await act(async () => turn.releasePrompt());
+        await screen.findByText(/Queue storage unavailable/, { selector: ".persistent-error" }, { timeout: 2500 });
+        await screen.findByRole("button", { name: "继续队列" });
+        expect(turn.prompts()).toEqual(["first", "queued A"]);
+        // The failed write leaves both raw rows on disk. A successful run must still be retired.
+        expect(JSON.parse(localStorage.getItem(key)!).map((item: {text: string}) => item.text)).toEqual(["queued A", "queued B"]);
+        expect(screen.queryByText("queued A", { selector: ".queue-summary" })).toBeNull();
+        expect(screen.getByText("queued B", { selector: ".queue-summary" })).toBeTruthy();
+      } finally { write.mockRestore(); }
+      if (recovery === "cold restart") {
+        turn.unmount();
+        const next = installDesktopApi();
+        const prompts = () => next.request.mock.calls.filter(([action]) => action === "runPrompt").map(([, payload]) => payload.prompt);
+        render(<App />);
+        const resume = await screen.findByRole("button", { name: "继续队列" });
+        expect(screen.getAllByText(/queued [AB]/, { selector: ".queue-summary" }).map(row => row.textContent)).toEqual(["queued B"]);
+        expect(prompts()).toEqual([]);
+        await userEvent.setup().click(resume);
+        await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+        expect(turn.prompts()).toEqual(["first", "queued A"]);
+        expect(prompts()).toEqual(["queued B"]);
+      } else {
+        await turn.user.click(screen.getByRole("button", { name: "继续队列" }));
+        await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+        expect(turn.prompts()).toEqual(["first", "queued A", "queued B"]);
+      }
+      expect(JSON.parse(localStorage.getItem(key) ?? "[]")).toEqual([]);
+    });
+
+    it("holds the queue head while it is edited and retains the editor on a failed save", async () => {
+      const turn = await startTurn();
+      turn.submit("queued A");
+      fireEvent.click(await screen.findByText("queued A", { selector: ".queue-summary" }));
+      const editor = screen.getByRole("textbox", { name: "编辑排队消息" }) as HTMLTextAreaElement;
+      fireEvent.change(editor, { target: { value: "edited A" } });
+      const original = Storage.prototype.setItem;
+      const key = "reverie.queue.v1:" + ownerKey(root, baseSession.id);
+      const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, name, value) {
+        if (name === key) throw new Error("Queue edit failed");
+        original.call(this, name, value);
+      });
+      try {
+        fireEvent.click(screen.getByRole("button", { name: "保存" }));
+        await screen.findByText(/Queue edit failed/, { selector: ".persistent-error" });
+        expect(screen.getByRole("textbox", { name: "编辑排队消息" })).toBe(editor);
+        expect(editor.value).toBe("edited A");
+        expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued A"]);
+      } finally { write.mockRestore(); }
+      await act(async () => turn.releasePrompt());
+      await screen.findByRole("button", { name: "发送" });
+      expect(turn.prompts()).toEqual(["first"]);
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "edited A"]), { timeout: 2500 });
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]));
+      expect(screen.queryByText(/Queue edit failed/)).toBeNull();
+    });
+
+    it("keeps an already submitted queue head immutable during the history refresh", async () => {
+      const turn = await startTurn("queued A");
+      for (const text of ["queued A", "queued B"]) {
+        turn.submit(text);
+        await screen.findByText(text, { selector: ".queue-summary" });
+      }
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.historyStarted).toHaveBeenCalled(), { timeout: 2500 });
+      const [head, tail] = document.querySelectorAll(".queue-row");
+      expect([...head.querySelectorAll("button")].every(button => button.disabled)).toBe(true);
+      expect(tail.querySelector<HTMLButtonElement>(".queue-summary")!.disabled).toBe(false);
+      expect((within(tail as HTMLElement).getByRole("button", { name: "上移排队消息" }) as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => turn.releaseHistory());
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued A", "queued B"]);
+    });
+
+    it("never shows one queue editor in another conversation", async () => {
+      expect(saveQueue(root, searchSession.id, [{
+        id: "other", projectRoot: root, sessionId: searchSession.id, text: "other queued", attachments: [], createdAt: 1,
+      }])).toBe("");
+      const turn = await startTurn();
+      turn.submit("queued A");
+      fireEvent.click(await screen.findByText("queued A", { selector: ".queue-summary" }));
+      const editor = screen.getByRole("textbox", { name: "编辑排队消息" });
+      fireEvent.change(editor, { target: { value: "private unsaved edit" } });
+      await turn.user.click(screen.getAllByRole("button", { name: /Cache investigation/ })[0]);
+      await screen.findByText("other queued", { selector: ".queue-summary" });
+      expect(screen.queryByRole("textbox", { name: "编辑排队消息" })).toBeNull();
+      expect(loadQueue(root, searchSession.id).map(item => item.text)).toEqual(["other queued"]);
+      await act(async () => turn.releasePrompt());
+      await turn.user.click([...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === baseSession.name)!);
+      const resumedEditor = await screen.findByRole("textbox", { name: "编辑排队消息" }) as HTMLTextAreaElement;
+      expect(resumedEditor.value).toBe("private unsaved edit");
+      expect(turn.prompts()).toEqual(["first"]);
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "queued A"]), { timeout: 2500 });
+      expect(loadQueue(root, searchSession.id).map(item => item.text)).toEqual(["other queued"]);
+    });
+
+    it("allows editing after a queued head fails without sending again until resumed", async () => {
+      const turn = await startTurn();
+      const original = turn.request.getMockImplementation()!;
+      turn.request.mockImplementation(async (action, payload) => {
+        const response = await original(action, payload);
+        if (action !== "runPrompt" || payload.prompt !== "queued A") return response;
+        const run = response as Extract<typeof response, { result: { success: boolean } }>;
+        return { ...run, result: { ...run.result, state: "failed", success: false, output_text: "", error: "Queue rejected" } };
+      });
+      turn.submit("queued A");
+      await screen.findByText("queued A", { selector: ".queue-summary" });
+      await act(async () => turn.releasePrompt());
+      const resume = await screen.findByRole("button", { name: "继续队列" });
+      fireEvent.click(screen.getByText("queued A", { selector: ".queue-summary" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "编辑排队消息" }), { target: { value: "retry A" } });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["retry A"]);
+      expect(turn.prompts()).toEqual(["first", "queued A"]);
+      fireEvent.click(resume);
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued A", "retry A"]);
+    });
+
+    it("requires another confirmation after the paused queue changes outside this view", async () => {
+      const item = { id: "original", projectRoot: root, sessionId: baseSession.id, text: "original", attachments: [], createdAt: 1 };
+      expect(saveQueue(root, baseSession.id, [item])).toBe("");
+      const turn = await startTurn();
+      await act(async () => turn.releasePrompt());
+      const resume = await screen.findByRole("button", { name: "继续队列" });
+      expect(saveQueue(root, baseSession.id, [{ ...item, id: "replacement", text: "replacement" }])).toBe("");
+      fireEvent.click(resume);
+      await screen.findByText("队列已更改，请核对后重试。", { selector: ".persistent-error" });
+      expect(screen.getByText("replacement", { selector: ".queue-summary" })).toBeTruthy();
+      expect(turn.prompts()).toEqual(["first"]);
+      fireEvent.click(screen.getByRole("button", { name: "继续队列" }));
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "replacement"]);
+    });
+
+    it("uses the original AiO workspace for a restored attachment instead of the project now selected", async () => {
+      const originalRoot = "C:/original-aio";
+      const attachment = { name: "reference.png", relativePath: "reference.png", size: 12 };
+      expect(saveQueue(originalRoot, baseSession.id, [{
+        id: "aio-row", projectRoot: originalRoot, sessionId: baseSession.id, assistantId: "aio", text: "queued reference", attachments: [attachment], createdAt: 1,
+      }], "aio")).toBe("");
+      const { request, emitDesktopEvent } = installDesktopApi();
+      const original = request.getMockImplementation()!;
+      request.mockImplementation(async (action, payload) => {
+        if (action === "getSession" && payload.assistantId === "aio") return { type: "session", session: {
+          ...baseSession, name: "AiO shared session", metadata: { assistant_id: "aio" },
+        }, sessions: desktopState.sessions } as never;
+        return original(action, payload);
+      });
+      render(<App />);
+      await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: root, session_id: baseSession.id }));
+      await screen.findByText("queued reference", { selector: ".queue-summary" });
+      fireEvent.click(screen.getByRole("button", { name: "继续队列" }));
+      await waitFor(() => expect(request.mock.calls.filter(([action]) => action === "runPrompt")).toHaveLength(1));
+      expect(request.mock.calls.find(([action]) => action === "runPrompt")?.[1]).toMatchObject({
+        assistantId: "aio", sessionId: baseSession.id, prompt: "queued reference", projectRoot: originalRoot, attachments: [attachment],
+      });
+    });
+
+    it.each(["malformed", "foreign", "duplicate", "unreadable"] as const)("does not replace the %s queue on a delayed enqueue", async fault => {
+      const turn = await startTurn();
+      turn.queueWithDelayedConfig();
+      const key = "reverie.queue.v1:" + ownerKey(root, baseSession.id);
+      const row = { id: "preserved", projectRoot: root, sessionId: fault === "foreign" ? searchSession.id : baseSession.id,
+        text: "existing", attachments: [], createdAt: 1 };
+      const raw = fault === "malformed" ? "[{" : JSON.stringify(fault === "duplicate" ? [row, row] : [row]);
+      localStorage.setItem(key, raw);
+      const original = Storage.prototype.getItem;
+      const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, name) {
+        if (fault === "unreadable" && name === key) throw new Error("Queue read failed");
+        return original.call(this, name);
+      });
+      try {
+        await act(async () => turn.releaseConfig());
+        expect(original.call(localStorage, key)).toBe(raw);
+        expect(turn.composer.value).toBe("queued B");
+        expect(loadStructuredDraft(root, baseSession.id).text).toBe("queued B");
+        expect(screen.getByText("无法读取队列，已保留原记录。", { selector: ".persistent-error" })).toBeTruthy();
+        await act(async () => turn.releasePrompt());
+        expect(turn.prompts()).toEqual(["first"]);
+      } finally { read.mockRestore(); }
+    });
+
+    it("preserves the unconfirmed tail when a queue read fails after sending a head", async () => {
+      const turn = await startTurn("queued A");
+      for (const text of ["queued A", "queued B"]) {
+        turn.submit(text);
+        await screen.findByText(text, { selector: ".queue-summary" });
+      }
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.historyStarted).toHaveBeenCalled(), { timeout: 2500 });
+      const key = "reverie.queue.v1:" + ownerKey(root, baseSession.id);
+      const raw = localStorage.getItem(key);
+      const original = Storage.prototype.getItem;
+      const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, name) {
+        if (key === name) throw new Error("Queue read failed");
+        return original.call(this, name);
+      });
+      try {
+        await act(async () => turn.releaseHistory());
+        expect(original.call(localStorage, key)).toBe(raw);
+        expect(screen.getByText("无法读取队列，已保留原记录。", { selector: ".persistent-error" })).toBeTruthy();
+        expect(screen.queryByText("queued A", { selector: ".queue-summary" })).toBeNull();
+        expect(screen.getByText("queued B", { selector: ".queue-summary" })).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "继续队列" }));
+        expect(original.call(localStorage, key)).toBe(raw);
+        expect(turn.prompts()).toEqual(["first", "queued A"]);
+      } finally { read.mockRestore(); }
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      fireEvent.click(screen.getByRole("button", { name: "继续队列" }));
+      await waitFor(() => expect(loadQueue(root, baseSession.id)).toEqual([]), { timeout: 2500 });
+      expect(turn.prompts()).toEqual(["first", "queued A", "queued B"]);
+    });
+
+    it("ignores a second Enter while enqueuing and preserves a newer draft", async () => {
+      const turn = await startTurn();
+      turn.queueWithDelayedConfig();
+      fireEvent.keyDown(turn.composer, { key: "Enter", code: "Enter" });
+      fireEvent.change(turn.composer, { target: { value: "newer draft" } });
+      await act(async () => turn.releaseConfig());
+      expect(turn.configStarted).toHaveBeenCalledTimes(1);
+      expect(turn.composer.value).toBe("newer draft");
+      expect(loadStructuredDraft(root, baseSession.id).text).toBe("newer draft");
+      expect(loadQueue(root, baseSession.id).map(item => item.text)).toEqual(["queued B"]);
+      await act(async () => turn.releasePrompt());
+      await waitFor(() => expect(turn.prompts()).toEqual(["first", "queued B"]));
+      expect(turn.composer.value).toBe("newer draft");
+    });
   });
 
   it("queues without restarting the core and runs the next message after completion", async () => {
@@ -2896,6 +4875,93 @@ describe("desktop GUI interactions", () => {
     }));
   });
 
+  it("does not replace the selected conversation when an earlier rewind completes", async () => {
+    const initialSession: SessionState = { ...baseSession, revision: 3, messages: [
+      { role: "user", content: "Original question" }, { role: "assistant", content: "Original reply" },
+    ] };
+    const { request } = installDesktopApi({ initialSession });
+    const original = request.getMockImplementation()!;
+    let finish!: () => void;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "rewindSession") {
+        await new Promise<void>(resolve => { finish = resolve; });
+        return { type: "session.updated", session: { ...initialSession, revision: 4, messages: [] }, sessions: desktopState.sessions } as never;
+      }
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("Original reply");
+    await user.click(screen.getByRole("button", { name: "\u56de\u9000\u4e0a\u4e00\u8f6e" }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "\u786e\u8ba4\u56de\u9000" }));
+    expect(finish).toBeTypeOf("function");
+    await user.click([...document.querySelectorAll(".session-item")].find(row => row.textContent?.includes(searchSession.name))!);
+    await screen.findByText("Investigate cache invalidation");
+    await act(async () => { finish(); });
+    expect(screen.getByText("Investigate cache invalidation")).toBeTruthy();
+    expect(document.querySelector(".conversation-header strong")?.textContent).toBe(searchSession.name);
+  });
+
+  it("locks an approval across session switches and keeps a newer approval after a late failure", async () => {
+    const { request, emitCoreEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let failFirst!: (error: Error) => void;
+    const pending = new Promise<never>((_resolve, reject) => { failFirst = reject; });
+    const approvalCalls = () => request.mock.calls.filter(([action]) => action === "resolveApproval");
+    request.mockImplementation(async (action, payload) => {
+      if (action === "resolveApproval" && approvalCalls().length === 1) await pending;
+      return original(action, payload);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "\u547d\u4ee4\u9762\u677f" });
+    const openSession = async (name: string) => {
+      await user.click([...document.querySelectorAll(".session-item")].find(row => row.textContent?.includes(name))!);
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe(name));
+    };
+    const approveEvent = (session: SessionState, label: string) => {
+      const owner = { project_root: "C:/workspace", session_id: session.id, run_id: label };
+      act(() => emitCoreEvent({ ...owner, type: "run.started" }));
+      act(() => emitCoreEvent({
+        ...owner, type: "approval.request", approval_id: label, tool: "list_files",
+        message: label + " approval request", scopes: ["once"],
+      }));
+    };
+    const dialog = () => screen.getByRole("alertdialog");
+    const deny = () => within(dialog()).getByRole("button", { name: "\u62d2\u7edd" });
+    const allow = () => within(dialog()).getByRole("button", { name: "\u540c\u610f" }) as HTMLButtonElement;
+
+    approveEvent(baseSession, "first");
+    expect(await screen.findByText("first approval request")).toBeTruthy();
+    await user.click(deny());
+    expect(approvalCalls()).toHaveLength(1);
+    await openSession(searchSession.name);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await openSession(baseSession.name);
+    expect(await screen.findByText("first approval request")).toBeTruthy();
+    await user.click(allow());
+    expect(approvalCalls()).toHaveLength(1);
+    expect(allow().disabled).toBe(true);
+
+    await openSession(searchSession.name);
+    approveEvent(searchSession, "second");
+    expect(await screen.findByText("second approval request")).toBeTruthy();
+    expect(allow().disabled).toBe(false);
+    await act(async () => { failFirst(new Error("The first approval request is still pending.")); });
+    expect(await screen.findByText("The first approval request is still pending.")).toBeTruthy();
+    expect(within(dialog()).getByText("second approval request")).toBeTruthy();
+
+    await openSession(baseSession.name);
+    expect(await screen.findByText("first approval request")).toBeTruthy();
+    expect(allow().disabled).toBe(false);
+    await user.click(deny());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(approvalCalls()).toEqual(Array.from({ length: 2 }, () => ["resolveApproval", {
+      approvalId: "first", projectRoot: "C:/workspace", sessionId: baseSession.id, decision: "deny",
+    }]));
+  });
+
   it("routes /compact with focus through the dedicated context action", async () => {
     const { request } = installDesktopApi();
     const user = userEvent.setup();
@@ -2960,9 +5026,12 @@ describe("desktop GUI interactions", () => {
     const original = request.getMockImplementation()!;
     let rejectCompaction: (error: Error) => void = () => {};
     const pending = new Promise<never>((_resolve, reject) => { rejectCompaction = reject; });
+    let releaseStop!: () => void;
+    const waiting = new Promise<void>(resolve => { releaseStop = resolve; });
     request.mockImplementation(async (action, payload) => {
       if (action === "compactContext") return await pending;
       if (action === "stopPrompt") {
+        await waiting;
         rejectCompaction(new Error("Context reduction was cancelled before switching context."));
         return { type: "run.control", state: "stopping", run_id: String(payload.runId) } as never;
       }
@@ -2979,8 +5048,16 @@ describe("desktop GUI interactions", () => {
     await user.type(composer, "my next draft{Enter}");
     expect(await screen.findByText("请等待上下文压缩完成后发送；草稿会保留。")).toBeTruthy();
     expect(request.mock.calls.some(([action]) => action === "runPrompt" || action === "steerPrompt")).toBe(false);
-    await user.click(screen.getByRole("button", { name: "停止" }));
+    const stop = screen.getByRole("button", { name: "停止" });
+    expect(stop.getAttribute("title")).toBe("结束当前操作，不会强制关闭核心。");
+    expect(stop.querySelector("svg.lucide-square")).toBeTruthy();
+    await user.click(stop);
     await waitFor(() => expect(request).toHaveBeenCalledWith("stopPrompt", { projectRoot: "C:/workspace", sessionId: baseSession.id, runId: payload.runId }));
+    expect(screen.getByRole("button", { name: "正在停止" })).toBe(stop);
+    expect(stop.getAttribute("aria-description")).toBe("等待当前操作结束。");
+    expect(screen.queryByRole("button", { name: "正在暂停" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "继续任务" })).toBeNull();
+    await act(async () => releaseStop());
     expect((await screen.findByText("上下文压缩已停止")).closest(".toast")?.className).toContain("info");
     expect(composer.value).toBe("my next draft");
     expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
@@ -3050,6 +5127,52 @@ describe("desktop GUI interactions", () => {
     expect(screen.queryByText("API 返回用量")).toBeNull();
   });
 
+  it("places model picker keyboard focus in the search field on open", async () => {
+    installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Test Model/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "模型来源" }));
+    expect(document.activeElement).toBe(dialog.getByPlaceholderText("搜索模型"));
+  });
+
+  it("keeps keyboard focus inside the model reasoning panel", async () => {
+    const { request } = installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Test Model/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "模型来源" }));
+    await user.type(dialog.getByPlaceholderText("搜索模型"), "thinking");
+    await user.tab();
+    expect(document.activeElement).toBe(dialog.getByRole("button", { name: /Thinking Model/ }));
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(dialog.getByRole("button", { name: /低/ }));
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(dialog.getByRole("button", { name: "返回模型列表" }));
+    expect(request.mock.calls.filter(([action]) => action === "selectModel")).toHaveLength(0);
+  });
+
+  it("restores model picker keyboard focus to the searched model on Back", async () => {
+    const { request } = installDesktopApi();
+    const user = userEvent.setup();
+    render(<App />);
+    const trigger = await screen.findByRole("button", { name: /Test Model/ });
+    await user.click(trigger);
+    const dialog = within(await screen.findByRole("dialog", { name: "模型来源" }));
+    await user.type(dialog.getByPlaceholderText("搜索模型"), "thinking");
+    await user.click(dialog.getByRole("button", { name: /Thinking Model/ }));
+    const back = dialog.getByRole("button", { name: "返回模型列表" });
+    back.focus();
+    await user.keyboard("{Enter}");
+    expect((dialog.getByPlaceholderText("搜索模型") as HTMLInputElement).value).toBe("thinking");
+    expect(document.activeElement).toBe(dialog.getByRole("button", { name: /Thinking Model/ }));
+    expect(request.mock.calls.filter(([action]) => action === "selectModel")).toHaveLength(0);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "模型来源" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+
   it("asks for model reasoning before switching and hides retired sources", async () => {
     const { request } = installDesktopApi();
     const user = userEvent.setup();
@@ -3093,6 +5216,38 @@ describe("desktop GUI interactions", () => {
     await waitFor(()=>expect(composer.value).toBe("Keep this draft"));
     await act(async ()=>finish());
     expect(await screen.findByText(/已切换到 Test Model/)).toBeTruthy();
+  });
+
+  it("removes the send-wait guidance when the model write fails without clearing the draft", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    const failure = new Error("The selected model could not be saved.");
+    let rejectWrite: (reason: Error) => void = () => { throw new Error("Model request did not reach the write"); };
+    request.mockImplementation(async (action, payload) => {
+      if (action !== "selectModel") return original(action, payload);
+      return new Promise<never>((_resolve, reject) => { rejectWrite = reject; });
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Test Model/ }));
+    const dialog = await screen.findByRole("dialog", { name: "模型来源" });
+    await user.click(within(dialog).getByRole("button", { name: /Thinking Model/ }));
+    await user.click(within(dialog).getByRole("button", { name: /高/ }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("selectModel", expect.objectContaining({ modelId: "thinking-model" })));
+    const editor = screen.getByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    const draft = "Keep the same unsent draft";
+    await user.type(editor, draft + "{Enter}");
+    expect(await screen.findByText("请等模型切换完成后再发送。")).toBeTruthy();
+
+    await act(async () => rejectWrite(failure));
+    expect(await screen.findByText(failure.message)).toBeTruthy();
+    expect(screen.queryByText("请等模型切换完成后再发送。")).toBeNull();
+    expect(screen.queryByText("已切换到 Thinking Model")).toBeNull();
+    expect(screen.getByRole("textbox", { name: /向 Test Model 提问/ })).toBe(editor);
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value).toBe(draft);
+    expect(request.mock.calls.filter(([action]) => action === "selectModel")).toHaveLength(1);
+    expect(request.mock.calls.filter(([action]) => action === "runPrompt")).toHaveLength(0);
   });
 
   it("keeps manual model selection usable during another provider's catalog refresh", async () => {
@@ -3271,8 +5426,109 @@ describe("desktop GUI interactions", () => {
     expect(await screen.findByRole("dialog", { name: "模型来源" })).toBeTruthy();
   });
 
+  it.each([
+    ["missing", undefined],
+    ["empty", { actions: [] }],
+    ["partial", { actions: ["ratsState", "ratsStateCached", "ratsTasks"] }],
+  ] as const)("keeps RATS and RTP unavailable when the declared action contract is %s", async (_name, contract) => {
+    const capabilities = contract ? { actions: [...contract.actions] } : undefined;
+    const { request } = installDesktopApi({ initialState: { ...desktopState, capabilities } });
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    for (const name of ["RATS", "RTP 任务"]) {
+      await user.click(await screen.findByRole("button", { name }));
+      expect(screen.getByText("当前内核未提供此页面所需的 RATS/RTP 接口。")).toBeTruthy();
+      expect(container.querySelector(".rats-overview, .rats-task-overview")).toBeNull();
+      expect(screen.queryByRole("button", { name: "刷新" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "登记提供者应用" })).toBeNull();
+      expect(request.mock.calls.filter(([action]) => /^(rats|rtp)/i.test(action))).toEqual([]);
+    }
+  });
+
+  // Inert GUI fixtures advertise only the RATS/RTP actions their bridge handles.
+  const declaredRatsActions = [
+    "ratsState", "ratsRegisterProvider", "ratsSetProviderEnabled", "ratsDescribe", "ratsRemoveRoot",
+    "ratsTasks", "ratsTaskStatus", "ratsTaskEvents", "ratsTaskLogs", "ratsTaskCancel",
+  ];
+  function installAdvertisedRatsApi(options: Parameters<typeof installDesktopApi>[0] = {}) {
+    const state = options.initialState ?? desktopState;
+    const actions = [...declaredRatsActions, ...(options.legacyRats ? [] : ["ratsStateCached", "ratsDefineCustomProvider", "ratsRemoveCustomProvider"])];
+    return installDesktopApi({ ...options, initialState: { ...state, capabilities: { actions } } });
+  }
+
+  it("clears advertised RATS when a workspace switch replaces the kernel contract", async () => {
+    const options: Parameters<typeof installDesktopApi>[0] = { initialState: { ...desktopState, capabilities: { actions: [...declaredRatsActions, "ratsStateCached"] } } };
+    const { api, request } = installDesktopApi(options);
+    const original = request.getMockImplementation()!;
+    let releaseCache!: () => void;
+    let selectNext!: () => void;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "ratsStateCached") await new Promise<void>(resolve => { releaseCache = resolve; });
+      return original(action, payload);
+    });
+    api.selectWorkspace.mockImplementationOnce(() => new Promise<string>(resolve => {
+      selectNext = () => {
+        options.initialState = { ...desktopState, workspace: { ...desktopState.workspace, project_root: "C:/other", project_name: "other" }, capabilities: { actions: [] } };
+        resolve("C:/other");
+      };
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "RATS" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("ratsStateCached", {}));
+    await user.click(screen.getByRole("button", { name: "添加工作区" }));
+    expect(await screen.findByText("正在连接 Reverie 内核")).toBeTruthy();
+    await act(async () => releaseCache());
+    await act(async () => selectNext());
+    expect(await screen.findByText("当前内核未提供此页面所需的 RATS/RTP 接口。")).toBeTruthy();
+    expect(screen.queryByText("Reverie Engine")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => /^(rats|rtp)/i.test(action)).map(([action]) => action)).toEqual(["ratsStateCached"]);
+  });
+
+  it.each(["replace", "cancel", "error"] as const)("keeps RATS from using old actions while the core chooser waits (%s)", async outcome => {
+    const options: Parameters<typeof installDesktopApi>[0] = { initialState: { ...desktopState, capabilities: { actions: [...declaredRatsActions] } } };
+    const { api, request } = installDesktopApi(options);
+    let finishChoice!: () => void;
+    api.selectCoreData.mockImplementationOnce(() => new Promise<string | null>((resolve, reject) => {
+      finishChoice = () => {
+        if (outcome !== "cancel") options.initialState = { ...desktopState, capabilities: { actions: [] } };
+        if (outcome === "error") reject(new Error("Could not restart the selected core"));
+        else resolve(outcome === "replace" ? "C:/replacement-core" : null);
+      };
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(await screen.findByRole("button", { name: "切换数据目录" }));
+    expect(api.selectCoreData).toHaveBeenCalledOnce();
+    await user.click(await screen.findByRole("button", { name: "RATS" }));
+    expect(screen.getByText("正在连接 Reverie 内核")).toBeTruthy();
+    expect(request.mock.calls.filter(([action]) => /^(rats|rtp)/i.test(action))).toEqual([]);
+    await act(async () => finishChoice());
+    if (outcome !== "cancel") {
+      expect(await screen.findByText("当前内核未提供此页面所需的 RATS/RTP 接口。")).toBeTruthy();
+      expect(request.mock.calls.filter(([action]) => /^(rats|rtp)/i.test(action))).toEqual([]);
+    } else {
+      expect(await screen.findByText("Reverie Engine")).toBeTruthy();
+      expect(request).toHaveBeenCalledWith("ratsState", {});
+      expect(request.mock.calls.some(([action]) => action === "ratsStateCached")).toBe(false);
+    }
+  });
+
+  it("distinguishes an advertised core that truthfully reports no RTP services from unavailable", async () => {
+    const { request } = installAdvertisedRatsApi({ ratsStateTransform: state => ({ ...state, services: [] }) });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "RTP 任务" }));
+    expect(await screen.findByText("尚未启用 RTP 服务")).toBeTruthy();
+    expect(screen.queryByText("当前内核未提供此页面所需的 RATS/RTP 接口。")).toBeNull();
+    expect(request).toHaveBeenCalledWith("ratsState", {});
+    expect(request.mock.calls.some(([action]) => action === "ratsTasks")).toBe(false);
+  });
+
   it("opens the RATS page, explicitly enables a service, and inspects one progressive definition", async () => {
-    const { api } = installDesktopApi();
+    const { api } = installAdvertisedRatsApi();
     const user = userEvent.setup();
     render(<App />);
 
@@ -3308,7 +5564,7 @@ describe("desktop GUI interactions", () => {
   });
 
   it("keeps the RATS page compatible with a legacy core state", async () => {
-    installDesktopApi({ legacyRats: true });
+    const { request } = installAdvertisedRatsApi({ legacyRats: true });
     const user = userEvent.setup();
     render(<App />);
 
@@ -3320,10 +5576,11 @@ describe("desktop GUI interactions", () => {
     // as a failure.
     expect(screen.queryByRole("button", { name: "定义新提供者" })).toBeNull();
     expect(screen.queryByText(/ratsStateCached/)).toBeNull();
+    expect(request.mock.calls.some(([action]) => action === "ratsStateCached")).toBe(false);
   });
 
   it("defines a custom RATS provider from the GUI, keeps the draft when the core refuses it, then removes it", async () => {
-    const { api } = installDesktopApi();
+    const { api } = installAdvertisedRatsApi();
     const user = userEvent.setup();
     render(<App />);
 
@@ -3392,7 +5649,7 @@ describe("desktop GUI interactions", () => {
     // The core returns the effective registry sorted by id, so a definition the
     // settings file already holds can be the first entry at first paint -- when
     // nothing is selected yet and the default is being chosen.
-    const { api } = installDesktopApi({
+    const { api } = installAdvertisedRatsApi({
       ratsCustomProviders: [{
         schema: "reverie.rats.custom-provider/1",
         providerId: "acme.toolhost",
@@ -3428,7 +5685,7 @@ describe("desktop GUI interactions", () => {
   });
 
   it("confirms one discovered service item by item against a fresh scan", async () => {
-    installDesktopApi();
+    installAdvertisedRatsApi();
     const user = userEvent.setup();
     render(<App />);
 
@@ -3466,7 +5723,7 @@ describe("desktop GUI interactions", () => {
       status: { running: true, next_cursor: 2, output: { running: true } },
       events: [{ sequence: 1, type: "task.started", timestamp_utc: "2026-07-29T12:00:02Z", payload: { tool: "run.play" } }],
     };
-    const { api } = installDesktopApi({
+    const { api } = installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({
         ...state,
         services: [
@@ -3523,7 +5780,7 @@ describe("desktop GUI interactions", () => {
       provider_id: "reverie.engine", service_id: "rats-4242-testservice", task_id: "cancel-lost",
       tool: "run.play", status: { running: true },
     };
-    const { api } = installDesktopApi({
+    const { api } = installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({ ...state, services: state.services.map((service) => ({ ...service, enabled: true, connection: "connected", sessionActive: true })) }),
       ratsTasks: () => [{ ...task, cancelled: false, status: { running: !completed } }],
       ratsTaskStatus: () => ({ running: !completed, output: { running: !completed } }),
@@ -3584,6 +5841,78 @@ describe("desktop GUI interactions", () => {
     await waitFor(() => expect(api.setUiPreferences).toHaveBeenCalledWith({ sidebarWidth: 268 }));
   });
 
+  it("cancels a side pane drag without persisting draft geometry", async () => {
+    const { api } = installDesktopApi();
+    const { container } = render(<App />);
+    const shell = await waitFor(() => {
+      const element = container.querySelector<HTMLElement>(".app-shell");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    const handle = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".sidebar-resizer");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    await waitFor(() => expect(shell.style.getPropertyValue("--sidebar-width")).toBe("268px"));
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 268 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 352 });
+    await waitFor(() => expect(shell.style.getPropertyValue("--sidebar-width")).toBe("352px"));
+    fireEvent.pointerCancel(handle, { pointerId: 1 });
+    expect(shell.classList.contains("pane-resizing")).toBe(false);
+    await waitFor(() => expect(shell.style.getPropertyValue("--sidebar-width")).toBe("268px"));
+    expect(api.setUiPreferences).not.toHaveBeenCalledWith(expect.objectContaining({ sidebarWidth: expect.anything() }));
+    fireEvent.pointerUp(handle, { pointerId: 1, clientX: 400 });
+    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("268px");
+
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    await waitFor(() => expect(api.setUiPreferences).toHaveBeenCalledWith({ sidebarWidth: 284 }));
+
+    const inspector = container.querySelector<HTMLElement>(".inspector-resizer")!;
+    expect(inspector).not.toBeNull();
+    expect(shell.style.getPropertyValue("--inspector-width")).toBe("620px");
+    fireEvent.pointerDown(inspector, { button: 0, pointerId: 4, clientX: -620 });
+    fireEvent.pointerMove(inspector, { pointerId: 4, clientX: -425 });
+    expect(shell.style.getPropertyValue("--inspector-width")).toBe("425px");
+    fireEvent.pointerCancel(inspector, { pointerId: 4 });
+    expect(shell.style.getPropertyValue("--inspector-width")).toBe("620px");
+    expect(api.setUiPreferences).not.toHaveBeenCalledWith(expect.objectContaining({ inspectorWidth: expect.anything() }));
+  });
+
+  it("keeps a side pane drag owned by its first pointer and cancels on capture loss", async () => {
+    const { api } = installDesktopApi();
+    const { container } = render(<App />);
+    const shell = await waitFor(() => {
+      const element = container.querySelector<HTMLElement>(".app-shell");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    await waitFor(() => expect(shell.style.getPropertyValue("--sidebar-width")).toBe("268px"));
+    const handle = container.querySelector<HTMLElement>(".sidebar-resizer")!;
+    expect(handle).not.toBeNull();
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 268 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 320 });
+    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("320px");
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 2, clientX: 320 });
+    fireEvent.pointerMove(handle, { pointerId: 2, clientX: 400 });
+    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("320px");
+    fireEvent.pointerUp(handle, { pointerId: 2, clientX: 400 });
+    fireEvent.pointerCancel(handle, { pointerId: 2 });
+    fireEvent.lostPointerCapture(handle, { pointerId: 2 });
+    expect(shell.classList.contains("pane-resizing")).toBe(true);
+    fireEvent.lostPointerCapture(handle, { pointerId: 1 });
+    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("268px");
+    expect(shell.classList.contains("pane-resizing")).toBe(false);
+    expect(api.setUiPreferences).not.toHaveBeenCalledWith(expect.objectContaining({ sidebarWidth: expect.anything() }));
+
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 3, clientX: 268 });
+    fireEvent.pointerMove(handle, { pointerId: 3, clientX: 340 });
+    fireEvent.pointerUp(handle, { pointerId: 3, clientX: 340 });
+    fireEvent.lostPointerCapture(handle, { pointerId: 3 });
+    await waitFor(() => expect(api.setUiPreferences).toHaveBeenCalledWith({ sidebarWidth: 340 }));
+    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("340px");
+  });
+
   it("reports every registered RATS provider on the RTP page, live or not", async () => {
     const engineTask: RatsTaskRecord = {
       provider_id: "reverie.engine",
@@ -3596,7 +5925,7 @@ describe("desktop GUI interactions", () => {
       events: [],
     };
     const secondTask: RatsTaskRecord = { ...engineTask, provider_id: "reverie.second", service_id: "rats-second", task_id: "task-second-1", tool: "run.play" };
-    installDesktopApi({
+    installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({
         ...state,
         supportedProviders: [
@@ -3645,7 +5974,7 @@ describe("desktop GUI interactions", () => {
   });
 
   it("expands the RTP provider board's contract detail only once it is ticked", async () => {
-    const { api } = installDesktopApi({
+    const { api } = installAdvertisedRatsApi({
       ratsCustomProviders: [{
         schema: "reverie.rats.custom-provider/1",
         providerId: "studio.blender",
@@ -3735,7 +6064,7 @@ describe("desktop GUI interactions", () => {
     let activeRequests = 0;
     let maximumConcurrentRequests = 0;
     let taskRequests = 0;
-    installDesktopApi({
+    installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({
         ...state,
         services: state.services.map((service) => ({
@@ -3782,7 +6111,7 @@ describe("desktop GUI interactions", () => {
 
   it("clears stale RTP task detail and reports a detail request failure", async () => {
     let failStatus = false;
-    installDesktopApi({
+    installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({
         ...state,
         services: state.services.map((service) => ({ ...service, enabled: true, connection: "connected", sessionActive: true })),
@@ -3813,7 +6142,7 @@ describe("desktop GUI interactions", () => {
 
   it("bounds retained RTP task logs to the latest 64 Ki characters", async () => {
     let logRequest = 0;
-    installDesktopApi({
+    installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({
         ...state,
         services: state.services.map((service) => ({ ...service, enabled: true, connection: "connected", sessionActive: true })),
@@ -3860,7 +6189,7 @@ describe("desktop GUI interactions", () => {
       status: { running, next_cursor: 0, output: { running } },
       events: [],
     });
-    installDesktopApi({
+    installAdvertisedRatsApi({
       ratsStateTransform: (state) => ({
         ...state,
         services: state.services.map((service) => ({
@@ -4099,6 +6428,61 @@ describe("desktop GUI interactions", () => {
     expect(await screen.findByText("使用中")).toBeTruthy();
   });
 
+  it("targets the displayed custom provider when changing conversation reasoning", async () => {
+    const initialState = structuredClone(desktopState);
+    const reasoning: ModelSource["selected_reasoning"] = {
+      control: "effort",
+      options: [
+        { id: "low", label: "Fixture low" },
+        { id: "high", label: "Fixture high" },
+      ],
+      value: "low",
+    };
+    const provider = customProviderRecord({ active: true, reasoning_effort: "low" });
+    initialState.models.active_source = "custom";
+    initialState.models.active_model = { id: provider.selected_model_id, display_name: provider.selected_model_display_name, provider: provider.format };
+    initialState.models.sources = [
+      ...initialState.models.sources.map(source => ({ ...source, active: false })),
+      { id: "custom", display_name: "Custom Provider", active: true, selected_model_id: provider.selected_model_id,
+        selected_reasoning: reasoning, models: provider.models, config_fields: [], custom_providers: [provider] },
+    ];
+    const { request } = installDesktopApi({ initialState });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Fixture low" }));
+    await user.click(await screen.findByRole("button", { name: "Fixture high" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("selectModel", expect.objectContaining({
+      source: "custom", providerId: provider.id, modelId: provider.selected_model_id, reasoning: "high"
+    })));
+  });
+
+  it("serializes rapid custom model picks without applying or announcing an older reply", async () => {
+    const provider=customProviderRecord({active:false,selected_model_id:"",selected_model_display_name:""});
+    provider.models=provider.models.map(model=>({...model,context_limit:64_000,needs_context_limit:false}));
+    provider.model_context_limits={"xkiro-pro":64_000,"xkiro-lite":64_000};
+    const {request}=installDesktopApi({customProviders:[provider]});
+    const original=request.getMockImplementation()!;
+    let release!:()=>void;
+    request.mockImplementation(async (action,payload)=>{
+      if(action==="selectCustomProviderModel" && payload.modelId==="xkiro-pro") {
+        await new Promise<void>(resolve=>{release=resolve});
+      }
+      return original(action,payload);
+    });
+    const user=userEvent.setup();
+    render(<App/>);
+    await openCustomProviderPage(user);
+    await user.click(await screen.findByRole("button",{name:/xkiro-pro/}));
+    await waitFor(()=>expect(release).toBeTypeOf("function"));
+    await user.click(screen.getByRole("button",{name:/xkiro-lite/}));
+    expect(request.mock.calls.filter(([a])=>a==="selectCustomProviderModel").map(([,p])=>p.modelId)).toEqual(["xkiro-pro"]);
+    expect(screen.getByText(/正在切换至 xkiro-lite/)).toBeTruthy();
+    await act(async()=>release());
+    expect(await screen.findByText(/已切换到 xkiro-lite/)).toBeTruthy();
+    expect(screen.queryByText(/已切换到 xkiro-pro/)).toBeNull();
+    expect(request.mock.calls.filter(([a])=>a==="selectCustomProviderModel").map(([,p])=>p.modelId)).toEqual(["xkiro-pro","xkiro-lite"]);
+  });
+
   it("asks for a context limit the first time a model is chosen, then reuses it", async () => {
     const { request } = installDesktopApi({
       customProviders: [customProviderRecord({ active: false, selected_model_id: "" })],
@@ -4212,6 +6596,155 @@ describe("desktop GUI interactions", () => {
     expect(document.querySelectorAll(".transcript .message")).toHaveLength(180);
     expect(screen.queryByRole("button", { name: "加载更早的消息" })).toBeNull();
   });
+
+  it.each(["page", "tail", "current tail"] as const)("arbitrates an older history read (%s)", async delayed => {
+    const messages: SessionState["messages"] = Array.from({ length: 120 }, (_, index) => ({ role: "user", content: `Stable history ${index}` }));
+    const initialSession = { ...baseSession, total: 120, before: 60, revision: 1, messages: messages.slice(60) };
+    const { request, emitCoreEvent } = installDesktopApi({ initialSession });
+    const original = request.getMockImplementation()!;
+    const saved = { ...initialSession, revision: 3, messages: [...initialSession.messages.slice(0, -1), { role: "assistant", content: "Newest saved history" }] };
+    const response = (session: SessionState) => ({ type: "session", session, sessions: desktopState.sessions }) as never;
+    let releaseOld!: () => void;
+    const pending = new Promise<void>(resolve => { releaseOld = resolve; });
+    let firstPage = true;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.markRead) return response(saved);
+      if (action === "getSession" && typeof payload.before === "number") {
+        if (!firstPage) return response({ ...saved, before: null, messages: [{ role: "user", content: "Current earlier history" }] });
+        firstPage = false;
+        if (delayed === "page") await pending;
+        return response({ ...initialSession, revision: delayed === "page" ? 1 : 2, before: null, messages: [{ role: "user", content: "Outdated history page" }] });
+      }
+      if (action === "getSession" && payload.select === false && delayed !== "page") {
+        await pending;
+        return response({ ...initialSession, revision: 2, messages: [{ role: "assistant", content: delayed === "current tail" ? "Updated history tail" : "Outdated history tail" }] });
+      }
+      return original(action, payload);
+    });
+
+    render(<App />);
+    await screen.findByText("Stable history 119");
+    const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "加载更早的消息" });
+    fireEvent.click(button());
+    if (delayed === "page") {
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", expect.objectContaining({ before: 60 })));
+    } else {
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", { projectRoot: "C:/workspace", sessionId: baseSession.id, select: false }));
+    }
+
+    if (delayed === "current tail") {
+      await act(async () => releaseOld());
+      expect(screen.getByText("Updated history tail")).toBeTruthy();
+      expect(screen.queryByText("Stable history 119")).toBeNull();
+      expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+      return;
+    }
+
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, run_id: "fixture-history" };
+    act(() => {
+      emitCoreEvent({ type: "run.started", ...scope });
+      emitCoreEvent({ type: "conversation.saved", ...scope, state: "completed" });
+    });
+    await screen.findByText("Newest saved history");
+    await act(async () => releaseOld());
+    expect(screen.getByText("Newest saved history")).toBeTruthy();
+    expect(screen.queryByText("Outdated history page")).toBeNull();
+    expect(screen.queryByText("Outdated history tail")).toBeNull();
+
+    await waitFor(() => expect(button().disabled).toBe(false));
+    const pageCalls = () => request.mock.calls.filter(([action, payload]) => action === "getSession" && typeof payload.before === "number");
+    expect(pageCalls()).toHaveLength(1);
+    const transcript = document.querySelector<HTMLElement>(".transcript")!;
+    transcript.scrollTop = 20;
+    fireEvent.scroll(transcript);
+    await waitFor(() => expect(pageCalls()).toHaveLength(2));
+    expect(await screen.findByText("Current earlier history")).toBeTruthy();
+    expect(screen.getByText("Newest saved history")).toBeTruthy();
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+
+  it("stops paging a superseded history refresh after the current page settles", async () => {
+    const initialSession = { ...baseSession, total: 120, before: 60, revision: 1, messages: [{ role: "user", content: "Original paged session" }] };
+    const { request, emitDesktopEvent } = installDesktopApi({ initialSession });
+    const original = request.getMockImplementation()!;
+    const response = (session: SessionState) => ({ type: "session", session, sessions: desktopState.sessions }) as never;
+    let releaseGap!: () => void;
+    const heldGap = new Promise<void>(resolve => { releaseGap = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action !== "getSession") return original(action, payload);
+      if (payload.assistantId === "aio") return response({ ...baseSession, id: "other-session", name: "Other session", before: null, metadata: { assistant_id: "aio" }, messages: [{ role: "user", content: "Other session transcript" }] });
+      if (payload.before === 60) return response({ ...initialSession, before: null, revision: 2 });
+      if (payload.before === 240) {
+        await heldGap;
+        return response({ ...initialSession, before: 180, revision: 2 });
+      }
+      if (payload.before === 180) return response({ ...initialSession, before: 120, revision: 2 });
+      if (payload.select === false) return response({ ...initialSession, before: 240, total: 300, revision: 2 });
+      return original(action, payload);
+    });
+
+    render(<App />);
+    await screen.findByText("Original paged session");
+    fireEvent.click(document.querySelector(".history-load-earlier")!);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", expect.objectContaining({ before: 240, sessionId: baseSession.id })));
+    act(() => emitDesktopEvent({ type: "aio.open", project_root: "C:/workspace", session_id: "other-session" }));
+    await screen.findByText("Other session transcript");
+
+    await act(async () => releaseGap());
+    expect(request).not.toHaveBeenCalledWith("getSession", expect.objectContaining({ before: 180, sessionId: baseSession.id }));
+    expect(screen.getByText("Other session transcript")).toBeTruthy();
+    expect(screen.queryByText("Original paged session")).toBeNull();
+  });
+
+
+  it.each([false, true])("keeps keyboard history retry available without stealing focus (moved=%s)", async moveFocus => {
+    const messages: SessionState["messages"] = Array.from({ length: 120 }, (_, index) => ({ role: "user", content: `Keyboard paged record ${index}` }));
+    const initialSession = { ...baseSession, messages: messages.slice(60), before: 60, total: 120, revision: 1 };
+    const { request } = installDesktopApi({ initialSession });
+    const original = request.getMockImplementation()!;
+    let rejectFirst!: (error: Error) => void;
+    const firstResponse = new Promise<never>((_, reject) => { rejectFirst = reject; });
+    let pageAttempts = 0;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.before === 60) {
+        if (++pageAttempts === 1) return firstResponse;
+        return { type: "session", session: { ...initialSession, before: null, messages: messages.slice(0, 60) }, sessions: desktopState.sessions };
+      }
+      return original(action, payload);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("Keyboard paged record 119");
+    const button = document.querySelector<HTMLButtonElement>(".history-load-earlier")!;
+    const other = screen.getByRole("button", { name: "\u8bbe\u7f6e" });
+    button.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(pageAttempts).toBe(1));
+    expect(button).toBe(document.activeElement);
+    // A native disabled control loses focus in the desktop browser.
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    await user.keyboard("{Enter}");
+    expect(pageAttempts).toBe(1);
+    if (moveFocus) other.focus();
+
+    await act(async () => rejectFirst(new Error("Simulated earlier history read failure")));
+    expect(await screen.findByText(/Simulated earlier history read failure/)).toBeTruthy();
+    expect(screen.getByText("Keyboard paged record 119")).toBeTruthy();
+    expect(screen.queryByText("Keyboard paged record 0")).toBeNull();
+    expect(document.activeElement).toBe(moveFocus ? other : button);
+    expect(button.getAttribute("aria-disabled")).toBeNull();
+    expect(button.getAttribute("aria-busy")).toBeNull();
+    if (moveFocus) button.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("Keyboard paged record 0")).toBeTruthy();
+    expect(pageAttempts).toBe(2);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
 
   it("renders long history in batches while keeping every earlier record accessible", async () => {
     const messages: SessionState["messages"] = Array.from({ length: 180 }, (_, index) => ({ role: "user", content: `History record ${index}` }));
@@ -4371,7 +6904,7 @@ describe("desktop GUI interactions", () => {
     await user.click(reasoning.querySelector("summary")!);
     link.focus();
     await act(async () => releasePrompt());
-    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "暂停回复" })).toBeNull());
     expect(screen.getByRole("link", { name: "streamed reference" })).toBe(link);
     expect(container.querySelector(".reasoning-block")).toBe(reasoning);
     expect(reasoning.open).toBe(true);
@@ -4398,6 +6931,92 @@ describe("desktop GUI interactions", () => {
       ["getContextUsage", expect.objectContaining({ sessionId: searchSession.id })],
     ]);
   });
+
+  it("P06 guarded: reads new project context before the abandoned same-session read settles", async () => {
+    const a = desktopState.workspace.project_root;
+    const b = "C:/p06-synthetic-other-project";
+    const options: Parameters<typeof installDesktopApi>[0] = {
+      initialState: desktopState, initialPreferences: { recentProjects: [a, b] },
+    };
+    const { api, request } = installDesktopApi(options);
+    const original = request.getMockImplementation()!;
+    let release: (value: unknown) => void = () => {};
+    const held = new Promise(resolve => { release = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "runPrompt" || action === "compactContext") throw new Error("No model or compaction is permitted in this mock");
+      if (action === "getContextUsage") {
+        if (payload.projectRoot === a) return await held as never;
+        if (payload.projectRoot === b) return { type: "context.usage", usage: { ...nativeContextUsage(7), session_id: baseSession.id } };
+        throw new Error("Unexpected inspection owner");
+      }
+      return original(action, payload);
+    });
+    api.switchWorkspace.mockImplementationOnce(async () => {
+      options.initialState = { ...desktopState, workspace: { ...desktopState.workspace, project_root: b, project_name: "P06 synthetic B" } };
+      return b;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getContextUsage", { projectRoot: a, sessionId: baseSession.id }));
+    try {
+      await user.click(screen.getByRole("button", { name: "p06-synthetic-other-project" }));
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", { projectRoot: b, sessionId: baseSession.id }));
+      await waitFor(() => expect(request).toHaveBeenCalledWith("getContextUsage", { projectRoot: b, sessionId: baseSession.id }));
+      await screen.findByRole("button", { name: /7%/ });
+    } finally {
+      await act(async () => release({ type: "context.usage", usage: { ...nativeContextUsage(99), session_id: baseSession.id } }));
+    }
+    expect(screen.getByRole("button", { name: /7%/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /99%/ })).toBeNull();
+  });
+
+  it("P06 guarded: renders the saved count throughout progress and resets only on a terminal receipt", async () => {
+    let completed = false;
+    const usage = (n: number) => ({ ...nativeContextUsage(7), compaction_policy: {
+      mode: "assistant_messages" as const, original_assistant_messages: n, threshold: 95, boundary_sequence: n ? 0 : 20,
+    } });
+    const { request, emitCoreEvent } = installDesktopApi({ contextUsage: usage(17) });
+    const original = request.getMockImplementation()!;
+    let release: () => void = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "runPrompt") throw new Error("No model request is permitted in this mock");
+      if (action === "getContextUsage") return { type: "context.usage", usage: usage(completed ? 0 : 17) };
+      if (action === "compactContext") {
+        await held;
+        return { ...await original(action, payload), usage: usage(0) } as never;
+      }
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.hover(await screen.findByRole("button", { name: /7%/ }));
+    await screen.findByText(/17 \/ 95/);
+    await user.click(screen.getByRole("button", { name: "打开工作面板" }));
+    await user.click(screen.getByRole("button", { name: "上下文" }));
+    await user.click(await screen.findByRole("button", { name: "压缩上下文" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("compactContext", expect.anything()));
+    const [, payload] = request.mock.calls.find(([action]) => action === "compactContext")!;
+    const scope = { project_root: payload.projectRoot, session_id: payload.sessionId, run_id: payload.runId };
+    try {
+      await act(async () => {
+        emitCoreEvent({ type: "context.compaction.started", attempt: 1, ...scope });
+        emitCoreEvent({ type: "assistant.delta", text: "a mock stream attempt is not a saved message", ...scope });
+        emitCoreEvent({ type: "context.compaction.started", attempt: 2, ...scope });
+        emitCoreEvent({ type: "context.compaction.finished", changed: true, ...scope });
+      });
+      await user.hover(screen.getByRole("button", { name: /7%/ }));
+      expect(screen.getByText(/17 \/ 95/)).toBeTruthy();
+      expect(screen.queryByText(/18 \/ 95|0 \/ 95/)).toBeNull();
+    } finally {
+      completed = true;
+      await act(async () => release());
+    }
+    await user.hover(await screen.findByRole("button", { name: /7%/ }));
+    expect(await screen.findByText(/0 \/ 95/)).toBeTruthy();
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
 
   it("ignores a context reading that finishes after navigation", async () => {
     const { api } = installDesktopApi();
@@ -4456,6 +7075,35 @@ describe("desktop GUI interactions", () => {
     expect(document.querySelector('.conversation-header')?.textContent).toContain(baseSession.name);
   });
 
+  it("withdraws the export format menu when a desktop notification opens a same-ID text session with a different owner", async () => {
+    const { request, api, emitDesktopEvent } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.assistantId === "aio") {
+        return { type: "session", session: { ...baseSession, name: "Same-ID notified conversation", metadata: { assistant_id: "aio" } }, sessions: desktopState.sessions };
+      }
+      return original(action, payload);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    const exportButton = () => screen.getByRole("button", { name: "\u5bfc\u51fa\u4f1a\u8bdd" });
+    await screen.findByRole("button", { name: "\u5bfc\u51fa\u4f1a\u8bdd" });
+    await user.click(exportButton());
+    expect(await screen.findByRole("button", { name: "\u5bfc\u51fa JSON" })).toBeTruthy();
+
+    act(() => emitDesktopEvent({ type: "notification.open", notification: { projectRoot: "C:/workspace", sessionId: baseSession.id, assistantId: "aio" } }));
+    await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("Same-ID notified conversation"));
+    expect(exportButton().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: "\u5bfc\u51fa JSON" })).toBeNull();
+    expect(api.exportSession).not.toHaveBeenCalled();
+
+    await user.click(exportButton());
+    await user.click(await screen.findByRole("button", { name: "\u5bfc\u51fa JSON" }));
+    await waitFor(() => expect(api.exportSession).toHaveBeenCalledExactlyOnceWith({ projectRoot: "C:/workspace", sessionId: baseSession.id, assistantId: "aio", format: "json" }));
+  });
+
+
   it.each(['Markdown', 'JSON'])('exports the complete session as %s with explicit ownership and keeps the draft', async (format) => {
     const { api } = installDesktopApi();
     render(<App />); await screen.findByRole('button', { name: '命令面板' });
@@ -4479,7 +7127,7 @@ describe("desktop GUI interactions", () => {
     const option = screen.getByRole('button', { name: '导出 Markdown' });
     fireEvent.click(option); fireEvent.click(option);
     await waitFor(() => expect(api.exportSession).toHaveBeenCalledExactlyOnceWith({ projectRoot: 'C:/workspace', sessionId: 'aio-mainline', assistantId: 'aio', format: 'markdown' }));
-    expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: '导出会话' }).getAttribute('aria-disabled')).toBe('true');
     await act(async () => finish(null));
     expect(api.exportSession).toHaveBeenCalledTimes(1);
   });
@@ -4492,7 +7140,7 @@ describe("desktop GUI interactions", () => {
       fireEvent.click(screen.getByRole('button', { name: '导出会话' }));
       fireEvent.click(screen.getByRole('button', { name: '导出 JSON' }));
       await waitFor(() => expect(api.exportSession).toHaveBeenCalledTimes(i + 1));
-      await waitFor(() => expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('disabled')).toBe(false));
+      await waitFor(() => expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('aria-disabled')).toBe(false));
     }
     await screen.findByText('Export disk full');
     expect(screen.queryByText('会话已导出到 C:/exports/reverie-export-test')).toBeNull();
@@ -4506,7 +7154,7 @@ describe("desktop GUI interactions", () => {
     fireEvent.click(screen.getByRole('button', { name: '导出会话' }));
     fireEvent.click(screen.getByRole('button', { name: '导出 JSON' }));
     await waitFor(() => expect(api.exportSession).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole('button', { name: '导出会话' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: '导出会话' }).getAttribute('aria-disabled')).toBe('true');
     const row = [...document.querySelectorAll('.session-item')].find(item => item.getAttribute('title') === searchSession.name)!;
     fireEvent.click(row); await screen.findByText('Investigate cache invalidation');
     const composer = document.querySelector('.composer textarea') as HTMLTextAreaElement;
@@ -4515,6 +7163,105 @@ describe("desktop GUI interactions", () => {
     expect(api.exportSession.mock.calls[0][0]).toEqual({ projectRoot: 'C:/workspace', sessionId: baseSession.id, format: 'json' });
     expect(document.querySelector('.conversation-header')?.textContent).toContain(searchSession.name);
     expect(composer.value).toBe('New conversation draft');
+  });
+
+  function prepareRejectedKeyboardExport() {
+    const { api } = installDesktopApi();
+    let fail!: (reason: Error) => void;
+    api.exportSession.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    const user = userEvent.setup();
+    render(<App />);
+    const rejectDestination = async () => {
+      await act(async () => { fail(new Error("Synthetic export destination no longer exists")); });
+      const message = await screen.findByText("Synthetic export destination no longer exists");
+      expect(message.closest("[role=alert]")).toBeTruthy();
+      expect(screen.queryByText("会话已导出到 C:/exports/reverie-export-test")).toBeNull();
+    };
+    return { api, user, rejectDestination };
+  }
+
+  it.each(["Markdown", "JSON"] as const)("export focus on destination failure permits a deliberate %s keyboard retry", async format => {
+    const { api, user, rejectDestination } = prepareRejectedKeyboardExport();
+    await screen.findByRole("button", { name: "命令面板" });
+    const opener = screen.getByRole("button", { name: "导出会话" });
+    const selectFormat = format === "JSON" ? "{End}" : "{Home}";
+    opener.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(selectFormat);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "导出 " + format }));
+    await user.keyboard("{Enter}");
+    expect(api.exportSession).toHaveBeenCalledExactlyOnceWith({
+      projectRoot: "C:/workspace", sessionId: baseSession.id, format: format === "JSON" ? "json" : "markdown",
+    });
+    expect(document.activeElement).toBe(opener);
+    expect(opener.getAttribute("aria-disabled")).toBe("true");
+    expect(opener.getAttribute("aria-busy")).toBe("true");
+    await user.keyboard("{Enter} ");
+    fireEvent.click(opener);
+    expect(screen.queryByRole("button", { name: "导出 Markdown" })).toBeNull();
+    expect(api.exportSession).toHaveBeenCalledTimes(1);
+    await rejectDestination();
+    expect(opener.hasAttribute("aria-disabled")).toBe(false);
+    expect(opener.hasAttribute("aria-busy")).toBe(false);
+    expect(document.activeElement === opener, "failed keyboard export should leave a working retry focus rather than document.body").toBe(true);
+    await user.keyboard("{Enter}");
+    await user.keyboard(selectFormat);
+    await user.keyboard("{Enter}");
+    expect(api.exportSession).toHaveBeenCalledTimes(2);
+    expect(api.exportSession.mock.calls[1][0]).toEqual(api.exportSession.mock.calls[0][0]);
+    await screen.findByText("会话已导出到 C:/exports/reverie-export-test");
+  });
+
+  it("export focus on destination failure never takes back focus the user moved to the draft", async () => {
+    const { api, user, rejectDestination } = prepareRejectedKeyboardExport();
+    await screen.findByRole("button", { name: "命令面板" });
+    const opener = screen.getByRole("button", { name: "导出会话" });
+    opener.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard("{Enter}");
+    expect(api.exportSession).toHaveBeenCalledTimes(1);
+    const composer = document.querySelector(".composer textarea") as HTMLTextAreaElement;
+    await user.click(composer);
+    await user.type(composer, "仍在写的草稿");
+    await rejectDestination();
+    expect(document.activeElement).toBe(composer);
+    expect(composer.value).toBe("仍在写的草稿");
+    expect(api.exportSession).toHaveBeenCalledTimes(1);
+  });
+
+
+  it.each(["succeeded", "failed"] as const)("export focus across owner changes ignores a late %s ACK for the old conversation", async result => {
+    const { api } = installDesktopApi();
+    let resolve!: (value: { directory: string; files: string[]; messageCount: number; revision: number }) => void;
+    let reject!: (reason: Error) => void;
+    api.exportSession.mockImplementationOnce(() => new Promise((done, fail) => { resolve = done; reject = fail; }));
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    const priorOpener = screen.getByRole("button", { name: "导出会话" });
+    priorOpener.focus();
+    await user.keyboard("{Enter}{End}{Enter}");
+    expect(api.exportSession).toHaveBeenCalledExactlyOnceWith({ projectRoot: "C:/workspace", sessionId: baseSession.id, format: "json" });
+
+    const row = [...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === searchSession.name)!;
+    await user.click(row);
+    await screen.findByText("Investigate cache invalidation");
+    const composer = document.querySelector(".composer textarea") as HTMLTextAreaElement;
+    await user.click(composer);
+    await user.type(composer, "新会话草稿保持焦点");
+
+    await act(async () => {
+      if (result === "succeeded") {
+        resolve({ directory: "C:/synthetic/export", files: ["session.json"], messageCount: 2, revision: 1 });
+      } else {
+        reject(new Error("Old synthetic export destination is unavailable"));
+      }
+    });
+    await screen.findByText(result === "succeeded" ? "会话已导出到 C:/synthetic/export" : "Old synthetic export destination is unavailable");
+    expect(document.activeElement).toBe(composer);
+    expect(composer.value).toBe("新会话草稿保持焦点");
+    expect(document.querySelector(".conversation-header")?.textContent).toContain(searchSession.name);
+    expect(api.exportSession).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the current transcript and draft when a different conversation is deleted',async()=>{
@@ -4628,6 +7375,145 @@ describe("desktop GUI interactions", () => {
     const fetches = request.mock.calls.filter(([action]) => action === "getSession");
     expect(fetches.length).toBe(4);
   });
+
+
+  it("does not let an older cached ordinary resume read override the current terminal reply", async () => {
+    const saved: SessionState = {
+      ...baseSession, revision: 17, total: 1, before: null,
+      messages: [{ role: "user", content: "Ordinary task before cached terminal race" }],
+      metadata: { prompt_run: { run_id: "cached-ordinary-race", state: "interrupted" } },
+    };
+    const { request } = installDesktopApi({ initialSession: saved });
+    const ordinary = request.getMockImplementation()!;
+    let finishResume!: () => void, releaseOldRead!: () => void;
+    const terminal = new Promise<void>(resolve => { finishResume = resolve; });
+    const stale = new Promise<void>(resolve => { releaseOldRead = resolve; });
+    let holdReturn = false;
+    const oldRead = vi.fn();
+    const terminalHistory = vi.fn();
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.sessionId === saved.id) {
+        if (payload.select === false && payload.markRead === true) {
+          terminalHistory(payload);
+          return { type: "session", session: {
+            ...saved, metadata: { prompt_run: { run_id: "cached-ordinary-race", state: "cancelled" } },
+          }, sessions: desktopState.sessions } as never;
+        }
+        if (holdReturn) {
+          oldRead(payload);
+          await stale;
+        }
+        return { type: "session", session: saved, sessions: desktopState.sessions } as never;
+      }
+      if (action !== "resumePrompt") return ordinary(action, payload);
+      await terminal;
+      const response = await ordinary(action, payload);
+      const reply = response as Extract<typeof response, { result: { success: boolean } }>;
+      return { ...reply, result: { ...reply.result, success: false, state: "cancelled", error: "Run cancelled.", output_text: "" } };
+    });
+    const user = userEvent.setup();
+    const open = (name: string) => {
+      const row = [...document.querySelectorAll(".session-item")].find(item => item.textContent?.includes(name));
+      if (!row) throw new Error("No owned session row for " + name);
+      return user.click(row);
+    };
+    render(<App />);
+    await screen.findByText("Ordinary task before cached terminal race");
+    await user.click(screen.getByRole("button", { name: "继续任务" }));
+    await waitFor(() => expect(request.mock.calls.filter(([action]) => action === "resumePrompt")).toHaveLength(1));
+    await open(searchSession.name);
+    await screen.findByText("Investigate cache invalidation");
+    holdReturn = true;
+    await open(saved.name);
+    await waitFor(() => expect(oldRead).toHaveBeenCalledWith({ sessionId: saved.id, projectRoot: "C:/workspace" }));
+    await act(async () => finishResume());
+    expect(await screen.findByText("已停止")).toBeTruthy();
+    expect(terminalHistory).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "继续任务" })).toBeNull();
+    await act(async () => releaseOldRead());
+    expect(screen.queryByRole("button", { name: "继续任务" })).toBeNull();
+    expect(screen.getByText("已停止")).toBeTruthy();
+    expect(request.mock.calls.filter(([action]) => action === "resumePrompt")).toHaveLength(1);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it("keeps newer Settings focus when a cached conversation finishes loading", async () => {
+    const { request } = installDesktopApi();
+    const normal = request.getMockImplementation()!;
+    let held = false;
+    let release: (() => void) | undefined;
+    request.mockImplementation(async (action, payload) => {
+      const shouldHold = held && action === "getSession" && payload?.sessionId === searchSession.id;
+      if (shouldHold) held = false;
+      const result = await normal(action, payload);
+      if (shouldHold) await new Promise<void>(resolve => { release = resolve; });
+      return result;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    const open = (name: string) => user.click([...document.querySelectorAll(".session-item")]
+      .find(row => row.getAttribute("title") === name)!);
+    const draft = () => document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+
+    fireEvent.change(draft(), { target: { value: "A 的独立草稿" } });
+    await open(searchSession.name);
+    await screen.findByText("Investigate cache invalidation");
+    fireEvent.change(draft(), { target: { value: "B 的独立草稿" } });
+    await open(baseSession.name);
+    expect(draft().value).toBe("A 的独立草稿");
+
+    held = true;
+    await open(searchSession.name);
+    await waitFor(() => expect(release).toBeTypeOf("function"));
+    expect(draft().value).toBe("B 的独立草稿");
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    const appearance = screen.getByRole("button", { name: "外观" });
+    await user.click(appearance);
+    expect(document.activeElement).toBe(appearance);
+
+    await act(async () => release!());
+    expect(screen.getByRole("button", { name: "外观" })).toBe(appearance);
+    expect(document.activeElement).toBe(appearance);
+    expect(document.querySelector(".composer textarea")).toBeNull();
+
+    await open(searchSession.name);
+    expect(draft().value).toBe("B 的独立草稿");
+    await open(baseSession.name);
+    expect(draft().value).toBe("A 的独立草稿");
+    expect(request.mock.calls.some(([action]) => action === "runPrompt" || action === "resumePrompt")).toBe(false);
+  });
+
+
+
+  it("keeps later Settings open on the first visit to an uncached conversation", async () => {
+    const { request, releaseSession } = installDesktopApi({ gateSession: true });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "命令面板" });
+    const open = (name: string) => user.click([...document.querySelectorAll(".session-item")]
+      .find(row => row.getAttribute("title") === name)!);
+    const draft = () => document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    fireEvent.change(draft(), { target: { value: "A 的草稿不随首次打开迁移" } });
+
+    await open(searchSession.name);
+    expect(screen.getByText("正在切换会话")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    const appearance = screen.getByRole("button", { name: "外观" });
+    await user.click(appearance);
+
+    await act(async () => releaseSession());
+    expect(screen.getByRole("button", { name: "外观" })).toBe(appearance);
+    expect(document.activeElement).toBe(appearance);
+    expect(document.querySelector(".composer textarea")).toBeNull();
+
+    await open(searchSession.name);
+    expect(draft().value).toBe("");
+    await open(baseSession.name);
+    expect(draft().value).toBe("A 的草稿不随首次打开迁移");
+    await act(async () => releaseSession());
+  });
+
 
   it("lists every custom provider in the picker under the name the user gave it", async () => {
     const { request } = installDesktopApi({
@@ -4957,7 +7843,7 @@ describe("desktop GUI interactions", () => {
     });
     expect(await screen.findByText("Public evidence before Stop")).toBeTruthy();
     expect(screen.queryByText("Foreign owner summary")).toBeNull();
-    await user.click(screen.getByRole("button", { name: "停止" }));
+    await user.click(screen.getByRole("button", { name: assistantId ? "停止" : "暂停回复" }));
     expect(request).toHaveBeenCalledWith("stopPrompt", expect.objectContaining({ projectRoot: "C:/workspace", sessionId: baseSession.id, runId: "thinking-stop", ...(assistantId ? { assistantId } : {}) }));
     await act(async () => releasePrompt());
     expect(await screen.findByText("已停止")).toBeTruthy();
@@ -4970,12 +7856,216 @@ describe("desktop GUI interactions", () => {
     expect(document.querySelectorAll(".thinking-tool-summary")).toHaveLength(1);
   });
 
+  it("shows Stopped without a typing indicator while the post-stop history read is pending", async () => {
+    const { request, emitCoreEvent, releasePrompt } = installDesktopApi({
+      gatePrompt: true, initialPreferences: { language: "en-US" },
+    });
+    const original = request.getMockImplementation()!;
+    const historyReadStarted = vi.fn();
+    let releaseHistory!: () => void;
+    const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
+    let terminalReturned = false;
+    const partial = "Partial reply from the interrupted fixture";
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && terminalReturned && payload.sessionId === baseSession.id
+        && payload.projectRoot === "C:/workspace" && payload.select === false && payload.markRead === true) {
+        historyReadStarted();
+        await historyGate;
+      }
+      const response = await original(action, payload);
+      if (action !== "runPrompt") return response;
+      terminalReturned = true;
+      const run = response as Extract<typeof response, { result: { success: boolean } }>;
+      return { ...run, result: { ...run.result, success: false, state: "interrupted",
+        output_text: partial, error: "Synthetic requested interruption" } };
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    try {
+      const composer = await screen.findByRole("textbox", { name: /Test Model/ });
+      await user.type(composer, "Pause this synthetic reply{Enter}");
+      await waitFor(() => expect(request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({ sessionId: baseSession.id })));
+      const runId = "stop-before-history-readback";
+      act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: baseSession.id, run_id: runId }));
+      await user.click(await screen.findByRole("button", { name: "Pause reply" }));
+      expect(request).toHaveBeenCalledWith("stopPrompt", { projectRoot: "C:/workspace", sessionId: baseSession.id, runId, retainForResume: true });
+      expect(await screen.findByRole("button", { name: "Pausing" })).toBeTruthy();
+      expect(screen.queryByText("Stopped", { selector: ".live-message .live-status" })).toBeNull();
+
+      await act(async () => releasePrompt());
+      await waitFor(() => expect(historyReadStarted).toHaveBeenCalled());
+      const badge = await screen.findByText("Stopped", { selector: ".live-message .live-status" });
+      expect(badge.classList.contains("stopped")).toBe(true);
+      const liveReply = badge.closest("article.live-message")!;
+      expect(liveReply.textContent).toContain(partial);
+      expect(liveReply.querySelector(".typing")).toBeNull();
+      expect(request.mock.calls.filter(([action]) => ["runPrompt", "stopPrompt", "resumePrompt"].includes(action)).map(([action]) => action))
+        .toEqual(["runPrompt", "stopPrompt"]);
+    } finally {
+      await act(async () => { releasePrompt(); releaseHistory(); });
+    }
+  });
+
+  it("keeps a stopped turn separate from a failed history read after switching models", async () => {
+    const { request, releasePrompt, emitCoreEvent } = installDesktopApi({ gatePrompt: true });
+    const normal = request.getMockImplementation()!;
+    const readError = "History read temporarily unavailable";
+    const model = { id: "thinking-model", display_name: "Thinking Model", provider: "openai-chat" };
+    let failRead = false;
+    const rejectedRead = vi.fn();
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.markRead && failRead) {
+        rejectedRead();
+        throw new Error(readError);
+      }
+      if (action === "selectModel" && payload.modelId === model.id) return {
+        type: "model.selected", selected: { id: model.id },
+        models: { ...desktopState.models, active_model: model },
+        workspace: { ...desktopState.workspace, active_model: model },
+      };
+      const response = await normal(action, payload);
+      if (action !== "runPrompt") return response;
+      failRead = true;
+      const result = response as Extract<typeof response, { result: { success: boolean } }>;
+      return { ...result, result: { ...result.result, state: "interrupted", success: false, output_text: "Partial reply from Test Model", error: "Run stopped by user; resume is available." } };
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: /向 Test Model 提问/ }) as HTMLTextAreaElement;
+    await user.type(composer, "Please pause me{Enter}");
+    const runId = "stopped-with-refresh-error";
+    act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: baseSession.id, run_id: runId }));
+    await user.click(await screen.findByRole("button", { name: "暂停回复" }));
+    expect(request).toHaveBeenCalledWith("stopPrompt", { projectRoot: "C:/workspace", sessionId: baseSession.id, runId, retainForResume: true });
+    const stoppingControl = screen.getByRole("button", { name: "正在暂停" });
+    expect(stoppingControl).toHaveProperty("disabled", false);
+    expect(stoppingControl.getAttribute("aria-disabled")).toBe("true");
+    expect(stoppingControl.getAttribute("aria-busy")).toBe("true");
+    await user.click(screen.getByRole("button", { name: /Test Model/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "模型来源" }));
+    await user.click(dialog.getByRole("button", { name: /Thinking Model/ }));
+    await user.click(dialog.getByRole("button", { name: /高/ }));
+    const nextComposer = await screen.findByRole("textbox", { name: /向 Thinking Model 提问/ }) as HTMLTextAreaElement;
+    await act(async () => releasePrompt());
+    expect(rejectedRead).toHaveBeenCalledOnce();
+    expect(screen.getByText("Partial reply from Test Model")).toBeTruthy();
+    expect(await screen.findByText("已停止")).toBeTruthy();
+    expect(screen.queryByText("本轮出错")).toBeNull();
+    expect(screen.getByText(readError)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "继续任务" })).toHaveProperty("disabled", false);
+    expect(nextComposer.value).toBe("");
+    expect(screen.getByRole("textbox", { name: /向 Thinking Model 提问/ })).toBe(nextComposer);
+    expect(request.mock.calls.filter(([action]) => action === "runPrompt" || action === "resumePrompt")).toHaveLength(1);
+  });
+
+  describe("force stop ownership", () => {
+    const scope = { project_root: "C:/workspace", session_id: baseSession.id, run_id: "current-run" };
+    const owner = { projectRoot: scope.project_root, sessionId: scope.session_id, runId: scope.run_id };
+
+    async function openForceStop(stopLabel: string) {
+      const stop = await screen.findByRole("button", { name: stopLabel });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        fireEvent.click(stop);
+        await act(async () => { await vi.advanceTimersByTimeAsync(14_999); });
+        expect(screen.queryByRole("button", { name: "强制停止" })).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        fireEvent.click(screen.getByRole("button", { name: "强制停止" }));
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    const confirmForceStop = () => fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "强制停止" }));
+
+    it.each(["event", "receipt", "missing"] as const)("uses only a known run ID from the owning event or stop receipt (%s)", async source => {
+      const { api, request, emitCoreEvent, releasePrompt } = installDesktopApi({ gatePrompt: true });
+      const original = request.getMockImplementation()!;
+      request.mockImplementation(async (action, payload) => {
+        if (action === "stopPrompt") return { type: "run.control", state: "stopping", run_id: source === "receipt" ? scope.run_id : "" } as never;
+        return original(action, payload);
+      });
+      const user = userEvent.setup();
+      render(<App />);
+      await user.type(await screen.findByRole("textbox", { name: /向 Test Model 提问/ }), "wait for stop{Enter}");
+      await waitFor(() => expect(request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({ sessionId: baseSession.id })));
+      try {
+        if (source === "event") act(() => emitCoreEvent({ type: "run.started", ...scope }));
+        await openForceStop("暂停回复");
+        expect(request).toHaveBeenCalledWith("stopPrompt", {
+          projectRoot: owner.projectRoot, sessionId: owner.sessionId, retainForResume: true,
+          ...(source === "event" ? { runId: owner.runId } : {}),
+        });
+        expect(api.cancel).not.toHaveBeenCalled();
+        if (source === "missing") {
+          expect(screen.queryByRole("alertdialog")).toBeNull();
+          expect(screen.getByText("无法确认当前任务，已取消强制停止。")).toBeTruthy();
+          expect(api.cancel).not.toHaveBeenCalled();
+        } else {
+          confirmForceStop();
+          expect(api.cancel).toHaveBeenCalledExactlyOnceWith(owner);
+        }
+      } finally {
+        await act(async () => releasePrompt());
+      }
+    });
+
+    it("does not force stop a replacement run in the same session through an old confirmation", async () => {
+      const { api, emitCoreEvent } = installDesktopApi();
+      render(<App />);
+      await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+      act(() => emitCoreEvent({ type: "run.started", ...scope, prompt: "Original host run" }));
+      await openForceStop("停止");
+      expect(screen.getByRole("alertdialog")).toBeTruthy();
+      await act(async () => {
+        emitCoreEvent({ type: "conversation.saved", ...scope, state: "cancelled" });
+        emitCoreEvent({ type: "run.started", ...scope, run_id: "replacement", prompt: "New host run" });
+      });
+      expect(await screen.findByText("New host run", { selector: ".user-text" })).toBeTruthy();
+      if (screen.queryByRole("alertdialog")) confirmForceStop();
+      expect(api.cancel).not.toHaveBeenCalled();
+    });
+
+    it.each(["stay", "switch"] as const)("keeps a rejected AiO force stop scoped to its current owner (%s)", async focus => {
+      const { api, request, emitCoreEvent, emitDesktopEvent } = installDesktopApi();
+      const original = request.getMockImplementation()!;
+      request.mockImplementation(async (action, payload) => {
+        if (action === "getSession" && payload.assistantId === "aio") return { type: "session", session: {
+          ...baseSession, name: "AiO shared session", metadata: { assistant_id: "aio" },
+        }, sessions: desktopState.sessions } as never;
+        return original(action, payload);
+      });
+      const error = "Another operation still uses this kernel.";
+      let reject!: (reason: Error) => void;
+      api.cancel.mockImplementationOnce(() => new Promise<never>((_, fail) => { reject = fail; }));
+      render(<App />);
+      await screen.findByRole("textbox", { name: /向 Test Model 提问/ });
+      act(() => emitDesktopEvent({ type: "aio.open", project_root: scope.project_root, session_id: baseSession.id }));
+      await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe("AiO shared session"));
+      act(() => emitCoreEvent({ type: "run.started", ...scope, assistant_id: "aio", prompt: "AiO host run" }));
+      await openForceStop("停止");
+      confirmForceStop();
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith({ ...owner, assistantId: "aio" });
+      if (focus === "switch") {
+        fireEvent.click([...document.querySelectorAll(".session-item")].find(item => item.getAttribute("title") === baseSession.name)!);
+        await waitFor(() => expect(document.querySelector(".conversation-header strong")?.textContent).toBe(baseSession.name));
+      }
+      await act(async () => reject(new Error(error)));
+      if (focus === "stay") expect(screen.getByText(error, { selector: ".persistent-error" })).toBeTruthy();
+      else expect(screen.queryByText(error)).toBeNull();
+      expect(screen.queryByText("已停止")).toBeNull();
+    });
+  });
+
   it("keeps Stop scoped to the selected assistant owner and leaves the run active on an owner error", async () => {
     const { request, releasePrompt, emitCoreEvent, emitDesktopEvent } = installDesktopApi({ gatePrompt: true });
     const original = request.getMockImplementation()!;
+    let releaseStop!: () => void;
+    const waiting = new Promise<void>(resolve => { releaseStop = resolve; });
     request.mockImplementation(async (action, payload) => {
       if (action === "getSession") return { type: "session", session: { ...baseSession, name: payload.assistantId ? "AiO shared session" : baseSession.name, metadata: payload.assistantId ? { assistant_id: "aio" } : {} }, sessions: desktopState.sessions } as never;
-      if (action === "stopPrompt") throw new Error("The selected run is no longer active.");
+      if (action === "stopPrompt") { await waiting; throw new Error("The selected run is no longer active."); }
       return original(action, payload);
     });
     const user = userEvent.setup();
@@ -4987,10 +8077,17 @@ describe("desktop GUI interactions", () => {
     await user.type(composer, "owner scoped stop{Enter}");
     await waitFor(() => expect(request).toHaveBeenCalledWith("runPrompt", expect.objectContaining({ assistantId: "aio" })));
     act(() => emitCoreEvent({ type: "run.started", project_root: "C:/workspace", session_id: baseSession.id, assistant_id: "aio", run_id: "aio-stop-run" }));
-    await user.click(await screen.findByRole("button", { name: "停止" }));
+    const stop = await screen.findByRole("button", { name: "停止" });
+    expect(stop.getAttribute("aria-description")).toBe("结束当前操作，不会强制关闭核心。");
+    expect(stop.querySelector("svg.lucide-square")).toBeTruthy();
+    await user.click(stop);
     await waitFor(() => expect(request).toHaveBeenCalledWith("stopPrompt", {
       projectRoot: "C:/workspace", sessionId: baseSession.id, runId: "aio-stop-run", assistantId: "aio",
     }));
+    expect(screen.getByRole("button", { name: "正在停止" })).toBe(stop);
+    expect(stop.getAttribute("title")).toBe("等待当前操作结束。");
+    expect(screen.queryByRole("button", { name: "正在暂停" })).toBeNull();
+    await act(async () => releaseStop());
     expect(await screen.findByText("The selected run is no longer active.")).toBeTruthy();
     expect(screen.queryByText("正在停止，等待当前操作结束")).toBeNull();
     expect(screen.queryByText("已停止")).toBeNull();
@@ -5294,6 +8391,76 @@ describe("desktop GUI interactions", () => {
     expect(screen.getByRole("button", { name: "对话" })).toBeTruthy();
   });
 
+  it.each([
+    { language: "zh-CN" as const, settings: "设置", tab: "生图模型", message: "目录未返回生图模型来源。", rowEmpty: "该来源暂无可用生图模型" },
+    { language: "en-US" as const, settings: "Settings", tab: "Image models", message: "The catalog returned no image model sources.", rowEmpty: "This source has no image models available" },
+  ])("shows an empty legacy image source catalog without silently fetching again ($language)", async ({ language, settings, tab, message, rowEmpty }) => {
+    const { request } = installDesktopApi({ initialPreferences: { language }, imageModels: {active_source:"",active_model:null,sources:[]} });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", {name:settings}));
+    await user.click(screen.getByRole("button", {name:tab}));
+    expect((await screen.findByText(message)).getAttribute("role")).toBe("status");
+    expect(screen.queryByText(rowEmpty)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.resize(window);
+    expect(request.mock.calls.filter(([name])=>name==="refreshImageModelSources")).toHaveLength(1);
+    expect(request.mock.calls.filter(([name])=>name==="selectImageModel")).toHaveLength(0);
+  });
+
+  it.each(["success","failure"] as const)("keeps the latest empty legacy image catalog when an older refresh returns %s",async (outcome)=>{
+    const {request}=installDesktopApi({initialPreferences:{language:"en-US"}});
+    const original=request.getMockImplementation()!;
+    const empty={active_source:"",active_model:null,sources:[]};
+    const source={id:"local",display_name:"Initial fixture source",active:true,enabled:true,selected_model_id:"",
+      api_key_available:false,requires_api_key:false,configured_count:0,models:[]};
+    const old={type:"image-models",imageModels:{...empty,active_source:"local",sources:[{...source,display_name:"Superseded fixture source"}]}};
+    let count=0,completeOld!:()=>void;
+    request.mockImplementation(async(action,payload)=>{
+      if(action!=="refreshImageModelSources")return original(action,payload);
+      count++;
+      if(count===2)return new Promise<typeof old>((resolve,reject)=>{
+        completeOld=()=>{if(outcome==="success")resolve(old);else reject(Error("Superseded fixture failure"));};
+      });
+      return {type:"image-models",imageModels:count===1?{...empty,active_source:"local",sources:[source]}:empty};
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:"Settings"}));
+    await user.click(screen.getByRole("button",{name:"Image models"}));
+    await screen.findByRole("heading",{name:"Initial fixture source"});
+    const refresh=screen.getByRole("button",{name:"Refresh"});
+    await user.click(refresh);await user.click(refresh);
+    const status="The catalog returned no image model sources.";
+    expect((await screen.findByText(status)).getAttribute("role")).toBe("status");
+    await act(async()=>{completeOld();});
+    expect(screen.getByText(status).getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("heading",{name:"Superseded fixture source"})).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(count).toBe(3);
+    expect(request.mock.calls.filter(([k])=>k==="selectImageModel")).toHaveLength(0);
+  });
+
+  it("shows the latest legacy image refresh failure without dropping the last returned source",async()=>{
+    const {request}=installDesktopApi({initialPreferences:{language:"en-US"}});
+    const original=request.getMockImplementation()!;
+    const source={id:"local",display_name:"Retained fixture source",active:true,enabled:true,selected_model_id:"",
+      api_key_available:false,requires_api_key:false,configured_count:0,models:[]};
+    let count=0;
+    request.mockImplementation(async(action,payload)=>{
+      if(action!=="refreshImageModelSources")return original(action,payload);
+      if(++count===2)throw Error("Current catalog failure");
+      return {type:"image-models",imageModels:{active_source:"local",active_model:null,sources:[source]}};
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:"Settings"}));
+    await user.click(screen.getByRole("button",{name:"Image models"}));
+    await screen.findByRole("heading",{name:"Retained fixture source"});
+    await user.click(screen.getByRole("button",{name:"Refresh"}));
+    expect((await screen.findByRole("alert")).textContent).toBe("Current catalog failure");
+    expect(screen.getByRole("heading",{name:"Retained fixture source"})).toBeTruthy();
+    expect(count).toBe(2);
+    expect(request.mock.calls.filter(([k])=>k==="selectImageModel")).toHaveLength(0);
+  });
   it("shows an image catalog failure once and retries only on an explicit action", async () => {
     const { request } = installDesktopApi();
     const original = request.getMockImplementation()!;
@@ -5503,5 +8670,1979 @@ describe("Markdown Run workspace picker transitions", () => {
     }
     expect(submissions()).toHaveLength(1);
     expect(request.mock.calls.some(([action]) => action === "runPrompt" || action === "stopPrompt")).toBe(false);
+  });
+});
+
+describe("appearance text scale accessibility", () => {
+  const zhScale = {
+    settings: "\u8bbe\u7f6e", appearance: "\u5916\u89c2", group: "\u5b57\u4f53\u5927\u5c0f",
+    compact: "\u7d27\u51d1", comfortable: "\u8212\u9002", large: "\u5927\u5b57\u4f53",
+  };
+  const enScale = {
+    settings: "Settings", appearance: "Appearance", group: "Font size",
+    compact: "Compact", comfortable: "Comfortable", large: "Large",
+  };
+
+  async function openScale(user: ReturnType<typeof userEvent.setup>, labels: typeof enScale) {
+    await user.click(await screen.findByRole("button", { name: labels.settings }));
+    await user.click(screen.getByRole("button", { name: labels.appearance }));
+    const label = screen.getByText(labels.group);
+    const row = label.closest(".preference-row");
+    expect(row).toBeTruthy();
+    return row as HTMLElement;
+  }
+
+  it("keeps appearance text size keyboard operable and writes just the selected size once", async () => {
+    let saved = normalizeUiPreferences({ ...DEFAULT_UI_PREFERENCES, uiVariant: "liquid-glass", fontSize: "comfortable" });
+    const { api } = installDesktopApi({ initialPreferences: saved });
+    api.setUiPreferences.mockImplementation(async patch => {
+      saved = normalizeUiPreferences({ ...saved, ...patch });
+      return saved;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const scale = within(await openScale(user, zhScale));
+    const compact = scale.getByRole("button", { name: zhScale.compact });
+    const comfortable = scale.getByRole("button", { name: zhScale.comfortable });
+    const large = scale.getByRole("button", { name: zhScale.large });
+    expect(comfortable.classList.contains("active")).toBe(true);
+    compact.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(comfortable);
+    await user.tab();
+    expect(document.activeElement).toBe(large);
+    await user.keyboard(" ");
+    await waitFor(() => expect(document.documentElement.dataset.fontSize).toBe("large"));
+    expect(large.classList.contains("active")).toBe(true);
+    expect(document.activeElement).toBe(large);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(comfortable);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(document.documentElement.dataset.fontSize).toBe("comfortable"));
+    expect(comfortable.classList.contains("active")).toBe(true);
+    expect(document.activeElement).toBe(comfortable);
+    expect(api.setUiPreferences.mock.calls).toEqual([[{ fontSize: "large" }], [{ fontSize: "comfortable" }]]);
+  });
+
+  it.each([
+    { language: "zh-CN", uiVariant: "classic", labels: zhScale },
+    { language: "en-US", uiVariant: "liquid-glass", labels: enScale },
+  ] as const)("announces exactly the selected font size and names its group ($language / $uiVariant)", async ({ language, uiVariant, labels }) => {
+    let saved = normalizeUiPreferences({ ...DEFAULT_UI_PREFERENCES, uiVariant, language, fontSize: "comfortable" });
+    const { api } = installDesktopApi({ initialPreferences: saved });
+    api.setUiPreferences.mockImplementation(async patch => {
+      saved = normalizeUiPreferences({ ...saved, ...patch });
+      return saved;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const row = await openScale(user, labels);
+    const scale = within(row);
+    const options = scale.getAllByRole("button");
+    expect(options.map(option => option.getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
+    const group = within(scale.getByRole("group", { name: labels.group }));
+    expect(group.getAllByRole("button", { pressed: true })).toHaveLength(1);
+    expect(group.getByRole("button", { name: labels.comfortable, pressed: true })).toBe(options[1]);
+    expect(api.setUiPreferences).not.toHaveBeenCalled();
+
+    options[2].focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(group.getByRole("button", { name: labels.large, pressed: true })).toBe(options[2]));
+    expect(group.getAllByRole("button", { pressed: true })).toHaveLength(1);
+    expect(group.getByRole("button", { name: labels.comfortable, pressed: false })).toBe(options[1]);
+    expect(group.getByRole("button", { name: labels.compact, pressed: false })).toBe(options[0]);
+    expect(document.activeElement).toBe(options[2]);
+    expect(api.setUiPreferences.mock.calls).toEqual([[{ fontSize: "large" }]]);
+  });
+});
+
+
+describe("NVIDIA catalogue declaration labels", () => {
+  const labels = {
+    "zh-CN": {
+      settings: "设置", providers: "模型与提供商", legacy: "工具",
+      supported: "工具：供应方声明支持", denied: "工具：供应方声明不支持",
+      unknown: "工具：目录未声明", inactive: "工具：供应方声明支持（当前不可用）",
+    },
+    "en-US": {
+      settings: "Settings", providers: "Models and providers", legacy: "Tools",
+      supported: "Tools: provider reports support", denied: "Tools: provider reports no support",
+      unknown: "Tools: not declared in catalog", inactive: "Tools: provider reports support (currently unavailable)",
+    },
+  } as const;
+
+  it.each(["zh-CN", "en-US"] as const)("does not equate declaration and availability (%s)", async (language) => {
+    const copy = labels[language];
+    const base = desktopState.models.sources[0].models[0];
+    const support = { source: "provider_catalog", supported: true };
+    const deny = { source: "provider_catalog", supported: false };
+    function entry(label: string, flag: boolean, claim?: unknown): ModelRecord {
+      return { ...base, id: label, display_name: label, tool_calling: flag,
+        ...(claim === undefined ? {} : { tool_calling_declaration: claim }) } as ModelRecord;
+    }
+    const rows = [
+      entry("Declared and effective", true, support),
+      entry("Declared negative", false, deny),
+      entry("Compatible unknown", true),
+      entry("Effective unavailable", false, support),
+      entry("Malformed marker", true, { source: "provider_catalog", supported: "true" }),
+      entry("Other marker source", true, { source: "sdk_local_default", supported: true }),
+      entry("Conflicting compatibility", true, deny),
+    ];
+    const nvidia: ModelSource = {
+      ...desktopState.models.sources[0], id: "nvidia", display_name: "NVIDIA",
+      selected_model_id: rows[0].id, models: rows,
+    };
+    const other: ModelSource = {
+      ...desktopState.models.sources[0], display_name: "Other Fixture", active: false,
+      models: [entry("Other legacy yes", true, support), entry("Other legacy no", false, deny)],
+    };
+    const initialState: DesktopState = {
+      ...desktopState, models: { ...desktopState.models, active_source: nvidia.id, sources: [nvidia, other] },
+    };
+    const fetchEvidence = vi.fn(() => Promise.reject(new Error("No HTTP permitted in this metadata-only fixture")));
+    vi.stubGlobal("fetch", fetchEvidence);
+    const { request, api } = installDesktopApi({ initialState, initialPreferences: { ...DEFAULT_UI_PREFERENCES, language } });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: copy.settings }));
+    await user.click(await screen.findByRole("button", { name: copy.providers }));
+    const card = (name: string) => {
+      const scope = screen.getByRole("button", { name: new RegExp(name) }).closest(".settings-model-card");
+      expect(scope).toBeTruthy();
+      return within(scope as HTMLElement);
+    };
+    const expected = [copy.supported, copy.denied, copy.unknown, copy.inactive, copy.unknown, copy.unknown, copy.denied];
+    rows.forEach((row, index) => {
+      const scope = card(row.display_name);
+      expect(scope.queryByText(expected[index], { exact: true }), "NVIDIA declaration badge missing or incorrect: " + row.id).toBeTruthy();
+      expect(scope.queryByText(copy.legacy, { exact: true })).toBeNull();
+      expect(scope.queryByText(/流式|Streaming|Verified|已验证/)).toBeNull();
+    });
+    expect(card("Effective unavailable").queryByText(copy.supported, { exact: true })).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Other Fixture/ }));
+    expect(card("Other legacy yes").getByText(copy.legacy, { exact: true })).toBeTruthy();
+    expect(card("Other legacy yes").queryByText(copy.supported, { exact: true })).toBeNull();
+    expect(card("Other legacy no").queryByText(copy.denied, { exact: true })).toBeNull();
+    const forbidden = /^(probe|refresh|selectModel|selectCustomProviderModel|runPrompt|resumePrompt|revealProviderSecret|setProvider)/i;
+    expect(request.mock.calls.filter(([action]) => forbidden.test(action))).toHaveLength(0);
+    expect(api.setUiPreferences).not.toHaveBeenCalled();
+    expect(fetchEvidence).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("owned composer stop waiting across normal session navigation", () => {
+  const labels = {
+    ask: /\u5411 Test Model \u63d0\u95ee/,
+    stop: "\u6682\u505c\u56de\u590d",
+    waiting: "\u6b63\u5728\u6682\u505c",
+    stopped: "\u5df2\u505c\u6b62",
+    resume: "\u7ee7\u7eed\u4efb\u52a1",
+    send: "\u53d1\u9001",
+  };
+  it.each(["accepted", "rejected"] as const)("displays only the selected session's actual stop state (%s)", async scenario => {
+    const { request, releasePrompt, emitCoreEvent } = installDesktopApi({gatePrompt:true});
+    const normal = request.getMockImplementation()!;
+    let settleStop!: () => void;
+    const heldStop = new Promise<void>(done => { settleStop = done; });
+    const k = "owned-stop-wait-identifier";
+    const rejected = "Owned fixture stop not acknowledged";
+    let terminalDelivered = false;
+    request.mockImplementation(async (action, payload) => {
+      if (action === "stopPrompt") {
+        await heldStop;
+        if (scenario === "rejected") throw new Error(rejected);
+        return normal(action,payload);
+      }
+      const response = await normal(action,payload);
+      if(action === "getSession" && terminalDelivered && payload.sessionId === baseSession.id) {
+        const history = response as Extract<typeof response,{session:SessionState}>;
+        return {...history,session:{...history.session,metadata:{...history.session.metadata,prompt_run:{state:"interrupted"}}}};
+      }
+
+      if (action !== "runPrompt" || scenario === "rejected") return response;
+      const result = response as Extract<typeof response,{result:{success:boolean}}>;
+      terminalDelivered = true;
+      return {...result,result:{...result.result,success:false,state:"interrupted",error:"Owned synthetic requested stop",output_text:"Owned partial text"}};
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const activeCalls = () => request.mock.calls.filter(([a])=>["runPrompt","stopPrompt","resumePrompt"].includes(a)).map(([a])=>a);
+    const buttonState = () => {
+      const button = document.querySelector<HTMLButtonElement>(".composer-action");
+      return { label:button?.getAttribute("aria-label"),action:button?.dataset.action,busy:button?.getAttribute("aria-busy"),
+        disabled:button?.getAttribute("aria-disabled"),nativeDisabled:button?.disabled,calls:activeCalls(),showsStopped:Boolean(screen.queryByText(labels.stopped))};
+    };
+    const expectWaiting = () => {
+      const w=screen.getByRole("button",{name:labels.waiting});
+      expect(w.getAttribute("aria-busy")).toBe("true");
+      expect(w.getAttribute("aria-disabled")).toBe("true");
+      expect(w).toHaveProperty("disabled",false);
+      expect(screen.queryByRole("button",{name:labels.resume})).toBeNull();
+      expect(screen.queryByText(labels.stopped)).toBeNull();
+    };
+    try {
+      const composer = await screen.findByRole("textbox",{name:labels.ask}) as HTMLTextAreaElement;
+      await user.type(composer,"Original owned work{Enter}");
+      await waitFor(()=>expect(activeCalls()).toEqual(["runPrompt"]));
+      await act(async()=>emitCoreEvent({type:"run.started",project_root:"C:/workspace",session_id:baseSession.id,run_id:k}));
+      await user.type(composer,"Draft owned by A");
+      const firstStop=await screen.findByRole("button",{name:labels.stop});
+      expect(firstStop).toHaveProperty("disabled",false);
+      await user.click(firstStop);
+      expect(request).toHaveBeenCalledWith("stopPrompt",{projectRoot:"C:/workspace",sessionId:baseSession.id,runId:k,retainForResume:true});
+      expectWaiting();
+      await user.click(screen.getAllByRole("button",{name:/Cache investigation/})[0]);
+      await screen.findByText("Cache investigation",{selector:"strong"});
+      await screen.findByRole("button",{name:labels.send});
+      await user.type(screen.getByRole("textbox",{name:labels.ask}),"Draft owned by B");
+      expect(screen.queryByRole("button",{name:labels.waiting})).toBeNull();
+      expect(activeCalls()).toEqual(["runPrompt","stopPrompt"]);
+      await user.click(screen.getAllByRole("button",{name:new RegExp(baseSession.name)})[0]);
+      await screen.findByText(baseSession.name,{selector:"strong"});
+      await waitFor(()=>expect((screen.getByRole("textbox",{name:labels.ask}) as HTMLTextAreaElement).value).toBe("Draft owned by A"));
+      console.log("OWNED_STOP_RETURN "+JSON.stringify({scenario,...buttonState()}));
+      expectWaiting();
+      expect(activeCalls()).toEqual(["runPrompt","stopPrompt"]);
+      await act(async()=>settleStop());
+      if(scenario==="rejected") {
+        await screen.findByText(rejected);
+        const restored = await screen.findByRole("button",{name:labels.stop});
+        expect(restored).toHaveProperty("disabled",false);
+        expect(restored.getAttribute("aria-busy")).toBeNull();
+        expect(screen.queryByText(labels.stopped)).toBeNull();
+      } else {
+        expectWaiting();
+        await act(async()=>releasePrompt());
+        await screen.findByText(labels.stopped);
+        expect(await screen.findByRole("button",{name:labels.resume})).toHaveProperty("disabled",false);
+      }
+      console.log("OWNED_STOP_SETTLED "+JSON.stringify({scenario,...buttonState()}));
+      expect(activeCalls()).toEqual(["runPrompt","stopPrompt"]);
+    } finally { await act(async()=>{settleStop();releasePrompt();}); }
+  });
+});
+
+
+describe("Isolated provider catalogue states for a shared model ID", () => {
+  const id = "fixture/shared-model";
+  const workingName = "NVIDIA local shared model";
+  const unavailableName = "ModelScope local shared model";
+  const otherError = "Synthetic ModelScope catalog is unavailable";
+  const validLabel = "工具：供应方声明支持";
+  function sourceState(ready: boolean, otherFailed: boolean): DesktopState {
+    const current = structuredClone(desktopState);
+    const seed = current.models.sources[0];
+    const record: ModelRecord = {
+      ...seed.models[0], id, display_name: workingName, tool_calling: true,
+      description: ready ? "NVIDIA current local declaration" : "NVIDIA fallback before refresh",
+      ...(ready ? { tool_calling_declaration: { source: "provider_catalog", supported: true } } : {}),
+    };
+    current.models.active_source = "nvidia";
+    current.workspace.active_source = "nvidia";
+    current.models.active_model = { id, display_name: workingName, provider: "openai-chat" };
+    current.workspace.active_model = current.models.active_model;
+    current.models.sources = [
+      { ...seed, id: "nvidia", display_name: "NVIDIA", active: true, selected_model_id: id, models: [record] },
+      { ...seed, id: "modelscope", display_name: "ModelScope", active: false, selected_model_id: "",
+        ...(otherFailed ? { catalog_error: otherError, catalog_status: "unavailable" as const } : {}),
+        models: [{ ...seed.models[0], id, display_name: unavailableName, tool_calling:false,
+          selectable:!otherFailed, description: "ModelScope separate catalogue",
+          ...(otherFailed ? { unavailable_reason: otherError } : {}) }],
+      },
+    ];
+    return current;
+  }
+  const guardFetch = () => {
+    const call = vi.fn(() => Promise.reject(new Error("Fixture forbids HTTP")));
+    vi.stubGlobal("fetch",call);
+    return call;
+  };
+  async function openProviderSettings(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    await user.click(await screen.findByRole("button", { name: "模型与提供商" }));
+  }
+  function card(name: string) {
+    const button=screen.getAllByRole("button",{name:new RegExp(name)}).find(el => el.classList.contains("model-card-main"));
+    const outer=button?.closest(".settings-model-card");
+    expect(outer).toBeTruthy();
+    return {button:button as HTMLButtonElement, scope:within(outer as HTMLElement)};
+  }
+  it("keeps availability and valid declaration on the source of each identical ID in a single snapshot", async () => {
+    const f=guardFetch();
+    const {request}=installDesktopApi({initialState:sourceState(true,true)});
+    const user=userEvent.setup();render(<App />);
+    await openProviderSettings(user);
+    expect(card(workingName).button.disabled).toBe(false);
+    expect(card(workingName).scope.getByText(validLabel)).toBeTruthy();
+    expect(card(workingName).scope.queryByText(otherError)).toBeNull();
+    await user.click(screen.getByRole("button",{name:"ModelScope"}));
+    expect(card(unavailableName).button.disabled).toBe(true);
+    expect(card(unavailableName).scope.getByText(otherError)).toBeTruthy();
+    expect(card(unavailableName).scope.queryByText(validLabel)).toBeNull();
+    await user.click(screen.getByRole("button",{name:"NVIDIA"}));
+    expect(card(workingName).scope.getByText(validLabel)).toBeTruthy();
+    expect(request.mock.calls.filter(([a])=>/^(refresh|probe|selectModel|runPrompt)/i.test(a))).toHaveLength(0);
+    expect(f).not.toHaveBeenCalled();
+  });
+  it.each(["nvidia-returns-first","modelscope-returns-first"] as const)("retains a successful source when its same-ID neighbor fails (%s)", async (order)=>{
+    const f=guardFetch();
+    const initialState=sourceState(false,false);
+    const nvidiaReady=sourceState(true,false).models;
+    const modelscopeFailed=sourceState(false,false).models;
+    modelscopeFailed.sources[1].catalog_live=false;
+    // Native ModelScope failure retains its old bucket and reports top-level catalog_error.
+    const {request}=installDesktopApi({initialState});
+    const normal=request.getMockImplementation()!;
+    const releases=new Map<string,()=>void>();
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="refreshModelSources"&&(payload?.source==="nvidia"||payload?.source==="modelscope")){
+        const key=payload.source;
+        return await new Promise<Awaited<ReturnType<typeof normal>>>(resolve=>{
+          const failure={type:"models",models:modelscopeFailed,catalog_error:otherError};
+          releases.set(key,()=>resolve(key==="nvidia"
+            ? {type:"models",models:nvidiaReady}
+            : failure));
+        });
+      }
+      return normal(action,payload);
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:new RegExp(workingName)}));
+    const dialog=within(await screen.findByRole("dialog",{name:"模型来源"}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(releases.has("nvidia")).toBe(true));
+    await user.click(dialog.getByRole("button",{name:/ModelScope/}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(releases.has("modelscope")).toBe(true));
+    const keys=order==="nvidia-returns-first"?["nvidia","modelscope"]:["modelscope","nvidia"];
+    for(const key of keys){await act(async()=>releases.get(key)!());}
+    expect(dialog.getByRole("button",{name:new RegExp(unavailableName)})).toBeTruthy();
+    expect(await screen.findByText(otherError, {exact:true})).toBeTruthy();
+    await user.keyboard("{Escape}");
+    await openProviderSettings(user);
+    expect(card(workingName).button.disabled).toBe(false);
+    expect(card(workingName).scope.queryByText(otherError)).toBeNull();
+    expect(request.mock.calls.filter(([a])=>a==="refreshModelSources")).toHaveLength(2);
+    expect(request.mock.calls.filter(([a])=>/^(probe|selectModel|runPrompt|resumePrompt)/i.test(a))).toHaveLength(0);
+    expect(f).not.toHaveBeenCalled();
+    expect(card(workingName).scope.queryByText(validLabel),
+      "successful NVIDIA refresh must preserve its declaration despite the other source's error snapshot").toBeTruthy();
+    expect(card(workingName).scope.getByText("NVIDIA current local declaration")).toBeTruthy();
+  });
+
+  it("still rejects an older full inventory reply after a named refresh starts", async () => {
+    const f=guardFetch();
+    const initialState=sourceState(false,false);
+    const manual={...initialState.models.sources[1],id:"standard",display_name:"Manual Fixture",models:[]};
+    initialState.models.sources.push(manual);
+    const nvidiaReady=sourceState(true,false).models;
+    nvidiaReady.sources.push(manual);
+    const {request}=installDesktopApi({initialState});
+    const normal=request.getMockImplementation()!;
+    const releases=new Map<string,()=>void>();
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="getModelSources"||(action==="refreshModelSources"&&payload?.source==="nvidia")){
+        const key=action==="getModelSources"?"full":"nvidia";
+        return await new Promise<Awaited<ReturnType<typeof normal>>>(resolve=>{
+          releases.set(key,()=>resolve({type:"models",models:key==="nvidia"?nvidiaReady:initialState.models}));
+        });
+      }
+      return normal(action,payload);
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:new RegExp(workingName)}));
+    const dialog=within(await screen.findByRole("dialog",{name:"模型来源"}));
+    await user.click(dialog.getByRole("button",{name:/Manual Fixture/}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(releases.has("full")).toBe(true));
+    await user.click(dialog.getByRole("button",{name:/NVIDIA/}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(releases.has("nvidia")).toBe(true));
+    await act(async()=>releases.get("nvidia")!());
+    expect(dialog.getByText("NVIDIA current local declaration")).toBeTruthy();
+    await act(async()=>releases.get("full")!());
+    expect(dialog.queryByText("NVIDIA current local declaration"),
+      "older whole inventory must not overwrite a newer named result").toBeTruthy();
+    expect(f).not.toHaveBeenCalled();
+  });
+
+
+  it("keeps the newer full read authoritative over an older named result", async () => {
+    const f=guardFetch();
+    const initialState=sourceState(false,false);
+    const manual={...initialState.models.sources[1],id:"standard",display_name:"Manual Fixture",models:[]};
+    initialState.models.sources.push(manual);
+    const newestFull=structuredClone(initialState.models);
+    newestFull.sources[0].models[0].description="Current full inventory read";
+    const oldNamed=sourceState(true,false).models;
+    const {request}=installDesktopApi({initialState});
+    const normal=request.getMockImplementation()!;
+    const releases=new Map<string,()=>void>();
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="getModelSources"||(action==="refreshModelSources"&&payload?.source==="nvidia")){
+        const key=action==="getModelSources"?"full":"nvidia";
+        return await new Promise<Awaited<ReturnType<typeof normal>>>(resolve=>{
+          releases.set(key,()=>resolve({type:"models",models:key==="nvidia"?oldNamed:newestFull}));
+        });
+      }
+      return normal(action,payload);
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:new RegExp(workingName)}));
+    const dialog=within(await screen.findByRole("dialog",{name:"模型来源"}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(releases.has("nvidia")).toBe(true));
+    await user.click(dialog.getByRole("button",{name:/Manual Fixture/}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(releases.has("full")).toBe(true));
+    await act(async()=>releases.get("full")!());
+    await act(async()=>releases.get("nvidia")!());
+    await user.click(dialog.getByRole("button",{name:/NVIDIA/}));
+    expect(dialog.getByText("Current full inventory read")).toBeTruthy();
+    expect(dialog.queryByText("NVIDIA current local declaration")).toBeNull();
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("suppresses the same-source double click and uses the next accepted refresh", async () => {
+    const f=guardFetch();
+    const initialState=sourceState(false,false);
+    const {request}=installDesktopApi({initialState});
+    const normal=request.getMockImplementation()!;
+    const jobs:Array<()=>void>=[];
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="refreshModelSources"&&payload?.source==="nvidia"){
+        return await new Promise<Awaited<ReturnType<typeof normal>>>(resolve=>{
+          const next=sourceState(true,false).models;
+          next.sources[0].models[0].description="NVIDIA catalog reply "+(jobs.length+1);
+          jobs.push(()=>resolve({type:"models",models:next}));
+        });
+      }
+      return normal(action,payload);
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:new RegExp(workingName)}));
+    const dialog=within(await screen.findByRole("dialog",{name:"模型来源"}));
+    const refresh=dialog.getByRole("button",{name:"刷新目录"}) as HTMLButtonElement;
+    await user.click(refresh);
+    await waitFor(()=>expect(jobs).toHaveLength(1));
+    expect(refresh.disabled).toBe(true);
+    await user.click(refresh);
+    expect(jobs).toHaveLength(1);
+    await act(async()=>jobs[0]());
+    expect(dialog.getByText("NVIDIA catalog reply 1")).toBeTruthy();
+    expect(refresh.disabled).toBe(false);
+    await user.click(refresh);
+    await waitFor(()=>expect(jobs).toHaveLength(2));
+    await act(async()=>jobs[1]());
+    expect(dialog.getByText("NVIDIA catalog reply 2")).toBeTruthy();
+    expect(dialog.queryByText("NVIDIA catalog reply 1")).toBeNull();
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it.each(["new-owner","new-selection"] as const)("rejects a deferred source result after %s changes", async kind => {
+    const f=guardFetch();
+    const initialState=sourceState(false,false);
+    const {request}=installDesktopApi({initialState,initialSession:{...baseSession,messages:[{role:"user",content:"Old owner fixture"}]}});
+    const normal=request.getMockImplementation()!;
+    const oldNamed=sourceState(true,false).models;
+    const afterSelection=sourceState(false,false);
+    afterSelection.models.active_source="modelscope";
+    afterSelection.models.active_model={id,display_name:unavailableName,provider:"openai-chat"};
+    afterSelection.models.sources[0].active=false;
+    afterSelection.models.sources[1].active=true;
+    afterSelection.models.sources[1].selected_model_id=id;
+    afterSelection.workspace.active_source="modelscope";
+    afterSelection.workspace.active_model=afterSelection.models.active_model;
+    let release!:()=>void;
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="refreshModelSources"&&payload?.source==="nvidia"){
+        return await new Promise<Awaited<ReturnType<typeof normal>>>(resolve=>{
+          release=()=>resolve({type:"models",models:oldNamed});
+        });
+      }
+      if(action==="selectModel"&&payload?.source==="modelscope") return {
+        type:"model.selected", selected:{id}, models:afterSelection.models, workspace:afterSelection.workspace,
+      };
+      return normal(action,payload);
+    });
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:new RegExp(workingName)}));
+    const dialog=within(await screen.findByRole("dialog",{name:"模型来源"}));
+    await user.click(dialog.getByRole("button",{name:"刷新目录"}));
+    await waitFor(()=>expect(release).toBeTypeOf("function"));
+    if(kind==="new-owner"){
+      await user.keyboard("{Escape}");
+      await user.click(screen.getByRole("button",{name:/新对话/}));
+      await waitFor(()=>expect(request).toHaveBeenCalledWith("getConversationConfig",expect.objectContaining({sessionId:"session-new"})));
+    }else{
+      await user.click(dialog.getByRole("button",{name:/ModelScope/}));
+      await user.click(dialog.getByRole("button",{name:new RegExp(unavailableName)}));
+      await waitFor(()=>expect(request).toHaveBeenCalledWith("selectModel",expect.objectContaining({source:"modelscope",modelId:id})));
+      await waitFor(()=>expect(document.querySelector(".model-trigger")?.textContent).toContain(unavailableName));
+    }
+    await act(async()=>release());
+    if(kind==="new-selection") expect(document.querySelector(".model-trigger")?.textContent).toContain(unavailableName);
+    await openProviderSettings(user);
+    if(kind==="new-selection") await user.click(screen.getByRole("button",{name:"NVIDIA"}));
+    expect(card(workingName).scope.queryByText("NVIDIA current local declaration")).toBeNull();
+    expect(card(workingName).scope.getByText("NVIDIA fallback before refresh")).toBeTruthy();
+    expect(f).not.toHaveBeenCalled();
+  });
+
+});
+
+describe("owned resumed completion across project drafts",()=>{
+  it.each(["success","rejected"] as const)("does not change another project's new draft or attachment on resume %s",async outcome=>{
+    const firstRoot="C:/workspace", otherRoot="C:/owned-synthetic-other";
+    const firstDraft="A new unsent draft", otherDraft="B new unsent draft";
+    const firstFile="owned-a.txt", otherFile="owned-b.txt";
+    const storedPrompt="Previously paused owned turn";
+    const doneText="Owner A-only synthetic completion", failedText="Owner A-only synthetic failure";
+    const paused={...baseSession,name:"Owner A",messages:[{role:"user",content:storedPrompt}],metadata:{prompt_run:{state:"interrupted",prompt:storedPrompt}}} as SessionState;
+    const other={...baseSession,name:"Owner B"}; // same session ID in two distinct projects deliberately.
+    let activeRoot=firstRoot, terminal=false;
+    const stateAt=(root:string):DesktopState=>({...desktopState,workspace:{...desktopState.workspace,project_root:root,
+      project_name:root===firstRoot?"workspace":"owned-synthetic-other"}});
+    const options:Parameters<typeof installDesktopApi>[0]={initialState:stateAt(firstRoot),initialSession:paused};
+    const { request, api }=installDesktopApi(options);
+    const ordinary=request.getMockImplementation()!;
+    let finish!:()=>void, acknowledged!:()=>void;
+    const hold=new Promise<void>(resolve=>{finish=resolve;});
+    const delivered=new Promise<void>(resolve=>{acknowledged=resolve;});
+    api.selectWorkspace.mockImplementation(async()=>{
+      activeRoot=activeRoot===firstRoot?otherRoot:firstRoot;
+      options.initialState=stateAt(activeRoot);
+      return activeRoot;
+    });
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="getSession"){
+        const session=payload.projectRoot===otherRoot?other
+          : terminal&&outcome==="success"?{...paused,messages:[...paused.messages,{role:"assistant",content:doneText}],metadata:{prompt_run:{state:"completed"}}}:paused;
+        return {type:"session",session,sessions:desktopState.sessions} as never;
+      }
+      if(action!=="resumePrompt") return ordinary(action,payload);
+      await hold;
+      terminal=true;
+      acknowledged();
+      if(outcome==="rejected") throw new Error(failedText);
+      const response=await ordinary(action,payload);
+      const reply=response as Extract<typeof response,{result:{success:boolean}}>;
+      return {...reply,result:{...reply.result,success:true,state:"completed",output_text:doneText}};
+    });
+    api.importDroppedFiles.mockResolvedValueOnce([{name:firstFile,relativePath:"notes/file.txt",size:1}])
+      .mockResolvedValueOnce([{name:otherFile,relativePath:"notes/file.txt",size:1}]);
+    const user=userEvent.setup();
+    const ask=/\u5411 Test Model \u63d0\u95ee/;
+    const composer=()=>screen.getByRole("textbox",{name:ask}) as HTMLTextAreaElement;
+    const displayName=(file:string)=>"\u79fb\u9664\u9644\u4ef6 "+file;
+    const installMockAttachment=async(file:string)=>{
+      fireEvent.drop(document.querySelector(".composer")!,{dataTransfer:{types:["Files"],files:[new File(["x"],file,{type:"text/plain"})]}});
+      await screen.findByRole("button",{name:displayName(file)});
+    };
+    const pick=()=>user.click(screen.getByRole("button",{name:"\u6dfb\u52a0\u5de5\u4f5c\u533a"}));
+    const outbound=()=>request.mock.calls.filter(([action])=>["runPrompt","resumePrompt","stopPrompt"].includes(action));
+    render(<App/>);
+    try {
+      await screen.findByText("Owner A",{selector:"strong"});
+      await user.type(await screen.findByRole("textbox",{name:ask}),firstDraft);
+      await installMockAttachment(firstFile);
+      await user.click(screen.getByRole("button",{name:"\u7ee7\u7eed\u4efb\u52a1"}));
+      await waitFor(()=>expect(outbound()).toHaveLength(1));
+      const calls=outbound();
+      expect(calls[0][0]).toBe("resumePrompt");
+      expect(calls[0][1]).toMatchObject({projectRoot:firstRoot,sessionId:baseSession.id});
+      expect(calls[0][1]).not.toHaveProperty("prompt");
+      expect(calls[0][1]).not.toHaveProperty("attachments");
+      expect(composer().value).toBe(firstDraft);
+      expect(screen.getByRole("button",{name:displayName(firstFile)})).toBeTruthy();
+      await pick();
+      await screen.findByText("Owner B",{selector:"strong"});
+      await waitFor(()=>expect(composer().disabled).toBe(false));
+      expect(composer().value).toBe("");
+      expect(screen.queryByRole("button",{name:displayName(firstFile)})).toBeNull();
+      await user.type(composer(),otherDraft);
+      await installMockAttachment(otherFile);
+      expect(api.importDroppedFiles).toHaveBeenNthCalledWith(1,expect.any(Array),firstRoot);
+      expect(api.importDroppedFiles).toHaveBeenNthCalledWith(2,expect.any(Array),otherRoot);
+      await act(async()=>{finish();await delivered;});
+      expect(composer().value).toBe(otherDraft);
+      expect(screen.getByRole("button",{name:displayName(otherFile)})).toBeTruthy();
+      expect(screen.queryByRole("button",{name:displayName(firstFile)})).toBeNull();
+      expect(screen.queryByText(doneText)).toBeNull();
+      expect(screen.queryByText(failedText)).toBeNull();
+      expect(outbound()).toEqual(calls);
+      await pick();
+      await screen.findByText("Owner A",{selector:"strong"});
+      await waitFor(()=>expect(composer().value).toBe(firstDraft));
+      expect(screen.getByRole("button",{name:displayName(firstFile)})).toBeTruthy();
+      expect(screen.queryByRole("button",{name:displayName(otherFile)})).toBeNull();
+      expect(outbound()).toEqual(calls);
+      console.log("OWNED_RESUME_DRAFT "+JSON.stringify({outcome,outbound:calls.map(([action])=>action),resumeProject:firstRoot,otherProject:otherRoot,draftsRetained:true,bothAttachmentsRetained:true,ownerIdsEqual:true}));
+    } finally {finish();}
+  });
+});
+
+
+describe("Integrated catalogue badge ownership without route writes",()=>{
+  it.each([
+    {kind:"ambiguous legacy",profiles:["profile-a","profile-b"],selected:null,expect:[false,false]},
+    {kind:"exact selected profile",profiles:["profile-a","profile-b"],selected:"profile-b",expect:[false,true]},
+    {kind:"unique legacy",profiles:["profile-a"],selected:null,expect:[true]},
+  ] as const)("shows only truthful markers in picker and settings ($kind)",async({profiles,selected,expect:expected})=>{
+    const state=structuredClone(desktopState);
+    const prior=state.models.sources[0];
+    const sharing="fixture-shared-manual";
+    const triggerName="Fixture current model selection";
+    const rows:ModelRecord[]=profiles.map((profile,index)=>({
+      ...prior.models[0],id:sharing,profile_id:profile,display_name:"Manual fixture row "+(index+1),description:"",
+    }));
+    state.models.sources=[{
+      ...prior,id:"standard",active:true,display_name:"Manual fixture source",selected_model_id:sharing,
+      selected_profile_id:selected,models:rows,
+    }];
+    state.models.active_source="standard";
+    state.workspace.active_source="standard";
+    state.models.active_model={id:sharing,display_name:triggerName,provider:"openai-chat"};
+    state.workspace.active_model=state.models.active_model;
+    const noFetch=vi.fn(()=>Promise.reject(new Error("Catalogue fixture rejects network")));
+    vi.stubGlobal("fetch",noFetch);
+    const {request}=installDesktopApi({initialState:state});
+    const user=userEvent.setup();render(<App />);
+    await user.click(await screen.findByRole("button",{name:new RegExp(triggerName)}));
+    const picker=within(await screen.findByRole("dialog",{name:"模型来源"}));
+    rows.forEach((row,index)=>{
+      const item=picker.getByRole("button",{name:new RegExp(row.display_name)}) as HTMLButtonElement;
+      expect(item.disabled).toBe(false);
+      expect(item.classList.contains("active")).toBe(expected[index]);
+      expect(Boolean(item.querySelector("svg.lucide-check"))).toBe(expected[index]);
+    });
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByRole("button",{name:"设置"}));
+    await user.click(screen.getByRole("button",{name:"模型与提供商"}));
+    rows.forEach((row,index)=>{
+      const item=screen.getByRole("button",{name:new RegExp(row.display_name)}) as HTMLButtonElement;
+      const card=item.closest(".settings-model-card");
+      expect(card).toBeTruthy();
+      expect(item.disabled).toBe(false);
+      expect(card!.classList.contains("active")).toBe(expected[index]);
+      expect(Boolean(item.querySelector("svg.lucide-circle-check"))).toBe(expected[index]);
+    });
+    const prohibited=/^(selectModel|refreshModelSources|probeProviders|runPrompt|resumePrompt)/;
+    expect(request.mock.calls.filter(([action])=>prohibited.test(action))).toHaveLength(0);
+    expect(noFetch).not.toHaveBeenCalled();
+  });
+});
+
+
+
+describe("owned ordinary setting acknowledgements", () => {
+  const settingName = "Synthetic own transcript presentation";
+  const secondRoot = "C:/synthetic-p20-owner-b";
+  const secondName = "Synthetic workspace B";
+  const style = (value: "full" | "compact" | "hidden") => ({
+    ...desktopState.settings,
+    items: [{ name: settingName, key: "thinking_output_style", kind: "choice" as const,
+      description: "Synthetic transcript presentation only", value, choices: ["full", "compact", "hidden"] }],
+  });
+
+  function installOwnedSettings() {
+    const oldWorkspace = desktopState.workspace;
+    const otherWorkspace = { ...oldWorkspace, project_root: secondRoot, project_name: secondName };
+    const options: Parameters<typeof installDesktopApi>[0] = {
+      initialState: { ...desktopState, workspace: oldWorkspace, settings: style("full") },
+      initialPreferences: { recentProjects: [oldWorkspace.project_root, secondRoot] },
+    };
+    const { api, request } = installDesktopApi(options);
+    const implementation = request.getMockImplementation()!;
+    let settle!: (value: unknown) => void;
+    let fail!: (reason: Error) => void;
+    const save = new Promise((resolve, reject) => { settle = resolve; fail = reject; });
+    let conversationRead: Promise<void> | undefined;
+    let workspaceSelection: Promise<void> | undefined;
+    const hold = (install: (gate: Promise<void>) => void) => {
+      let resume!: () => void;
+      install(new Promise<void>(resolve => { resume = resolve; }));
+      return () => act(async () => resume());
+    };
+    request.mockImplementation(async (action, payload) => {
+      if (action === "setSetting" && payload.key === "thinking_output_style") return await save as never;
+      if (action === "getSession" && payload.sessionId === searchSession.id) await conversationRead;
+      if (action === "getWorkspaceConfig") return { type: "workspace.config", models: desktopState.models,
+        workspace: oldWorkspace, settings: style("full") } as never;
+      if (action === "getConversationConfig") {
+        const ownerB = payload.projectRoot === secondRoot || payload.sessionId === searchSession.id;
+        return { type: "conversation.config", configuration: {}, revision: 1, error: "", models: desktopState.models,
+          workspace: payload.projectRoot === secondRoot ? otherWorkspace : oldWorkspace, settings: style(ownerB ? "hidden" : "full") } as never;
+      }
+      return implementation(action, payload);
+    });
+    const switchToFixture = () => {
+      options.initialState = { ...desktopState, workspace: otherWorkspace, settings: style("hidden") };
+      return secondRoot;
+    };
+    api.selectWorkspace.mockImplementationOnce(async () => switchToFixture());
+    api.switchWorkspace.mockImplementationOnce(async () => { await workspaceSelection; return switchToFixture(); });
+    const user = userEvent.setup();
+    const openSettings = async () => {
+      if (!screen.queryByRole("combobox", { name: settingName })) await user.click(screen.getByRole("button", { name: "设置" }));
+      return await screen.findByRole("combobox", { name: settingName }) as HTMLSelectElement;
+    };
+    const begin = async (workspaceDefault = false) => {
+      render(<App />);
+      await screen.findByRole("button", { name: "命令面板" });
+      const input = await openSettings();
+      if (workspaceDefault) await user.selectOptions(screen.getByRole("combobox", { name: "配置范围" }), "workspace");
+      expect(input.value).toBe("full");
+      await user.selectOptions(input, "compact");
+      expect(request.mock.calls.filter(([action]) => action === "setSetting")).toEqual([
+        ["setSetting",{ projectRoot: oldWorkspace.project_root, sessionId: workspaceDefault ? undefined : baseSession.id, key: "thinking_output_style", value: "compact" }],
+      ]);
+    };
+    return { api, user, request, openSettings, begin,
+      holdConversation: () => hold(gate => { conversationRead = gate; }),
+      holdWorkspace: () => hold(gate => { workspaceSelection = gate; }),
+      acknowledge: () => act(async () => settle({
+        type: "setting.updated", success: true, message: "Synthetic A saved", workspace: oldWorkspace, settings: style("compact"),
+      })),
+      rejectAcknowledgement: () => act(async () => fail(new Error("Synthetic stale A setting failed"))),
+    };
+  }
+
+  it("does not apply a successful old setting to a different project with the same session ID", async () => {
+    const { user, request, openSettings, begin, acknowledge } = installOwnedSettings();
+    await begin();
+    await user.click(screen.getByRole("button", { name: "添加工作区" }));
+    await waitFor(() => expect(document.querySelector(".project-group.active .project-row span")?.textContent).toBe(secondName));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", { projectRoot: secondRoot, sessionId: baseSession.id }));
+    const input = await openSettings();
+    await waitFor(() => expect(input.value).toBe("hidden"));
+    input.focus();
+    await acknowledge();
+    expect(document.querySelector(".project-group.active .project-row span")?.textContent).toBe(secondName);
+    expect(input.value).toBe("hidden");
+    expect(document.activeElement).toBe(input);
+    expect(screen.queryByText("设置已保存")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toHaveLength(1);
+  });
+
+  it("does not apply a successful old setting after selecting another conversation of the same project", async () => {
+    const { user, request, openSettings, begin, acknowledge } = installOwnedSettings();
+    await begin();
+    const row = [...document.querySelectorAll(".session-item")].find(node => node.getAttribute("title") === searchSession.name)!;
+    await user.click(row);
+    await screen.findByText("Investigate cache invalidation");
+    const composer = document.querySelector(".composer textarea") as HTMLTextAreaElement;
+    await user.click(composer);
+    await user.type(composer, "新会话仅自己的草稿");
+    await acknowledge();
+    expect(document.activeElement).toBe(composer);
+    expect(composer.value).toBe("新会话仅自己的草稿");
+    expect(screen.queryByText("设置已保存")).toBeNull();
+    expect((await openSettings()).value).toBe("hidden");
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toHaveLength(1);
+  });
+
+  it("applies the same-context successful setting once without moving focus", async () => {
+    const { request, openSettings, begin, acknowledge } = installOwnedSettings();
+    await begin();
+    const input = await openSettings();
+    input.focus();
+    await acknowledge();
+    await screen.findByText("设置已保存");
+    expect(input.value).toBe("compact");
+    expect(document.activeElement).toBe(input);
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toHaveLength(1);
+  });
+
+
+
+  it.each(["success", "rejected"] as const)("holds a stale %s ACK while the uncached next conversation is awaiting its read", async outcome => {
+    const { user, request, openSettings, begin, acknowledge, rejectAcknowledgement, holdConversation } = installOwnedSettings();
+    await begin();
+    const finishRead = holdConversation();
+    const row = [...document.querySelectorAll(".session-item")].find(node => node.getAttribute("title") === searchSession.name)!;
+    await user.click(row);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", { projectRoot: desktopState.workspace.project_root, sessionId: searchSession.id }));
+    expect(screen.queryByText("Investigate cache invalidation")).toBeNull();
+    const input = await openSettings();
+    expect(input.value).toBe("full");
+
+    if (outcome === "success") await acknowledge();
+    else await rejectAcknowledgement();
+    expect(screen.queryByText("设置已保存")).toBeNull();
+    expect(screen.queryByText("Synthetic stale A setting failed")).toBeNull();
+    expect(input.value).toBe("full");
+    expect(screen.queryByText("Investigate cache invalidation")).toBeNull();
+
+    await finishRead();
+    await screen.findByText("Investigate cache invalidation");
+    const composer = document.querySelector(".composer textarea") as HTMLTextAreaElement;
+    await user.click(composer);
+    await user.type(composer, "B 的新草稿");
+    expect(document.activeElement).toBe(composer);
+    expect(composer.value).toBe("B 的新草稿");
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toHaveLength(1);
+  });
+
+  it("holds a late ACK during explicit workspace switch before initialization begins", async () => {
+    const { api, user, request, openSettings, begin, acknowledge, holdWorkspace } = installOwnedSettings();
+    await begin();
+    const finishSelection = holdWorkspace();
+    await user.click(screen.getByRole("button", { name: "synthetic-p20-owner-b" }));
+    await waitFor(() => expect(api.switchWorkspace).toHaveBeenCalledExactlyOnceWith(secondRoot));
+    expect(request.mock.calls.filter(([action, payload]) => action === "initialize" && payload.projectRoot === secondRoot)).toHaveLength(0);
+    const input = await openSettings();
+    expect(input.value).toBe("full");
+
+    await acknowledge();
+    expect(screen.queryByText("设置已保存")).toBeNull();
+    expect(input.value).toBe("full");
+    expect(request.mock.calls.filter(([action, payload]) => action === "initialize" && payload.projectRoot === secondRoot)).toHaveLength(0);
+    await finishSelection();
+    await waitFor(() => expect(document.querySelector(".project-group.active .project-row span")?.textContent).toBe(secondName));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("getSession", { projectRoot: secondRoot, sessionId: baseSession.id }));
+    await waitFor(async () => expect((await openSettings()).value).toBe("hidden"));
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toHaveLength(1);
+  });
+
+  it("does not reaccept A's old ACK after A→B→A even though the visible identity matches again", async () => {
+    const { user, request, openSettings, begin, acknowledge } = installOwnedSettings();
+    const sessionButton = (name: string) => [...document.querySelectorAll(".session-item")].find(node => node.getAttribute("title") === name)!;
+    await begin();
+    await user.click(sessionButton(searchSession.name));
+    await screen.findByText("Investigate cache invalidation");
+    await user.click(sessionButton(baseSession.name));
+    await waitFor(() => expect(document.querySelector(".conversation-header")?.textContent).toContain(baseSession.name));
+    const input = await openSettings();
+    await waitFor(() => expect(input.value).toBe("full"));
+    input.focus();
+
+    await acknowledge();
+    expect(input.value).toBe("full");
+    expect(document.activeElement).toBe(input);
+    expect(screen.queryByText("设置已保存")).toBeNull();
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toHaveLength(1);
+  });
+
+  it("retains existing same-context workspace default acknowledgement, without session scope", async () => {
+    const { request, openSettings, begin, acknowledge } = installOwnedSettings();
+    await begin(true);
+    const input = await openSettings();
+    input.focus();
+    await acknowledge();
+    await screen.findByText("设置已保存");
+    expect(input.value).toBe("compact");
+    expect(document.activeElement).toBe(input);
+    expect(request.mock.calls.filter(([action]) => action === "setSetting")).toEqual([
+      ["setSetting",{ projectRoot: desktopState.workspace.project_root, sessionId: undefined, key: "thinking_output_style", value: "compact" }],
+    ]);
+  });
+});
+
+describe("conversation schema startup guidance", () => {
+  const newer = "Conversation database requires a newer Reverie version.";
+  it.each([
+    ["zh-CN", newer, "请使用更新版本的 Reverie 打开这个会话数据库。"],
+    ["en-US", "Error invoking remote method 'core:request': Error: " + newer, "Open this conversation database with a newer version of Reverie."],
+  ] as const)("guides a user to a newer version without hiding the startup error (%s)", async (language, failure, guidance) => {
+    const {request}=installDesktopApi({initialPreferences:{language}});
+    request.mockRejectedValue(new Error(failure));
+    render(<App/>);
+    expect(await screen.findByText(failure,{exact:true})).toBeTruthy();
+    expect(screen.getByText(guidance,{exact:true})).toBeTruthy();
+    expect(request.mock.calls.map(([action])=>action)).toEqual(["initialize"]);
+  });
+  it("preserves ordinary startup retry without guessing that unrelated failures require an upgrade", async()=>{
+    const {request}=installDesktopApi({initialPreferences:{language:"en-US"}});
+    const failure="Could not open the workspace database.";
+    request.mockRejectedValue(new Error(failure));
+    render(<App/>);
+    expect(await screen.findByText(failure,{exact:true})).toBeTruthy();
+    expect(screen.queryByText("Open this conversation database with a newer version of Reverie.",{exact:true})).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:"Retry"}));
+    await waitFor(()=>expect(request.mock.calls.map(([action])=>action)).toEqual(["initialize","initialize"]));
+  });
+});
+
+it.each(["same-session", "same-ID-other-project"] as const)("does not close a newer rename dialog on an old successful acknowledgment (%s)", async boundary => {
+  const firstRoot = desktopState.workspace.project_root;
+  const otherRoot = "C:/synthetic-rename-other";
+  const secondRoot = boundary === "same-session" ? firstRoot : otherRoot;
+  const otherSession = { ...baseSession, name: "Other project conversation" };
+  const stateAt = (root:string): DesktopState => ({ ...desktopState, workspace: {
+    ...desktopState.workspace, project_root: root, project_name: root === firstRoot ? "workspace" : "synthetic-rename-other",
+  }});
+  const options: Parameters<typeof installDesktopApi>[0] = { initialState: stateAt(firstRoot), initialSession: baseSession };
+  const { api, request } = installDesktopApi(options);
+  const original = request.getMockImplementation()!;
+  api.selectWorkspace.mockImplementation(async () => {
+    options.initialState = stateAt(otherRoot);
+    return otherRoot;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  request.mockImplementation(async (action, payload) => {
+    if(action === "getSession" && payload.projectRoot === otherRoot) return {
+      type:"session",session:otherSession,sessions:desktopState.sessions,
+    } as never;
+    if(action !== "renameSession") return original(action,payload);
+    const newName = String((payload as { name?:string }).name);
+    if(newName === "First confirmed rename") await gate;
+    return {
+      type:"session.updated",session:{ ...(payload.projectRoot === otherRoot ? otherSession : baseSession), name:newName },
+      sessions:desktopState.sessions,
+    } as never;
+  });
+  const user = userEvent.setup();
+  render(<App/>);
+  await screen.findByRole("button",{name:/Test Model/});
+  const dialog = () => screen.findByRole("dialog",{name:"重命名会话"});
+  const launch = () => user.click(screen.getByRole("button",{name:"重命名会话"}));
+  await launch();
+  const originalDialog = await dialog();
+  fireEvent.change(within(originalDialog).getByRole("textbox"),{target:{value:"First confirmed rename"}});
+  await user.click(within(originalDialog).getByRole("button",{name:"保存"}));
+  expect(request).toHaveBeenCalledWith("renameSession",{projectRoot:firstRoot,sessionId:baseSession.id,name:"First confirmed rename"});
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog",{name:"重命名会话"})).toBeNull();
+  if(boundary === "same-ID-other-project"){
+    await user.click(screen.getByRole("button",{name:"添加工作区"}));
+    await waitFor(() => expect(document.querySelector(".conversation-header")?.textContent).toContain(otherSession.name));
+  }
+
+  await launch();
+  const replacement = await dialog();
+  const field = within(replacement).getByRole("textbox") as HTMLInputElement;
+  await user.click(field);
+  fireEvent.change(field,{target:{value:"New draft stays open"}});
+  await act(async () => release());
+  await screen.findByText("会话标题已更新");
+  expect(replacement.isConnected).toBe(true);
+  expect(document.activeElement).toBe(field);
+  expect(field.value).toBe("New draft stays open");
+  if(boundary === "same-ID-other-project") expect(document.querySelector(".conversation-header")?.textContent).toContain(otherSession.name);
+  await user.click(within(replacement).getByRole("button",{name:"保存"}));
+  await waitFor(() => expect(screen.queryByRole("dialog",{name:"重命名会话"})).toBeNull());
+  expect(request.mock.calls.filter(([action]) => action === "renameSession")).toEqual([
+    ["renameSession",{projectRoot:firstRoot,sessionId:baseSession.id,name:"First confirmed rename"}],
+    ["renameSession",{projectRoot:secondRoot,sessionId:baseSession.id,name:"New draft stays open"}],
+  ]);
+});
+
+it("names active and archived virtual conversation regions separately when both panes are open", async () => {
+  const seed = desktopState.sessions.items[0];
+  const active = [seed, ...Array.from({length:80}, (_, index) => ({...seed, id:"active-row-"+index, name:"Active row "+index}))];
+  const archive = Array.from({length:81}, (_, index) => ({...seed, id:"archive-row-"+index, name:"Archived row "+index}));
+  const sessions = {...desktopState.sessions, items:[...active,...archive],
+    archive_states:Object.fromEntries(archive.map(item => [item.id,true]))};
+  const { request } = installDesktopApi({initialState:{...desktopState,sessions}});
+  const original=request.getMockImplementation()!;
+  request.mockImplementation(async (action,payload) =>
+    action==="getSession" ? {type:"session",session:baseSession,sessions} : original(action,payload));
+  render(<App/>);
+  const activeList=await screen.findByRole("region",{name:"会话列表"});
+  const archiveHeading=screen.getByRole("button",{name:/^已归档/});
+  expect(screen.queryByRole("region",{name:"归档会话列表"})).toBeNull();
+  fireEvent.click(archiveHeading);
+  expect(screen.getAllByRole("region",{name:"会话列表"})).toEqual([activeList]);
+  const archiveList=screen.getByRole("region",{name:"归档会话列表"});
+  expect(archiveList.tabIndex).toBe(0);
+  act(()=>archiveList.focus());
+  fireEvent.keyDown(archiveList,{key:"End"});
+  expect(document.activeElement).toBe(within(archiveList).getByRole("button",{name:/^Archived row 80/}));
+  expect(request.mock.calls.filter(([action]) => ["archiveSession","deleteSession","deleteSessions"].includes(action))).toHaveLength(0);
+  fireEvent.click(archiveHeading);
+  expect(screen.queryByRole("region",{name:"归档会话列表"})).toBeNull();
+  expect(screen.getByRole("region",{name:"会话列表"})).toBe(activeList);
+});
+
+it.each(["keyboard", "space", "newer-focus", "pointer", "stale-query"] as const)("handles focus when a short final search page removes Load more (%s)", async intent => {
+  const page = Array.from({length:50}, (_, n) => ({
+    session_id:"fixture-"+n,session_name:"Fixture result "+n,message_index:0,text:"Local test row",
+  }));
+  const last = {session_id:"fixture-last",session_name:"Final additional result",message_index:0,text:"Local final test row"};
+  let resolveLast!: (rows:SessionSearchResult[])=>void;
+  const {request} = installDesktopApi({searchSessions:payload=>{
+    if(payload.query==="other query")return [];
+    if(Number(payload.offset ?? 0)===0)return page;
+    return new Promise(resolve=>{resolveLast=resolve;});
+  }});
+  const user=userEvent.setup();
+  render(<App/>);
+  const opener=await screen.findByRole("button",{name:/搜索对话/});
+  await user.click(opener);
+  const dialog=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+  const input=within(dialog).getByRole("textbox");
+  const close=within(dialog).getByRole("button",{name:"关闭"});
+  fireEvent.change(input,{target:{value:"initial fixture"}});
+  const more=await within(dialog).findByRole("button",{name:"加载更多结果"});
+  if(intent==="pointer")await user.click(more);
+  else {
+    within(dialog).getByText("Fixture result 49",{exact:true}).closest("button")!.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(more);
+    await user.keyboard(intent==="space"?" ":"{Enter}");
+  }
+  await waitFor(()=>expect(resolveLast).toBeTypeOf("function"));
+  if(intent==="newer-focus")close.focus();
+  if(intent==="stale-query")fireEvent.change(input,{target:{value:"other query"}});
+  await act(async()=>resolveLast([last]));
+  if(intent==="stale-query"){
+    await within(dialog).findByText("没有匹配的会话内容");
+    expect(within(dialog).queryByRole("button",{name:/Final additional result/})).toBeNull();
+    expect(document.activeElement).toBe(input);
+  } else {
+    const final=await within(dialog).findByRole("button",{name:/Final additional result/});
+    expect(within(dialog).queryByRole("button",{name:"加载更多结果"})).toBeNull();
+    expect(document.activeElement).toBe((intent==="keyboard"||intent==="space")?final:intent==="newer-focus"?close:input);
+  }
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog",{name:"搜索所有会话内容…"})).toBeNull();
+  expect(document.activeElement).toBe(opener);
+  const searches = request.mock.calls.filter(([action])=>action==="searchSessions").map(([,payload])=>[payload.query,payload.offset]);
+  expect(searches).toEqual(intent==="stale-query"?[["initial fixture",0],["initial fixture",50],["other query",0]]:[["initial fixture",0],["initial fixture",50]]);
+});
+it("does not announce a prior workspace's skills refresh failure in another workspace",async()=>{
+  const firstRoot=desktopState.workspace.project_root;
+  const secondRoot="C:/synthetic-skill-owner-b";
+  const originalWorkspace=desktopState.workspace;
+  const otherWorkspace={...originalWorkspace,project_root:secondRoot,project_name:"Synthetic skill workspace B"};
+  const options:Parameters<typeof installDesktopApi>[0]={
+    initialState:{...desktopState,workspace:originalWorkspace},
+    initialPreferences:{recentProjects:[firstRoot,secondRoot]},
+  };
+  const {api,request}=installDesktopApi(options);
+  const original=request.getMockImplementation()!;
+  let rejectOld:((error:Error)=>void)|undefined;
+  request.mockImplementation(async(action,payload)=>{
+    if(action==="refreshSkills"){
+      if(payload.projectRoot===firstRoot)return await new Promise<never>((_resolve,reject)=>{rejectOld=reject;});
+      throw new Error("Synthetic current workspace skill failure");
+    }
+    return original(action,payload);
+  });
+  api.switchWorkspace.mockImplementationOnce(async()=>{
+    options.initialState={...desktopState,workspace:otherWorkspace};
+    return secondRoot;
+  });
+  const user=userEvent.setup();
+  const {container}=render(<App/>);
+  const open=async()=>user.click(await screen.findByRole("button",{name:"\u6280\u80fd"}));
+  const refresh=()=>container.querySelector<HTMLButtonElement>(".skills-page .page-header-action button")!;
+  await open();
+  fireEvent.click(refresh());
+  await waitFor(()=>expect(rejectOld).toBeDefined());
+  await user.click(screen.getByRole("button",{name:"synthetic-skill-owner-b"}));
+  await waitFor(()=>expect(request).toHaveBeenCalledWith("getSession",{projectRoot:secondRoot,sessionId:baseSession.id}));
+  await open();
+  await act(async()=>{rejectOld!(new Error("Synthetic prior workspace skill failure"));});
+  expect(screen.queryByText(/Synthetic prior workspace skill failure/)).toBeNull();
+  await act(async()=>{fireEvent.click(refresh());});
+  expect(await screen.findByText(/Synthetic current workspace skill failure/)).toBeTruthy();
+  expect(request.mock.calls.filter(([action])=>action==="refreshSkills").map(([,p])=>p.projectRoot)).toEqual([firstRoot,secondRoot]);
+});
+
+it.each([
+  {appearanceUnavailable:true,preferencesUnavailable:false},
+  {appearanceUnavailable:false,preferencesUnavailable:true},
+  {appearanceUnavailable:true,preferencesUnavailable:true},
+])("keeps healthy startup independent of presentation reads (%o)",async ({appearanceUnavailable,preferencesUnavailable})=>{
+  const {api,request}=installDesktopApi({initialPreferences:{uiVariant:"liquid-glass"}});
+  localStorage.setItem("reverie.theme","light");
+  if(appearanceUnavailable)api.appearance.mockRejectedValue(new Error("Synthetic appearance transport rejected"));
+  if(preferencesUnavailable)api.uiPreferences.mockRejectedValue(new Error("Synthetic preferences transport rejected"));
+  try {
+    render(<App/>);
+    await screen.findByRole("button",{name:/Test Model/});
+    await waitFor(()=>expect(document.documentElement.dataset.theme).toBe(appearanceUnavailable?"light":"dark"));
+    expect(document.documentElement.dataset.ui).toBe(preferencesUnavailable?"classic":"liquid-glass");
+    expect(api.paths).toHaveBeenCalledTimes(1);
+    expect(api.appearance).toHaveBeenCalledTimes(1);
+    expect(api.uiPreferences).toHaveBeenCalledTimes(2);
+    expect(api.setUiPreferences).not.toHaveBeenCalled();
+    expect(api.setAppearance).not.toHaveBeenCalled();
+    expect(request.mock.calls.filter(([action])=>action==="initialize")).toEqual([["initialize",{projectRoot:"C:/workspace",deferPayloads:true}]]);
+    expect(screen.queryByText(/Synthetic (preferences|appearance) transport rejected/)).toBeNull();
+  } finally {
+    localStorage.removeItem("reverie.theme");
+  }
+});
+
+it.each(["paths","initialize"] as const)("does not hide an essential startup error with healthy presentation reads (%s)",async fatal=>{
+  const {api,request}=installDesktopApi();
+  const original=request.getMockImplementation()!;
+  const message="Synthetic required startup "+fatal+" rejected";
+  if(fatal==="paths")api.paths.mockRejectedValueOnce(new Error(message));
+  else request.mockImplementation((action,payload)=>action==="initialize"?Promise.reject(new Error(message)):original(action,payload));
+  render(<App/>);
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(screen.queryByRole("button",{name:/Test Model/})).toBeNull();
+  expect(request.mock.calls.filter(([action])=>action==="initialize")).toHaveLength(fatal==="paths"?0:1);
+  expect(api.setUiPreferences).not.toHaveBeenCalled();
+  expect(api.setAppearance).not.toHaveBeenCalled();
+});
+
+it.each([["zh-CN","已取消"],["en-US","Cancelled"]] as const)("names an explicitly cancelled collapsed activity without treating it as failure (%s)",async (language,label)=>{
+  const {emitCoreEvent,request}=installDesktopApi({initialPreferences:{language}});
+  const view=render(<App/>);
+  await screen.findByRole("button",{name:/Test Model/});
+  const owner={project_root:"C:/workspace",session_id:baseSession.id,run_id:"display-fixture"};
+  await act(async()=>{
+    emitCoreEvent({type:"run.started",...owner,prompt:"Synthetic display fixture"});
+    emitCoreEvent({type:"ui.event",...owner,event:{event:"activity",activity_id:"fixture-array",title:"Fixture malformed",status:["cancelled"]}});
+    emitCoreEvent({type:"ui.event",...owner,event:{event:"activity",activity_id:"fixture-missing",title:"Fixture missing"}});
+    for(const status of ["cancelled","success","warning"]){
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"activity",activity_id:"fixture-"+status,title:"Fixture "+status,status}});
+    }
+  });
+  const group=await waitFor(()=>{
+    const found=view.container.querySelector<HTMLDetailsElement>('.activity-group[data-activity-category="activity"]');
+    expect(found).toBeTruthy();
+    return found!;
+  });
+  if(!group.open)fireEvent.click(group.querySelector("summary")!);
+  const cancelled=await waitFor(()=>{
+    const found=Array.from(group.querySelectorAll<HTMLDetailsElement>(".activity-item.cancelled")).find(row=>row.querySelector("strong")?.textContent==="Fixture cancelled") ?? null;
+    expect(found).toBeTruthy();
+    return found!;
+  });
+  expect(cancelled.open).toBe(false);
+  const summary=cancelled.querySelector("summary")!;
+  const status=within(summary).getByText(label,{exact:true});
+  expect(status.closest('[aria-hidden="true"]')).toBeNull();
+  expect(within(summary).getAllByText(label,{exact:true})).toHaveLength(1);
+  expect(summary.textContent).not.toMatch(/Not started|未开始|未执行|未启动|not run/i);
+  expect(within(cancelled).queryByRole("alert")).toBeNull();
+  for(const name of ["Fixture malformed","Fixture missing"]){
+    const other=within(group).getByText(name,{exact:true}).closest(".activity-item") as HTMLElement;
+    expect(within(other).queryByText(label,{exact:true})).toBeNull();
+  }
+  for(const state of ["success","warning"]){
+    const other=group.querySelector<HTMLElement>(".activity-item."+state)!;
+    expect(within(other).getByText("Fixture "+state)).toBeTruthy();
+    expect(within(other).queryByText(label,{exact:true})).toBeNull();
+  }
+  expect(request.mock.calls.filter(([action])=>["runPrompt","stopPrompt","resumePrompt","resolveApproval"].includes(action))).toHaveLength(0);
+});
+
+
+it("renders ordinary download refusal and unknown delivery distinctly live and after reload",async()=>{
+  const style=document.createElement('style');
+  style.textContent=readFileSync('src/styles.css','utf8');
+  document.head.append(style);
+  try {
+  const filename="synthetic-not-delivered.txt";
+  const args={action:"download",path:filename};
+  const cases=[
+    {id:"browser-refused",payload:{success:false,output:"",error:"Run cancelled while waiting for approval.",status:"cancelled",data:{delivery:"not_started"}}},
+    {id:"browser-unknown",payload:{success:false,output:"",error:"Browser delivery is unknown.",status:"error",data:{code:"adapter_rejected",delivery:"unknown"}}},
+  ];
+  const labels=[
+    /^(?:\u672a\u53d1\u9001\u64cd\u4f5c|Operation not delivered)$/,
+    /^(?:\u64cd\u4f5c\u7ed3\u679c\u4e0d\u786e\u5b9a|Operation outcome uncertain|Operation outcome is uncertain)$/,
+  ];
+  const initialPreferences={showLiveActivity:true,showToolCalls:true,showToolResults:true,expandToolResults:true};
+  const assertCards=async(container:HTMLElement)=>{
+    const group=await waitFor(()=>{
+      const item=container.querySelector<HTMLDetailsElement>('.activity-group[data-activity-category="tool"]');
+      expect(item).toBeTruthy();return item!;
+    });
+    if(!group.open)fireEvent.click(group.querySelector("summary")!);
+    await waitFor(()=>{
+      const summaries=Array.from(group.querySelectorAll<HTMLElement>(".activity-item > summary"));
+      expect(summaries).toHaveLength(3);
+      const category=summaries[2].querySelector('.activity-heading > small')!;
+      expect(getComputedStyle(category).display).toBe('none');
+      for(const [index,summary] of summaries.slice(0,2).entries()){
+        expect(getComputedStyle(within(summary).getByText(labels[index])).display).not.toBe('none');
+        expect(within(summary).queryByText(labels[1-index])).toBeNull();
+        expect(summary.textContent).not.toContain(filename);
+        expect(within(summary).queryByRole("link")).toBeNull();
+      }
+    });
+  };
+
+  const {emitCoreEvent}=installDesktopApi({initialPreferences});
+  const live=render(<App/>);
+  await screen.findByRole("button",{name:/Test Model/});
+  const owner={project_root:"C:/workspace",session_id:baseSession.id,run_id:"browser-parity-fixture"};
+  await act(async()=>{
+    emitCoreEvent({type:"run.started",...owner,prompt:"Inspect the synthetic report status."});
+    for(const {id,payload} of cases){
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_start",tool_call_id:id,tool_name:"browser",arguments:args}});
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_result",tool_call_id:id,tool_name:"browser",...payload}});
+    }
+    emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_start",tool_call_id:"generic-control",tool_name:"file_ops"}});
+    emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_result",tool_call_id:"generic-control",tool_name:"file_ops",success:true,status:"success",output:"Fixture control"}});
+  });
+  await assertCards(live.container);
+  live.unmount();
+
+  const messages:SessionState["messages"]=[{role:"user",content:"Inspect the synthetic report status."}];
+  for(const {id,payload} of cases){
+    messages.push(
+      {role:"assistant",content:"",tool_calls:[{id,type:"function",function:{name:"browser",arguments:JSON.stringify(args)}}]},
+      {role:"tool",name:"browser",tool_call_id:id,content:JSON.stringify(payload)},
+    );
+  }
+  messages.push(
+    {role:"assistant",content:"",tool_calls:[{id:"generic-control",type:"function",function:{name:"file_ops",arguments:"{}"}}]},
+    {role:"tool",name:"file_ops",tool_call_id:"generic-control",content:"Fixture control"},
+  );
+  installDesktopApi({initialPreferences,initialSession:{...baseSession,messages}});
+  await assertCards(render(<App/>).container);
+  } finally { style.remove(); }
+});
+
+it("keeps a readable ordinary download destination error in live and saved history",async()=>{
+  const id="ordinary-existing-destination-error";
+  const filename="fixture-existing-report.txt";
+  const args={action:"download",path:filename};
+  const reason="Browser download destination already exists.";
+  const payload={success:false,output:"",error:reason,data:{},status:"error"};
+  const raw=JSON.stringify(payload);
+  const initialPreferences={showLiveActivity:true,showToolCalls:true,showToolResults:true,expandToolResults:true};
+  const assertFailureCard=async(container:HTMLElement, saved:boolean)=>{
+    const group=await waitFor(()=>{
+      const item=container.querySelector<HTMLDetailsElement>('.activity-group[data-activity-category="tool"]');
+      expect(item).toBeTruthy();return item!;
+    });
+    if(!group.open)fireEvent.click(group.querySelector("summary")!);
+    const card=await waitFor(()=>{
+      const item=group.querySelector<HTMLDetailsElement>(".activity-item.error");
+      expect(item).toBeTruthy();return item!;
+    });
+    const summary=card.querySelector("summary")!;
+    expect(summary.textContent).not.toContain(filename);
+    expect(within(summary).queryByRole("link")).toBeNull();
+    expect(within(summary).queryByText(/^(?:\u672a\u53d1\u9001\u64cd\u4f5c|Operation not delivered)$/)).toBeNull();
+    if(!card.open)fireEvent.click(summary);
+    await waitFor(()=>{
+      expect(card.querySelector(".activity-expanded")).toBeTruthy();
+      if(saved)expect([...card.querySelectorAll("pre:not(.error)")].map(el=>el.textContent)).toContain(raw);
+      expect(card.querySelector("pre.error")?.textContent).toBe(reason);
+    });
+  };
+
+  const {emitCoreEvent}=installDesktopApi({initialPreferences});
+  const live=render(<App/>);
+  await screen.findByRole("button",{name:/Test Model/});
+  const owner={project_root:"C:/workspace",session_id:baseSession.id,run_id:"ordinary-existing-destination-fixture"};
+  await act(async()=>{
+    emitCoreEvent({type:"run.started",...owner,prompt:"Inspect this synthetic result."});
+    emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_start",tool_call_id:id,tool_name:"browser",arguments:args}});
+    emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_result",tool_call_id:id,tool_name:"browser",...payload}});
+  });
+  await assertFailureCard(live.container,false);
+  live.unmount();
+
+  const messages:SessionState["messages"]=[
+    {role:"user",content:"Inspect this synthetic result."},
+    {role:"assistant",content:"",tool_calls:[{id,type:"function",function:{name:"browser",arguments:JSON.stringify(args)}}]},
+    {role:"tool",name:"browser",tool_call_id:id,content:raw},
+  ];
+  installDesktopApi({initialPreferences,initialSession:{...baseSession,messages}});
+  await assertFailureCard(render(<App/>).container,true);
+});
+
+
+const pauseTranslations = [
+  {language:"zh-CN",send:"发送",pause:"暂停回复",pausing:"正在暂停",resume:"继续任务",
+    pauseHint:"结束本次请求；如有已保存进度，可用「继续任务」恢复。",waitingHint:"等待本次请求结束，再确认能否继续。"},
+  {language:"en-US",send:"Send",pause:"Pause reply",pausing:"Pausing",resume:"Continue task",
+    pauseHint:"End this request. If progress is saved, use Continue task to resume.",waitingHint:"Waiting for this request to end before checking whether it can resume."},
+] as const;
+
+it.each(pauseTranslations)("keeps one localized Pause control through the ordinary run receipt ($language)", async copy=>{
+  const {request,releasePrompt,emitCoreEvent}=installDesktopApi({gatePrompt:true,initialPreferences:{language:copy.language}});
+  const original=request.getMockImplementation()!;
+  let acknowledgeStop!:()=>void;
+  const waiting=new Promise<void>(resolve=>{acknowledgeStop=resolve;});
+  let interrupted=false;
+  request.mockImplementation(async(action,payload)=>{
+    if(action==="stopPrompt")await waiting;
+    const response=await original(action,payload);
+    if(action==="runPrompt"){
+      interrupted=true;
+      const run=response as Extract<typeof response,{result:{success:boolean}}>;
+      return {...run,result:{...run.result,success:false,state:"interrupted",error:"Synthetic resumable pause",output_text:"Retained output"}};
+    }
+    if(action==="getSession" && interrupted && payload.markRead){
+      const history=response as Extract<typeof response,{session:SessionState}>;
+      return {...history,session:{...history.session,metadata:{...history.session.metadata,prompt_run:{state:"interrupted"}}}};
+    }
+    return response;
+  });
+  const user=userEvent.setup();
+  render(<App />);
+  try{
+    const textarea=await screen.findByRole("textbox",{name:/Test Model/}) as HTMLTextAreaElement;
+    await user.type(textarea,"Synthetic text");
+    const control=screen.getByRole("button",{name:copy.send});
+    await user.click(control);
+    const runId="localized-composer-pause";
+    act(()=>emitCoreEvent({type:"run.started",project_root:"C:/workspace",session_id:baseSession.id,run_id:runId}));
+    expect(await screen.findByRole("button",{name:copy.pause})).toBe(control);
+    expect(control.querySelector("svg.lucide-pause")).toBeTruthy();
+    expect(control.getAttribute("title")).toBe(copy.pauseHint);
+    expect(control.getAttribute("aria-description")).toBe(copy.pauseHint);
+    await user.click(control);
+    expect(request).toHaveBeenCalledWith("stopPrompt",{projectRoot:"C:/workspace",sessionId:baseSession.id,runId,retainForResume:true});
+    expect(await screen.findByRole("button",{name:copy.pausing})).toBe(control);
+    expect(control.getAttribute("title")).toBe(copy.waitingHint);
+    expect(control.getAttribute("aria-description")).toBe(copy.waitingHint);
+    expect(control.getAttribute("aria-disabled")).toBe("true");
+    expect(control.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(control);
+    fireEvent.click(control);
+    expect(screen.queryByRole("button",{name:copy.resume})).toBeNull();
+    expect(request.mock.calls.filter(([action])=>action==="stopPrompt")).toHaveLength(1);
+    await act(async()=>acknowledgeStop());
+    expect(screen.getByRole("button",{name:copy.pausing})).toBe(control);
+    expect(screen.queryByRole("button",{name:copy.resume})).toBeNull();
+    await act(async()=>releasePrompt());
+    expect(await screen.findByRole("button",{name:copy.resume})).toBe(control);
+    expect(document.querySelectorAll(".composer-action")).toHaveLength(1);
+    expect(document.activeElement).toBe(control);
+    await user.click(control);
+    await waitFor(()=>expect(request.mock.calls.filter(([action])=>["runPrompt","stopPrompt","resumePrompt"].includes(action)).map(([action])=>action))
+      .toEqual(["runPrompt","stopPrompt","resumePrompt"]));
+  }finally{await act(async()=>{acknowledgeStop();releasePrompt();});}
+});
+
+it("labels cancel-before-creation as Stop; it never offers to resume an unsent turn",async()=>{
+  const initialState={...desktopState,sessions:{...desktopState.sessions,current_session_id:"",items:[]}};
+  const {request}=installDesktopApi({initialState});
+  const original=request.getMockImplementation()!;
+  let finishCreation!:()=>void;
+  const creating=new Promise<void>(resolve=>{finishCreation=resolve;});
+  request.mockImplementation(async(action,payload)=>{
+    if(action==="createSession")await creating;
+    return original(action,payload);
+  });
+  const user=userEvent.setup();
+  render(<App />);
+  try{
+    const textarea=await screen.findByRole("textbox",{name:/向 Test Model 提问/}) as HTMLTextAreaElement;
+    await user.type(textarea,"Do not submit this draft");
+    const control=screen.getByRole("button",{name:"发送"});
+    await user.click(control);
+    expect(request).toHaveBeenCalledWith("createSession",{projectRoot:"C:/workspace"});
+    expect(await screen.findByRole("button",{name:"停止"})).toBe(control);
+    expect(screen.queryByRole("button",{name:"暂停回复"})).toBeNull();
+    await user.click(control);
+    expect(screen.getByRole("button",{name:"正在停止"})).toBe(control);
+    await act(async()=>finishCreation());
+    expect(await screen.findByRole("button",{name:"发送"})).toBe(control);
+    expect(screen.queryByRole("button",{name:"继续任务"})).toBeNull();
+    expect(textarea.value).toBe("Do not submit this draft");
+    expect(request.mock.calls.filter(([action])=>["runPrompt","stopPrompt","resumePrompt"].includes(action))).toEqual([]);
+  }finally{await act(async()=>finishCreation());}
+});
+
+it.each(["stop-before-tools", "lost-connection"] as const)(
+  "does not offer a stale Continue after background %s and a same-revision native cancellation", async ending=>{
+    const saved: SessionState = {
+      ...baseSession, revision: 17, total: 1, before: null,
+      messages: [{ role: "user", content: "Previously saved turn" }],
+      metadata: { prompt_run: { run_id: "old-persisted-checkpoint", state: "interrupted" } },
+    };
+    const {request,api,emitCoreEvent}=installDesktopApi({initialSession:saved});
+    const normal=request.getMockImplementation()!;
+    let resolvePause!:()=>void, resolveRun!:()=>void, resolveHistory!:()=>void;
+    const pauseReceipt=new Promise<void>(resolve=>{resolvePause=resolve;});
+    const runReceipt=new Promise<void>(resolve=>{resolveRun=resolve;});
+    const freshHistory=new Promise<void>(resolve=>{resolveHistory=resolve;});
+    const reads=vi.fn();
+    const runError=ending==="stop-before-tools" ? "Run stopped before tools started." : "Synthetic desktop connection lost during resume";
+    let ended=false;
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="getSession" && payload.sessionId===saved.id){
+        if(!ended)return {type:"session",session:saved,sessions:desktopState.sessions} as never;
+        reads(payload);
+        await freshHistory;
+        // Stopping before new output does not advance the transcript revision.
+        return {type:"session",session:{...saved,metadata:{prompt_run:{run_id:"new-attempt",state:"cancelled"}}},sessions:desktopState.sessions} as never;
+      }
+      if(action==="stopPrompt"){
+        await pauseReceipt;
+        if(ending==="lost-connection")throw new Error("Synthetic pause IPC disconnected");
+        return normal(action,payload);
+      }
+      if(action==="resumePrompt"){
+        await runReceipt;
+        ended=true;
+        throw new Error(runError);
+      }
+      return normal(action,payload);
+    });
+    api.importDroppedFiles.mockResolvedValueOnce([{name:"B-private-fixture.txt",relativePath:"B-private-fixture.txt",size:1}]);
+    const user=userEvent.setup();
+    const ask=/向 Test Model 提问/;
+    const composer=()=>screen.getByRole("textbox",{name:ask}) as HTMLTextAreaElement;
+    const select=(name:string)=>user.click(screen.getByTitle(name));
+    const outbound=()=>request.mock.calls.filter(([action])=>["runPrompt","resumePrompt","stopPrompt"].includes(action));
+    const continueButton=()=>screen.queryByRole("button",{name:"继续任务"}) as HTMLButtonElement|null;
+    const A="Draft belongs to A", B="Draft belongs to B";
+    render(<App />);
+    try {
+      await screen.findByText("Previously saved turn");
+      await user.type(await screen.findByRole("textbox",{name:ask}),A);
+      await user.click(screen.getByRole("button",{name:"继续任务"}));
+      expect(outbound()).toEqual([["resumePrompt",{projectRoot:"C:/workspace",sessionId:saved.id}]]);
+      await act(async()=>emitCoreEvent({type:"run.started",project_root:"C:/workspace",session_id:saved.id,run_id:"new-attempt",history_message_count:1}));
+      await user.click(await screen.findByRole("button",{name:"暂停回复"}));
+      expect(screen.getByRole("button",{name:"正在暂停"}).getAttribute("aria-busy")).toBe("true");
+      expect(continueButton()).toBeNull();
+      expect(outbound().at(-1)).toEqual(["stopPrompt",{projectRoot:"C:/workspace",sessionId:saved.id,runId:"new-attempt",retainForResume:true}]);
+
+      await select(searchSession.name);
+      const other=await screen.findByRole("textbox",{name:ask}) as HTMLTextAreaElement;
+      await screen.findByText("Investigate cache invalidation");
+      expect(other.value).toBe("");
+      await user.type(other,B);
+      fireEvent.drop(document.querySelector(".composer")!,{dataTransfer:{types:["Files"],files:[new File(["B"],"B-private-fixture.txt",{type:"text/plain"})]}});
+      await screen.findByRole("button",{name:"移除附件 B-private-fixture.txt"});
+      other.focus();
+      await act(async()=>{resolvePause();resolveRun();});
+      expect(other.value).toBe(B);
+      expect(document.activeElement).toBe(other);
+      expect(screen.getByRole("button",{name:"移除附件 B-private-fixture.txt"})).toBeTruthy();
+      expect(screen.queryByText(runError)).toBeNull();
+      expect(screen.queryByText("Synthetic pause IPC disconnected")).toBeNull();
+      expect(continueButton()).toBeNull();
+
+      await select(saved.name);
+      await screen.findByText("Previously saved turn");
+      await waitFor(()=>expect(reads).toHaveBeenCalledWith({projectRoot:"C:/workspace",sessionId:saved.id}));
+      expect(composer().value).toBe(A);
+      expect(screen.queryByRole("button",{name:"移除附件 B-private-fixture.txt"})).toBeNull();
+      const whileVerifying=continueButton()?.disabled===false;
+      await act(async()=>resolveHistory());
+      await waitFor(()=>expect(screen.queryByRole("button",{name:"正在暂停"})).toBeNull());
+      const afterCancellation=continueButton()?.disabled===false;
+      expect(outbound().map(([action])=>action)).toEqual(["resumePrompt","stopPrompt"]);
+      expect({whileVerifying,afterCancellation}).toEqual({whileVerifying:false,afterCancellation:false});
+    } finally {
+      await act(async()=>{resolvePause(); resolveRun(); resolveHistory();});
+    }
+  },
+);
+
+it("keeps the focused composer inert while recovery is verified, then allows a manual confirmed Continue",async()=>{
+  const saved:SessionState={...baseSession,revision:19,total:1,before:null,messages:[{role:"user",content:"Saved recovery fixture"}],
+    metadata:{prompt_run:{run_id:"older-checkpoint",state:"interrupted"}}};
+  const {request}=installDesktopApi({initialSession:saved});
+  const normal=request.getMockImplementation()!;
+  let rejectRun!:()=>void, rejectRead!:()=>void, confirmRead!:()=>void, finishSecondRun!:()=>void;
+  const firstRun=new Promise<void>(resolve=>{rejectRun=resolve;});
+  const firstRead=new Promise<void>(resolve=>{rejectRead=resolve;});
+  const secondRead=new Promise<void>(resolve=>{confirmRead=resolve;});
+  const secondRun=new Promise<void>(resolve=>{finishSecondRun=resolve;});
+  let runs=0, checks=0;
+  request.mockImplementation(async(action,payload)=>{
+    if(action==="getSession"){
+      if(payload.select===false && !payload.markRead){
+        const read=++checks;
+        if(read===1) {await firstRead; throw new Error("Native history temporarily unavailable");}
+        await secondRead;
+      }
+      const history=runs>1 ? {...saved,metadata:{prompt_run:{state:"cancelled"}}} : saved;
+      return {type:"session",session:history,sessions:desktopState.sessions} as never;
+    }
+    if(action==="resumePrompt"){
+      if(++runs===1){await firstRun; throw new Error("Synthetic connection lost");}
+      await secondRun;
+      const response=await normal(action,payload);
+      const reply=response as Extract<typeof response,{result:{success:boolean}}>;
+      return {...reply,result:{...reply.result,success:false,state:"cancelled",error:"Run cancelled.",output_text:""}};
+    }
+    return normal(action,payload);
+  });
+  const user=userEvent.setup();
+  const outbound=()=>request.mock.calls.filter(([action])=>["runPrompt","resumePrompt","stopPrompt"].includes(action));
+  render(<App />);
+  try{
+    await screen.findByText("Saved recovery fixture");
+    const composer=screen.getByRole("textbox",{name:/向 Test Model 提问/}) as HTMLTextAreaElement;
+    await user.type(composer,"Leave the new draft intact");
+    const action=screen.getByRole("button",{name:"继续任务"});
+    await user.click(action);
+    expect(await screen.findByRole("button",{name:"暂停回复"})).toBe(action);
+    await user.click(action);
+    await act(async()=>rejectRun());
+    const waiting=await screen.findByRole("button",{name:"正在核对恢复点"});
+    expect(waiting).toBe(action);
+    expect(document.activeElement).toBe(action);
+    expect(waiting.getAttribute("aria-disabled")).toBe("true");
+    expect(waiting.getAttribute("aria-busy")).toBe("true");
+    expect(waiting).toHaveProperty("disabled",false);
+    await user.keyboard("{Enter}");
+    fireEvent.click(waiting);
+    expect(outbound().map(([name])=>name)).toEqual(["resumePrompt","stopPrompt"]);
+    expect(composer.value).toBe("Leave the new draft intact");
+    await act(async()=>rejectRead());
+    expect(await screen.findByText("未确认恢复点，可重新打开此会话核对。")).toBeTruthy();
+    expect(screen.queryByRole("button",{name:"继续任务"})).toBeNull();
+    expect(screen.getByRole("button",{name:"发送"})).toBe(action);
+
+    const sidebar=screen.getByTitle(saved.name);
+    await user.click(sidebar);
+    expect(await screen.findByRole("button",{name:"正在核对恢复点"})).toBe(action);
+    expect(document.activeElement).toBe(sidebar);
+    await act(async()=>confirmRead());
+    expect(await screen.findByRole("button",{name:"继续任务"})).toBe(action);
+    expect(document.activeElement).toBe(sidebar);
+    expect(outbound().map(([name])=>name)).toEqual(["resumePrompt","stopPrompt"]);
+    await user.click(action);
+    expect(await screen.findByRole("button",{name:"暂停回复"})).toBe(action);
+    expect(outbound().map(([name])=>name)).toEqual(["resumePrompt","stopPrompt","resumePrompt"]);
+    expect(composer.value).toBe("Leave the new draft intact");
+    await act(async()=>finishSecondRun());
+  }finally{
+    await act(async()=>{rejectRun();rejectRead();confirmRead();finishSecondRun();});
+  }
+});
+
+it.each(["older","missing"] as const)(
+  "keeps recovery unverified when the explicit verification reply is %s after a durable transcript advance",async replyKind=>{
+    const retained:SessionState["messages"]=[{role:"user",content:"Retained native question"},{role:"assistant",content:"Retained native response"}];
+    const saved:SessionState={...baseSession,revision:19,total:3,before:null,messages:[...retained,{role:"user",content:"Old interrupted question"}],
+      metadata:{prompt_run:{run_id:"old-checkpoint",state:"interrupted"}}};
+    const rewound:SessionState={...saved,revision:20,total:2,messages:retained,metadata:{prompt_run:{run_id:"rewound",state:"cancelled"}}};
+    const newest:SessionState={...rewound,revision:21,total:3,messages:[...retained,{role:"user",content:"New durable checkpoint prompt"}],
+      metadata:{prompt_run:{run_id:"replacement-current",state:"interrupted"}}};
+    const {request,api}=installDesktopApi({initialSession:saved});
+    api.importDroppedFiles.mockResolvedValueOnce([{name:"kept-fixture.txt",relativePath:"kept-fixture.txt",size:1}]);
+    const base=request.getMockImplementation()!;
+    let rejectRun!:()=>void, replyOld!:()=>void, replyCurrent!:()=>void;
+    const holdRun=new Promise<void>(resolve=>{rejectRun=resolve;});
+    const oldRead=new Promise<void>(resolve=>{replyOld=resolve;});
+    const currentRead=new Promise<void>(resolve=>{replyCurrent=resolve;});
+    let checks=0;
+    request.mockImplementation(async(action,payload)=>{
+      if(action==="getSession" && payload.sessionId===saved.id){
+        if(payload.select===false && !payload.markRead){
+          if(++checks===1){
+            await oldRead;
+            const older:SessionState={...saved,revision:replyKind==="missing"?undefined:19};
+            return {type:"session",session:older,sessions:desktopState.sessions} as never;
+          }
+          await currentRead;
+          return {type:"session",session:newest,sessions:desktopState.sessions} as never;
+        }
+        return {type:"session",session:saved,sessions:desktopState.sessions} as never;
+      }
+      if(action==="rewindSession")return {type:"session.updated",session:rewound,sessions:desktopState.sessions} as never;
+      if(action==="resumePrompt"){await holdRun;throw new Error("Synthetic disconnected resume");}
+      return base(action,payload);
+    });
+    const user=userEvent.setup();
+    const checksCount=()=>request.mock.calls.filter(([action,payload])=>action==="getSession" && payload.select===false && !payload.markRead).length;
+    render(<App />);
+    try {
+      await screen.findByText("Old interrupted question");
+      const composer=screen.getByRole("textbox",{name:/向 Test Model 提问/}) as HTMLTextAreaElement;
+      await user.type(composer,"Local draft preserved through verification");
+      fireEvent.drop(document.querySelector(".composer")!,{dataTransfer:{types:["Files"],files:[new File(["mock"],"kept-fixture.txt",{type:"text/plain"})]}});
+      await screen.findByRole("button",{name:"移除附件 kept-fixture.txt"});
+      const control=screen.getByRole("button",{name:"继续任务"});
+      await user.click(control);
+      await user.click(await screen.findByRole("button",{name:"暂停回复"}));
+      await act(async()=>rejectRun());
+      expect(await screen.findByRole("button",{name:"正在核对恢复点"})).toBe(control);
+      expect(checksCount()).toBe(1);
+
+      await user.click(screen.getByRole("button",{name:"回退上一轮"}));
+      await user.click(within(screen.getByRole("alertdialog")).getByRole("button",{name:"确认回退"}));
+      await screen.findByText("已回退上一轮对话");
+      expect(screen.queryByText("Old interrupted question")).toBeNull();
+      expect(screen.getByText("Retained native response")).toBeTruthy();
+      expect(composer.value).toBe("Local draft preserved through verification");
+      expect(screen.getByRole("button",{name:"移除附件 kept-fixture.txt"})).toBeTruthy();
+      composer.focus();
+      await act(async()=>replyOld());
+      expect(screen.queryByRole("button",{name:"继续任务"})).toBeNull();
+      expect(screen.getByText("未确认恢复点，可重新打开此会话核对。")).toBeTruthy();
+      expect(screen.queryByText("Old interrupted question")).toBeNull();
+      expect(document.activeElement).toBe(composer);
+
+      const sidebar=screen.getByTitle(saved.name);
+      await user.click(sidebar);
+      expect(await screen.findByRole("button",{name:"正在核对恢复点"})).toBe(control);
+      expect(checksCount()).toBe(2);
+      await act(async()=>replyCurrent());
+      expect(await screen.findByRole("button",{name:"继续任务"})).toBe(control);
+      expect(await screen.findByText("New durable checkpoint prompt")).toBeTruthy();
+      expect(screen.queryByText("Old interrupted question")).toBeNull();
+      expect(composer.value).toBe("Local draft preserved through verification");
+      expect(screen.getByRole("button",{name:"移除附件 kept-fixture.txt"})).toBeTruthy();
+      expect(document.activeElement).toBe(sidebar);
+      expect(request.mock.calls.filter(([action])=>["runPrompt","resumePrompt","stopPrompt"].includes(action)).map(([action])=>action))
+        .toEqual(["resumePrompt","stopPrompt"]);
+    }finally{
+      await act(async()=>{rejectRun();replyOld();replyCurrent();});
+    }
+  },
+);
+
+it("does not repeat a result moved across offset pages, while advancing by the raw page and keeping other messages in that session",async()=>{
+  const hit=(number:number):SessionSearchResult=>({
+    session_id:"synthetic-page-"+number,session_name:"Paging fixture "+number,message_index:0,text:"Synthetic entry",
+  });
+  const first=Array.from({length:50},(_,index)=>hit(index));
+  const overlap=[first[49],...Array.from({length:49},(_,index)=>hit(index+50))];
+  const otherMessage={...first[49],message_index:1,text:"Other message in the same session"};
+  const {request}=installDesktopApi({searchSessions:payload=>{
+    if(payload.query==="outside fixture")return [];
+    return Number(payload.offset)===0?first:Number(payload.offset)===50?overlap:[otherMessage];
+  }});
+  const user=userEvent.setup();
+  render(<App/>);
+  await user.click(await screen.findByRole("button",{name:/搜索对话/}));
+  const dialog=await screen.findByRole("dialog",{name:"搜索所有会话内容…"});
+  const ui=within(dialog);
+  const input=ui.getByRole("textbox");
+  fireEvent.change(input,{target:{value:"overlap fixture"}});
+  const more=await ui.findByRole("button",{name:"加载更多结果"});
+  expect(ui.getAllByRole("button",{name:/Paging fixture/})).toHaveLength(50);
+
+  fireEvent.click(more);
+  await ui.findByText("Paging fixture 98");
+  expect(ui.getAllByText("Paging fixture 49",{exact:true})).toHaveLength(1);
+  expect(ui.getAllByRole("button",{name:/Paging fixture/})).toHaveLength(99);
+  expect(ui.getByText("已合并翻页时重复的结果。重新搜索可查看最新结果。").getAttribute("role")).toBe("status");
+
+  fireEvent.click(ui.getByRole("button",{name:"加载更多结果"}));
+  expect(await ui.findByText("Other message in the same session")).toBeTruthy();
+  expect(ui.getAllByText("Paging fixture 49",{exact:true})).toHaveLength(2);
+  expect(ui.getAllByRole("button",{name:/Paging fixture/})).toHaveLength(100);
+  expect(ui.queryByRole("button",{name:"加载更多结果"})).toBeNull();
+  expect(request.mock.calls.filter(([action])=>action==="searchSessions").map(([,p])=>[p.query,p.offset]))
+    .toEqual([["overlap fixture",0],["overlap fixture",50],["overlap fixture",100]]);
+
+  fireEvent.change(input,{target:{value:"outside fixture"}});
+  await ui.findByText("没有匹配的会话内容");
+  expect(ui.queryByText("已合并翻页时重复的结果。重新搜索可查看最新结果。")).toBeNull();
+  expect(ui.queryByRole("button",{name:/Paging fixture/})).toBeNull();
+  expect(request.mock.calls.some(([action,payload])=>action==="runPrompt"||(action==="getSession"&&String(payload.sessionId).startsWith("synthetic-page-")))).toBe(false);
+});
+
+describe("P13.3 passive legacy attachment history", () => {
+  it.each([
+    ["local_image", "历史图片附件（路径未确认）", "zh-CN"],
+    ["local_video", "历史视频附件（路径未确认）", "zh-CN"],
+    ["local_image", "Historical image attachment (path unconfirmed)", "en-US"],
+  ] as const)("keeps a pure legacy %s marker visible without exposing or opening its path", async (type, label, language) => {
+    const { api, request } = installDesktopApi({ initialPreferences: { language }, initialSession: { ...baseSession,
+      messages: [{ role: "user", content: [{ type, path: "synthetic-legacy-alias.bin", file_name: "synthetic-unconfirmed-name.bin" }] }] } });
+    const opened = vi.fn();
+    window.addEventListener("reverie:file-open", opened);
+    try {
+      const mounted = render(<App />);
+      const shown = await screen.findByText(label);
+      expect(shown.closest(".message.user")).toBeTruthy();
+      const body = mounted.container.querySelector(".message.user .message-body")!;
+      expect(within(body as HTMLElement).queryByRole("button")).toBeNull();
+      expect(within(body as HTMLElement).queryByRole("link")).toBeNull();
+      expect(body.textContent).not.toContain("synthetic-legacy-alias.bin");
+      expect(body.textContent).not.toContain("synthetic-unconfirmed-name.bin");
+      expect(opened).not.toHaveBeenCalled();
+      expect(api.workbench.mock.calls.filter(([operation]) => ["preview","open-editor"].includes(operation))).toHaveLength(0);
+      expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+    } finally { window.removeEventListener("reverie:file-open", opened); }
+  });
+
+  it("keeps ordinary text in order with malformed and empty legacy markers, all inert", async () => {
+    const { api } = installDesktopApi({ initialPreferences: { language: "zh-CN" }, initialSession: { ...baseSession, messages: [{ role: "user", content: [
+      { type: "text", text: "Before historical fixtures" },
+      { type: "local_image", file_path: 7, path: "do-not-display-numeric.png" },
+      { type: "text", text: "Between historical fixtures" },
+      { type: "local_video", file_path: "   ", path: "do-not-display-empty.mp4" },
+      { type: "text", text: "After historical fixtures" },
+    ] }] } });
+    const mounted = render(<App />);
+    await screen.findByText("历史视频附件（路径未确认）");
+    const body = mounted.container.querySelector(".message.user .message-body")!;
+    expect([...body.children].map(node => node.textContent)).toEqual([
+      "Before historical fixtures", "历史图片附件（路径未确认）", "Between historical fixtures",
+      "历史视频附件（路径未确认）", "After historical fixtures",
+    ]);
+    expect(within(body as HTMLElement).queryByRole("button")).toBeNull();
+    expect(within(body as HTMLElement).queryByRole("link")).toBeNull();
+    expect(body.textContent).not.toContain("do-not-display");
+    expect(api.workbench.mock.calls.filter(([operation]) => ["preview","open-editor"].includes(operation))).toHaveLength(0);
+  });
+
+  it("preserves ordinary current history attachment cards and text without opening them", async () => {
+    const { api } = installDesktopApi({ initialSession: { ...baseSession, messages: [{ role: "user", content: [
+      { type: "text", text: "Current attachment text" },
+      { type: "local_image", file_path: "fixture/current.png", file_name: "current.png", file_size: 2 },
+      { type: "local_video", file_path: "fixture/current.mp4", file_name: "current.mp4", file_size: 3 },
+    ] }] } });
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "打开文件预览 current.png" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开文件预览 current.mp4" })).toBeTruthy();
+    expect(screen.getByText("Current attachment text")).toBeTruthy();
+    expect(screen.queryByText(/历史图片附件（路径未确认）/)).toBeNull();
+    expect(api.workbench.mock.calls.filter(([operation]) => ["preview","open-editor"].includes(operation))).toHaveLength(0);
+  });
+});
+
+it.each([
+  { language: "zh-CN", chapter: "Writer \u6838\u5fc3\u62a5\u544a\uff1a\u7b2c 2 \u7ae0\u5df2\u63d0\u4ea4\uff08\u672a\u72ec\u7acb\u6838\u9a8c\uff09", manuscript: "Writer \u6838\u5fc3\u62a5\u544a\uff1a\u5168\u7a3f\u5df2\u5b8c\u6210\uff08\u672a\u72ec\u7acb\u6838\u9a8c\uff09" },
+  { language: "en-US", chapter: "Writer reports chapter 2 committed (not independently verified)", manuscript: "Writer reports manuscript complete (not independently verified)" },
+] as const)("Writer passive live reported results display both auxiliary labels ($language)", async (copy) => {
+  const {emitCoreEvent, request} = installDesktopApi({initialPreferences: { language:copy.language, showLiveActivity:true, showToolCalls:true, showToolResults:true, expandToolResults:true }});
+  const live = render(<App/>);
+  await screen.findByRole("button", {name:/Test Model/});
+  const owner={project_root:"C:/workspace",session_id:baseSession.id,run_id:"writer-report-passive-fixture"};
+  const chapter = {chapter:{chapter:2,quality:{passed:true},summary:"synthetic only"},project:{novel_id:"fixture",completed_chapters:2,native_commit_pending:false}};
+  const manuscript = {novel_id:"fixture",status:"complete",completion_ready:true,mismatches:[],blocking_issues:[],target_chars:6000,disk_total_chars:6200,state_total_chars:6200,disk_chapter_count:2};
+  const receipts = [
+    {id:"writer-passive-chapter",args:{action:"commit_chapter",chapter:2,novel_id:"fixture"},data:chapter,success:true,status:"success",error:null},
+    {id:"writer-passive-complete",args:{action:"complete",novel_id:"fixture"},data:manuscript,success:true,status:"success",error:null},
+    {id:"writer-passive-audit",args:{action:"audit",novel_id:"fixture"},data:manuscript,success:true,status:"success",error:null},
+    {id:"writer-passive-failure",args:{action:"complete",novel_id:"fixture"},data:manuscript,success:false,status:"error",error:"synthetic rejection"},
+  ];
+  await act(async()=>{
+    emitCoreEvent({type:"run.started",...owner,prompt:"Inspect these synthetic returned reports."});
+    for(const rec of receipts){
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_start",type:"tool_start",tool_call_id:rec.id,tool_name:"serial_novel",arguments:rec.args}});
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_result",type:"tool_result",tool_call_id:rec.id,tool_name:"serial_novel",
+        success:rec.success,status:rec.status,error:rec.error,data:rec.data,output:JSON.stringify(rec.data)}});
+    }
+  });
+  const group = await waitFor(() => {
+    const item = live.container.querySelector<HTMLDetailsElement>('.activity-group[data-activity-category="tool"]');
+    expect(item).toBeTruthy(); return item!;
+  });
+  if(!group.open)fireEvent.click(group.querySelector("summary")!);
+  await waitFor(()=>{
+    expect(within(group).getAllByText(copy.chapter,{exact:true})).toHaveLength(1);
+    expect(within(group).getAllByText(copy.manuscript,{exact:true})).toHaveLength(1);
+    expect(group.querySelectorAll(".activity-item.error")).toHaveLength(1);
+  });
+  expect(request.mock.calls.some(([action])=>action==="runPrompt")).toBe(false);
+});
+
+it.each([
+  { language: "zh-CN", list: "Writer 核心报告：3 个项目条目，待提交 1 个，提交状态未知 1 个（未独立核验）", empty: "Writer 核心报告：0 个项目条目，待提交 0 个，提交状态未知 0 个（未独立核验）" },
+  { language: "en-US", list: "Writer reports 3 project entries: 1 pending commit, 1 pending-state unknown (not independently verified)", empty: "Writer reports 0 project entries: 0 pending commit, 0 pending-state unknown (not independently verified)" },
+] as const)("Writer passive project list displays returned counts and uncertainty ($language)", async (copy) => {
+  const {emitCoreEvent,request}=installDesktopApi({initialPreferences:{language:copy.language,showLiveActivity:true,showToolCalls:true,showToolResults:true,expandToolResults:true}});
+  const view=render(<App/>);
+  await screen.findByRole("button",{name:/Test Model/});
+  const owner={project_root:"C:/workspace",session_id:baseSession.id,run_id:"writer-passive-project-list-fixture"};
+  const projects=[{novel_id:"fixture-one",native_commit_pending:true},{novel_id:"fixture-two",native_commit_pending:false},{novel_id:"fixture-three"}];
+  const receipts=[
+    {id:"writer-returned-list",action:"list_projects",data:{projects},success:true,status:"success",error:null},
+    {id:"writer-returned-empty-list",action:"list_projects",data:{projects:[]},success:true,status:"success",error:null},
+    {id:"writer-status-list",action:"status",data:{projects},success:true,status:"success",error:null},
+    {id:"writer-list-failure",action:"list_projects",data:{projects},success:false,status:"error",error:"fixture failure"},
+  ];
+  await act(async()=>{
+    emitCoreEvent({type:"run.started",...owner,prompt:"Synthetic returned Writer project list"});
+    for(const row of receipts){
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_start",type:"tool_start",tool_call_id:row.id,tool_name:"serial_novel",arguments:{action:row.action}}});
+      emitCoreEvent({type:"ui.event",...owner,event:{event:"tool_result",type:"tool_result",tool_call_id:row.id,tool_name:"serial_novel",success:row.success,status:row.status,error:row.error,data:row.data,output:JSON.stringify(row.data)}});
+    }
+  });
+  const group=await waitFor(()=>{
+    const item=view.container.querySelector<HTMLDetailsElement>('.activity-group[data-activity-category="tool"]');
+    expect(item).toBeTruthy();return item!;
+  });
+  if(!group.open)fireEvent.click(group.querySelector("summary")!);
+  await waitFor(()=>{
+    expect(within(group).getAllByText(copy.list,{exact:true})).toHaveLength(1);
+    expect(within(group).getAllByText(copy.empty,{exact:true})).toHaveLength(1);
+    expect(group.querySelectorAll(".activity-item.error")).toHaveLength(1);
+  });
+  expect(request.mock.calls.some(([action])=>action==="runPrompt")).toBe(false);
+});
+
+describe("ordinary bootstrap session and composer ownership", () => {
+  it("keeps input disabled until its draft is restored and workspace auto-save is ready", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let releaseTranscript!: () => void;
+    let releaseCatalog!: () => void;
+    const transcript = new Promise<void>(resolve => { releaseTranscript = resolve; });
+    const catalog = new Promise<void>(resolve => { releaseCatalog = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.sessionId === baseSession.id) await transcript;
+      if (action === "getState") await catalog;
+      return original(action, payload);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const editor = () => document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    await waitFor(() => expect(editor()?.disabled).toBe(true));
+    await user.type(editor(), "early");
+    expect(editor().value).not.toContain("early");
+    await act(async () => releaseTranscript());
+    await waitFor(() => expect(request.mock.calls.some(([action]) => action === "getState")).toBe(true));
+    expect(editor().disabled).toBe(true);
+    await act(async () => releaseCatalog());
+    await waitFor(() => expect(editor().disabled).toBe(false));
+    await user.type(editor(), "after restore");
+    expect(editor().value).toContain("after restore");
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it("keeps the conversation selected from the sidebar while the initial transcript read is outstanding", async () => {
+    const { request } = installDesktopApi();
+    const original = request.getMockImplementation()!;
+    let release!: () => void;
+    const slowInitial = new Promise<void>(resolve => { release = resolve; });
+    request.mockImplementation(async (action, payload) => {
+      if (action === "getSession" && payload.sessionId === baseSession.id) await slowInitial;
+      return original(action, payload);
+    });
+    render(<App />);
+    const row = () => [...document.querySelectorAll<HTMLButtonElement>(".session-item")].find(item => item.textContent?.includes(searchSession.name));
+    await waitFor(() => expect(row()).toBeTruthy());
+    fireEvent.click(row()!);
+    await waitFor(() => expect(document.querySelector(".conversation-header")?.textContent).toContain(searchSession.name));
+    await act(async () => release());
+    await waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")?.disabled).toBe(false));
+    expect(document.querySelector(".conversation-header")?.textContent).toContain(searchSession.name);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+});
+
+describe("saved Writer delivery receipts", () => {
+  const receipt = { version: 1, action: "complete", draft: "unknown", chapter_commit: "unknown", delivery: "complete" };
+  const completed = {
+    success: true, output: "Original synthetic Writer output", error: null, status: "success",
+    data: { writer_receipt: receipt },
+  };
+  async function readResult(item: Element, heading: string) {
+    fireEvent.click(item.querySelector("summary")!);
+    const label = await within(item as HTMLElement).findByText(heading, { exact: true });
+    expect(label.nextElementSibling?.tagName).toBe("PRE");
+    return label.nextElementSibling?.textContent;
+  }
+
+  function messages(rows: Array<{ name: string; result: unknown; id: string }>): SessionState["messages"] {
+    return rows.flatMap(({ name, result, id }) => [
+      { role: "assistant", content: "", tool_calls: [{ id, function: { name, arguments: JSON.stringify({ action: "complete" }) } }] },
+      { role: "tool", name, tool_call_id: id, content: JSON.stringify(result) },
+    ]);
+  }
+
+  it.each([
+    { language: "en-US" as const, label: "Manuscript delivery verified" },
+    { language: "zh-CN" as const, label: "全稿交付已核验" },
+  ])("shows only the localized verified label and preserves the saved result ($language)", async ({ language, label }) => {
+    const serialized = JSON.stringify(completed);
+    const { request } = installDesktopApi({
+      initialSession: { ...baseSession, messages: messages([{ name: "serial_novel", result: completed, id: "saved-writer-complete" }]) },
+      initialPreferences: { language, showToolResults: true, expandToolResults: true },
+    });
+    render(<App />);
+    const verified = await screen.findByText(label, { exact: true });
+    const item = verified.closest(".activity-item.success")!;
+    expect(item).toBeTruthy();
+    expect(await readResult(item, language === "en-US" ? "Tool result" : "工具结果")).toBe(serialized);
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it("shows a saved Writer failure with the diagnostic intact and does not replay it", async () => {
+    const result = { success: false, status: "error", output: "", error: "Original failure details",
+      data: { writer_receipt: { ...receipt, delivery: "incomplete", reason: "completion_blocked" } } };
+    const { request } = installDesktopApi({
+      initialSession: { ...baseSession, messages: messages([{ name: "serial_novel", result, id: "saved-writer-blocked" }]) },
+      initialPreferences: { language: "en-US", showToolResults: true, expandToolResults: true },
+    });
+    render(<App />);
+    const label = await screen.findByText("Manuscript checks failed. Review the audit.", { exact: true });
+    const item = label.closest(".activity-item.error")!;
+    expect(item).toBeTruthy();
+    expect(await readResult(item, "Tool result")).toBe(JSON.stringify(result));
+    expect(screen.queryByText("Manuscript delivery verified")).toBeNull();
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it("keeps missing, malformed, contradictory, failed, and other-tool history generic", async () => {
+    const cases = [
+      { name: "serial_novel", result: { ...completed, data: {} } },
+      { name: "serial_novel", result: { ...completed, data: { writer_receipt: { ...receipt, version: 2 } } } },
+      { name: "serial_novel", result: { ...completed, data: { writer_receipt: { ...receipt, chapter_commit: "committed" } } } },
+      { name: "serial_novel", result: { ...completed, success: false, status: "error", error: "Synthetic preserved failure detail" } },
+      { name: "other_tool", result: completed },
+    ].map((item, index) => ({ ...item, id: `saved-writer-invalid-${index}` }));
+    const { request } = installDesktopApi({
+      initialSession: { ...baseSession, messages: messages(cases) },
+      initialPreferences: { showToolResults: true, expandToolResults: true },
+    });
+    render(<App />);
+    await waitFor(() => expect(document.querySelectorAll(".activity-item")).toHaveLength(cases.length));
+    expect(screen.queryByText(/Manuscript delivery verified|全稿交付已核验/)).toBeNull();
+    expect(document.querySelectorAll(".activity-copy > small")).toHaveLength(0);
+    expect(document.querySelectorAll(".activity-item.error")).toHaveLength(1);
+    const saved = [];
+    for (const item of document.querySelectorAll(".activity-item")) saved.push(await readResult(item, "工具结果"));
+    expect(saved).toEqual(cases.map(item => JSON.stringify(item.result)));
+    expect(saved[3]).toContain("Synthetic preserved failure detail");
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it("never promotes a saved commit_chapter receipt to manuscript delivery or leaks when tool results are hidden", async () => {
+    const chapterReceipt = { version: 1, action: "commit_chapter", chapter: 2, draft: "unknown", chapter_commit: "committed", delivery: "unknown" };
+    const chapterResult = { success: true, output: "Chapter 2 committed", error: null, status: "success", data: { writer_receipt: chapterReceipt } };
+    const { request } = installDesktopApi({
+      initialSession: {
+        ...baseSession,
+        messages: [
+          { role: "assistant", content: "", tool_calls: [{ id: "saved-writer-ch2", function: { name: "serial_novel", arguments: JSON.stringify({ action: "commit_chapter", chapter: 2 }) } }] },
+          { role: "tool", name: "serial_novel", tool_call_id: "saved-writer-ch2", content: JSON.stringify(chapterResult) },
+          ...messages([{ name: "serial_novel", result: completed, id: "saved-writer-hidden" }]),
+        ],
+      },
+      initialPreferences: { language: "en-US", showToolResults: false, expandToolResults: false },
+    });
+    render(<App />);
+    await screen.findByRole("button", { name: "Command palette" });
+    expect(screen.queryByText(/Manuscript delivery verified|全稿交付已核验/)).toBeNull();
+    expect(request.mock.calls.some(([action]) => action === "runPrompt")).toBe(false);
+  });
+
+  it.each([
+    { language: "en-US" as const, label: "Manuscript delivery verified", fallback: "Tool result" },
+    { language: "zh-CN" as const, label: "全稿交付已核验", fallback: "工具结果" },
+  ])("HistoryToolResult renders verified Writer receipt only for valid serial_novel complete v1 ($language)", ({ language, label, fallback }) => {
+    const serialized = JSON.stringify(completed);
+    const { unmount } = render(
+      <I18nProvider language={language}>
+        <HistoryToolResult message={{ role: "tool", name: "serial_novel", content: serialized }} text={serialized} defaultExpanded />
+      </I18nProvider>,
+    );
+    expect(screen.getByText(label, { exact: true })).toBeTruthy();
+    expect(document.querySelector(".history-tool-result pre")?.textContent).toBe(serialized);
+    unmount();
+
+    const rejected: Array<{ name?: string; text: string }> = [
+      { name: "serial_novel", text: JSON.stringify({ ...completed, data: { writer_receipt: { version: 1, action: "commit_chapter", chapter: 2, draft: "unknown", chapter_commit: "committed", delivery: "unknown" } } }) },
+      { name: "serial_novel", text: JSON.stringify({ success: false, status: "error", output: "", error: "Blocked", data: { writer_receipt: { ...receipt, delivery: "incomplete", reason: "completion_blocked" } } }) },
+      { name: "serial_novel", text: JSON.stringify({ ...completed, data: { writer_receipt: { ...receipt, version: 2 } } }) },
+      { name: "serial_novel", text: JSON.stringify({ ...completed, data: { writer_receipt: { ...receipt, chapter_commit: "committed" } } }) },
+      { name: "serial_novel", text: "not-json" },
+      { name: undefined, text: serialized },
+      { name: "other_tool", text: serialized },
+    ];
+    for (const item of rejected) {
+      const view = render(
+        <I18nProvider language={language}>
+          <HistoryToolResult message={{ role: "tool", ...(item.name ? { name: item.name } : {}), content: item.text }} text={item.text} defaultExpanded />
+        </I18nProvider>,
+      );
+      expect(screen.queryByText(label, { exact: true })).toBeNull();
+      expect(view.container.querySelector(".trace-summary small")?.textContent).toBe(fallback);
+      expect(view.container.querySelector(".history-tool-result pre")?.textContent).toBe(item.text);
+      view.unmount();
+    }
   });
 });

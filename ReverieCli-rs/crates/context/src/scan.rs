@@ -2,7 +2,7 @@ use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Component, Path};
@@ -57,7 +57,7 @@ pub struct ScanOptions {
 }
 
 pub fn changes(previous: Vec<FileEntry>, current: Vec<FileEntry>) -> (Vec<FileEntry>, Vec<String>) {
-    let mut previous: BTreeMap<_, _> = previous
+    let mut previous: HashMap<_, _> = previous
         .into_iter()
         .map(|entry| (entry.path.clone(), entry))
         .collect();
@@ -65,7 +65,9 @@ pub fn changes(previous: Vec<FileEntry>, current: Vec<FileEntry>) -> (Vec<FileEn
         .into_iter()
         .filter(|entry| previous.remove(&entry.path).as_ref() != Some(entry))
         .collect();
-    (changed, previous.into_keys().collect())
+    let mut removed: Vec<String> = previous.into_keys().collect();
+    removed.sort_unstable();
+    (changed, removed)
 }
 
 pub fn default_options(_root: &Path) -> Result<ScanOptions> {
@@ -109,12 +111,23 @@ pub fn files_with_cancel(
     options: &ScanOptions,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<FileEntry>> {
+    files_with_previous(root, options, None, true, cancelled)
+}
+
+pub(crate) fn files_with_previous(
+    root: &Path,
+    options: &ScanOptions,
+    previous: Option<&HashMap<&str, &FileEntry>>,
+    hash_changed: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<FileEntry>> {
     let walk = walk(root, options)?;
     let extensions: HashSet<&str> = options
         .extensions
         .iter()
         .map(|item| item.trim_start_matches('.'))
         .collect();
+    let now_ns = unix_nanos(SystemTime::now());
     let mut files = Vec::new();
     for item in walk {
         if cancelled() {
@@ -144,15 +157,35 @@ pub fn files_with_cancel(
             }
             Err(error) => return Err(error.into()),
         };
+        let rel = relative_path(path.strip_prefix(root)?)?;
+        let size: i64 = metadata.len().try_into()?;
+        let modified_ns = unix_nanos(metadata.modified()?);
+        // Classic racy-git guard: only reuse a cached digest when the file's
+        // mtime is strictly older than 2 seconds so same-tick writes in tests
+        // or rapid edits always re-hash from disk.
+        let reused_hash = previous.and_then(|map| {
+            map.get(rel.as_str()).and_then(|prev| {
+                if prev.size == size
+                    && prev.modified_ns == modified_ns
+                    && now_ns.saturating_sub(modified_ns) > 2_000_000_000
+                    && (metadata.len() > 1024 * 1024 || !prev.content_hash.is_empty())
+                {
+                    Some(prev.content_hash.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        let content_hash = match reused_hash {
+            Some(hash) => hash,
+            None if hash_changed && metadata.len() <= 1024 * 1024 => hash_bytes(&fs::read(path)?),
+            None => String::new(),
+        };
         files.push(FileEntry {
-            path: relative_path(path.strip_prefix(root)?)?,
-            size: metadata.len().try_into()?,
-            modified_ns: unix_nanos(metadata.modified()?),
-            content_hash: if metadata.len() <= 1024 * 1024 {
-                hash_bytes(&fs::read(path)?)
-            } else {
-                String::new()
-            },
+            path: rel,
+            size,
+            modified_ns,
+            content_hash,
         });
     }
     Ok(files)

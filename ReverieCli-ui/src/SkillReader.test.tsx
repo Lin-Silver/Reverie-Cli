@@ -81,4 +81,44 @@ describe('SkillReader source-bound pages',()=>{
     await act(async()=>resolve(page('后',1,2)));await screen.findByText('前后');
     expect(within(screen.getByRole('dialog')).queryByRole('button',{name:'继续读取'})).toBeNull();
   });
+
+
+  it('returns a lost keyboard focus directly to read again after the next page fails',async()=>{
+    const user=userEvent.setup();
+    let fail!:(reason:Error)=>void,count=0;
+    const {request}=setup(async()=>++count===1?page('Owned first page',0,20,16):count===2?new Promise((_resolve,reject)=>{fail=reject;}):page('Owned replacement'));
+    await screen.findByText('Owned first page');
+    const next=screen.getByRole('button',{name:'\u7ee7\u7eed\u8bfb\u53d6'});
+    next.focus();
+    await user.keyboard('{Enter}');
+    expect(request).toHaveBeenCalledTimes(2);
+    await act(async()=>{fail(Error('Synthetic read failed'));});
+    expect(screen.getByRole('alert').textContent).toBe('Synthetic read failed');
+    expect(screen.queryByRole('button',{name:'\u7ee7\u7eed\u8bfb\u53d6'})).toBeNull();
+    const retry=screen.getByRole('button',{name:'\u91cd\u65b0\u8bfb\u53d6'});
+    expect(document.activeElement).toBe(retry);
+
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('Owned replacement')).toBeTruthy();
+    expect(request).toHaveBeenCalledTimes(3);
+    for(const [index,offset] of [0,16,0].entries())expect(request).toHaveBeenNthCalledWith(index+1,'lookupSkill',expect.objectContaining({body_offset:offset}));
+  });
+
+  it.each([false,true])('preserves another focus target after rejection (outside reader: %s)',async(outside)=>{
+    const user=userEvent.setup();
+    let fail!:(reason:Error)=>void,count=0;
+    const {request}=setup(async()=>++count===1?page('Owned first page',0,20,16):new Promise((_resolve,reject)=>{fail=reject;}));
+    await screen.findByText('Owned first page');
+    const next=screen.getByRole('button',{name:'\u7ee7\u7eed\u8bfb\u53d6'});
+    const close=screen.getByRole('button',{name:'\u5173\u95ed'});
+    next.focus();
+    await user.keyboard('{Enter}');
+    if(outside)render(<button type="button">Another owned control</button>);
+    const target=outside?screen.getByRole('button',{name:'Another owned control'}):close;
+    target.focus();
+    await act(async()=>{fail(Error('Synthetic read failed'));});
+    expect(screen.getByRole('alert').textContent).toBe('Synthetic read failed');
+    expect(document.activeElement).toBe(target);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
 });

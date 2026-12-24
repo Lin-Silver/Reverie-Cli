@@ -55,6 +55,12 @@ const server = http.createServer(async (request, response) => {
     if (body.stream) response.writeHead(200, {'content-type': 'text/event-stream'});
     const last = body.messages.at(-1);
     if (last.role === 'tool') {
+      const owner = body.messages.at(-2)?.tool_calls?.find(call => call.id === last.tool_call_id);
+      if (owner?.function.name === 'codebase-retrieval') {
+        assert(last.content.startsWith('[REVERIE CONTEXT ENGINE]'));
+        finish(response, body, '完成\n' + last.content);
+        return;
+      }
       const result = JSON.parse(last.content);
       finish(response, body, `${result.success ? '完成' : '拒绝'}\n${result.success ? result.output : result.error}`);
       return;
@@ -144,8 +150,15 @@ try {
   await request('resolveApproval',{approvalId:contextApproval.approval_id,decision:'once'},'approval.resolved');
   result = await contextTask;
   assert.equal(result.result.success,true);assert.equal(result.events.some(reply=>reply.event.type==='approval.request'),true);
-  const evidence = JSON.parse(result.result.output_text.slice('完成\n'.length));
-  assert.equal(evidence.evidence[0].content,'unique_first_project_evidence');assert.equal(evidence.evidence[0].content_hash.length,64);
+  const contextResult = result.result.ui_events.find(item => item.event === 'tool_result' && item.tool_name === 'codebase-retrieval');
+  assert.equal(contextResult.success, true);
+  assert.equal(result.result.output_text, '完成\n' + contextResult.data.model_context.content);
+  const evidence = JSON.parse(contextResult.output);
+  const digest = crypto.createHash('sha256').update('unique_first_project_evidence').digest('hex');
+  assert.equal(evidence.evidence[0].content,'unique_first_project_evidence');
+  assert.equal(evidence.evidence[0].content_hash, digest);
+  assert(result.result.output_text.includes('unique_first_project_evidence'));
+  assert(result.result.output_text.includes(digest));
   passed('Explicit native codebase retrieval indexes on demand after explicit strict approval under read-only permission');
   const readOnly = await create('read-only', {security: {permission_level: 'read_only', permission_mode: 'default'}});
   result = await run(readOnly, 'WRITE:denied.txt', 'deny-1');
@@ -252,7 +265,7 @@ try {
   fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify({passed: true, checks: checks.length, report: path.join(root, 'report.json')}));
 } catch (error) {
-  fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({passed: false, checks, error: String(error), stack: error.stack, events: bridge?.events}, null, 2) + '\n');
+  fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({passed: false, checks, error: String(error), stack: error.stack, fixtureError: serverFailure?.stack, events: bridge?.events}, null, 2) + '\n');
   throw error;
 } finally {
   if (bridge && bridge.child.exitCode === null) {bridge.child.stdin.end(); await bridge.closed;}

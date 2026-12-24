@@ -175,6 +175,38 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+// Retry only read-only setup and BEGIN, never a mutation callback or a commit.
+fn retry_busy<T>(
+    cancelled: &impl Fn() -> bool,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let started = Instant::now();
+    loop {
+        match attempt() {
+            Err(error)
+                if matches!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < Duration::from_secs(30) =>
+            {
+                check(cancelled)?;
+                thread::sleep(Duration::from_millis(10));
+                check(cancelled)?;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn close_interval(item: &mut MemoryItem) -> Result<()> {
+    if item.valid_to.is_empty() || models::time(&item.valid_to)? > models::time(&item.updated_at)? {
+        item.valid_to = item.updated_at.clone();
+    }
+    Ok(())
+}
+
 fn canonical_project(path: &Path) -> Result<PathBuf> {
     let path = path.canonicalize()?;
     if !path.is_dir() {
@@ -261,17 +293,38 @@ impl MemoryStore {
         };
         if store.database_path.try_exists()? {
             // Inspect before opening for writes. Unknown, future and corrupt stores are preserved.
-            let connection = store.connect_readonly()?;
-            let integrity: String =
-                connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-            if integrity != "ok" {
-                return Err("Project memory integrity check failed; original preserved.".into());
-            }
-            store.verify(&connection)?;
+            retry_busy(cancelled, || {
+                let connection = store.connect_readonly()?;
+                let integrity: String =
+                    connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+                if integrity != "ok" {
+                    return Err("Project memory integrity check failed; original preserved.".into());
+                }
+                store.verify(&connection)
+            })?;
         } else if create {
-            let mut connection = Connection::open(&store.database_path)?;
-            connection.busy_timeout(Duration::from_secs(10))?;
-            connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+            // A crash before publication must never leave an empty database at the live path.
+            let staged =
+                memory_dir.join(format!(".rust-3.0-init-{}.sqlite3", uuid::Uuid::new_v4()));
+            struct StagedCleanup(PathBuf);
+            impl Drop for StagedCleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(&self.0);
+                    for suffix in ["-wal", "-shm"] {
+                        let mut sidecar = self.0.as_os_str().to_os_string();
+                        sidecar.push(suffix);
+                        let _ = fs::remove_file(PathBuf::from(sidecar));
+                    }
+                }
+            }
+            fs::File::create_new(&staged)?;
+            // Declared before `connection` so SQLite closes the handle before drop cleanup on Windows.
+            let _cleanup = StagedCleanup(staged.clone());
+            let mut connection = Connection::open_with_flags(
+                &staged,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            connection.execute_batch("PRAGMA synchronous=FULL;")?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute_batch(include_str!("memory/schema.sql"))?;
@@ -291,6 +344,14 @@ impl MemoryStore {
             }
             check(cancelled)?;
             transaction.commit()?;
+            // Enable WAL after the schema is durable in the main file, not in a sidecar.
+            connection.execute_batch("PRAGMA journal_mode=WAL;")?;
+            store.verify(&connection)?;
+            connection.close().map_err(|(_, error)| error)?;
+            check(cancelled)?;
+            // Atomic create-if-absent; never overwrite a store that appeared concurrently.
+            fs::hard_link(&staged, &store.database_path)?;
+            fs::remove_file(staged)?;
         } else {
             return Ok(None);
         }
@@ -363,23 +424,14 @@ impl MemoryStore {
         operation: impl FnOnce(&Transaction<'_>, u64) -> Result<(T, bool)>,
     ) -> Result<(T, u64)> {
         check(cancelled)?;
-        let connection = self.connect()?;
-        let start = Instant::now();
-        let transaction = loop {
+        let connection = retry_busy(cancelled, || self.connect())?;
+        let transaction = retry_busy(cancelled, || {
             check(cancelled)?;
-            match Transaction::new_unchecked(&connection, TransactionBehavior::Immediate) {
-                Ok(transaction) => break transaction,
-                Err(rusqlite::Error::SqliteFailure(error, _))
-                    if matches!(
-                        error.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) && start.elapsed() < Duration::from_secs(10) =>
-                {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
+            Ok(Transaction::new_unchecked(
+                &connection,
+                TransactionBehavior::Immediate,
+            )?)
+        })?;
         let current = revision(&transaction)?;
         if let Some(expected) = expected_revision
             && expected != current
@@ -452,13 +504,34 @@ impl MemoryStore {
                 && (existing.status != "active" || existing.content != item.content || existing.provenance != item.provenance || existing.source != item.source) {
                     return Err("Memory id already exists; use correction to preserve history.".into());
             }
+            let explicit = event.is_some_and(|e| e.event_type == "memory_remembered")
+                && item.provenance == "explicit_statement";
+            // A newer observation from another source must not hide this source's own record.
             let existing: Option<String> = transaction.query_row(
-                "SELECT payload FROM memories WHERE fingerprint=?1 AND status='active' ORDER BY updated_at DESC,id ASC LIMIT 1",
-                [item.fingerprint()], |row| row.get(0)).optional()?;
+                "SELECT payload FROM memories WHERE fingerprint=?1 AND status='active'
+                 AND (NOT ?2 OR (json_extract(payload,'$.source')=?3 AND json_extract(payload,'$.provenance')=?4))
+                 ORDER BY updated_at DESC,id ASC LIMIT 1",
+                params![item.fingerprint(), explicit, item.source, item.provenance], |row| row.get(0)).optional()?;
+            item.updated_at = models::now();
             if let Some(existing) = existing {
                 let existing = decode(&existing)?;
-                // Distinct provenance is not promoted merely because the text matches.
-                if existing.provenance == item.provenance && existing.source == item.source {
+                self.verify_item(&existing)?;
+                // An immediate remember must not reschedule or reopen an existing interval.
+                let merge = existing.provenance == item.provenance
+                    && existing.source == item.source
+                    && (!explicit || existing.is_open_at(&item.updated_at)?);
+                if merge && explicit && existing.can_reconfirm(&item) {
+                    // Keep the existing record and add just this observation. Date the
+                    // link, not the immutable event, so an as_of read can omit it.
+                    let mut retained = existing;
+                    retained.updated_at = item.updated_at;
+                    let mut link = item.evidence.pop().ok_or("Confirmation has no evidence.")?;
+                    link["reconfirmed_at"] = json!(retained.updated_at);
+                    retained.evidence.push(link);
+                    retained.source_event_ids.extend(item.source_event_ids);
+                    item = retained;
+                } else if merge {
+                    // Preserve the established merge policy for ordinary upserts.
                     item.id = existing.id;
                     item.created_at = existing.created_at;
                     item.version = existing.version;
@@ -468,7 +541,6 @@ impl MemoryStore {
                     for tag in existing.tags { if !item.tags.contains(&tag) { item.tags.push(tag); } }
                 }
             }
-            item.updated_at = models::now();
             if let Some(event) = event { events::insert_event(transaction, event)?; }
             put(transaction, &item, next, "upsert")?;
             Ok((item, true))
@@ -591,8 +663,11 @@ impl MemoryStore {
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             check(cancelled)?;
-            let item = decode(&row.get::<_, String>(0)?)?;
+            let mut item = decode(&row.get::<_, String>(0)?)?;
             self.verify_item(&item)?;
+            if !filter.as_of.is_empty() && !filter.include_deleted {
+                item.retain_confirmations_at(&at);
+            }
             // Include lifecycle rows before filtering so Rust tombstones suppress old readonly copies.
             effective.insert(item.id.clone(), item);
         }
@@ -616,9 +691,12 @@ impl MemoryStore {
     }
 
     fn require_local_for_legacy(&self, id: &str, cancelled: &impl Fn() -> bool) -> Result<()> {
-        let connection = self.connect_readonly()?;
-        self.verify(&connection)?;
-        if get_record(&connection, id)?.is_none()
+        let missing = retry_busy(cancelled, || {
+            let connection = self.connect_readonly()?;
+            self.verify(&connection)?;
+            Ok(get_record(&connection, id)?.is_none())
+        })?;
+        if missing
             && self
                 .inspect_legacy(cancelled)?
                 .records
@@ -745,7 +823,7 @@ impl MemoryStore {
             old.status = "superseded".into();
             old.superseded_by = replacement.id.clone();
             old.updated_at = replacement.created_at.clone();
-            old.valid_to = replacement.created_at.clone();
+            close_interval(&mut old)?;
             put(transaction, &old, next, "correct_old")?;
             check(cancelled)?;
             put(transaction, &replacement, next, "correct_new")?;
@@ -817,7 +895,7 @@ impl MemoryStore {
                 old.status = "superseded".into();
                 old.superseded_by = replacement.id.clone();
                 old.updated_at = replacement.updated_at.clone();
-                old.valid_to = replacement.updated_at.clone();
+                close_interval(&mut old)?;
                 put(transaction, &old, next, "supersede_old")?;
             }
             put(transaction, &replacement, next, "supersede_new")?;
@@ -884,7 +962,7 @@ impl MemoryStore {
         self.write_with_revision_guard(expected_revision, cancelled, |transaction, next| {
             let Some(mut item) = get_record(transaction, id)? else { return Ok((false, false)); };
             self.verify_item(&item)?;
-            if link_event_to_memory && !hard && item.status == "deleted" {
+            if !hard && item.status == "deleted" {
                 return Ok((true, false));
             }
             if let Some(event) = event {
@@ -902,10 +980,9 @@ impl MemoryStore {
                 transaction.execute("DELETE FROM memories WHERE id=?1",[id])?;
                 return Ok((true,true));
             }
-            if item.status == "deleted" { return Ok((true, false)); }
             item.status = "deleted".into();
             item.updated_at = models::now();
-            item.valid_to = item.updated_at.clone();
+            close_interval(&mut item)?;
             put(transaction, &item, next, "delete")?;
             Ok((true, true))
         })

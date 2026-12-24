@@ -12,7 +12,7 @@ type JsonRecord = Record<string, unknown>;
 interface ReverieDesktopApi {
   browserPanel(root:string,sessionId:string,command:import("../electron/desktop-browser").BrowserPanelCommand):Promise<import("../electron/desktop-browser").PanelTab[]>;
   request<Action extends CoreAction>(action: Action, payload: CorePayload<Action>): Promise<CoreResponse<Action>>;
-  cancel(owner?: {projectRoot:string;sessionId:string}): Promise<void>;
+  cancel(owner?: { projectRoot: string; sessionId: string; runId: string; assistantId?: "aio" }): Promise<void>;
   notify(payload: { title: string; body: string }): Promise<void>;
   onEvent(listener: (message: JsonRecord) => void): () => void;
   selectWorkspace(): Promise<string | null>;

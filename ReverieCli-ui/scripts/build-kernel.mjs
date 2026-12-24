@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, w
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyBuiltinDistribution } from '../../scripts/verification/rust-builtin-distribution-smoke.mjs';
 
 const uiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = path.resolve(uiRoot, '..');
@@ -31,7 +32,12 @@ const staged = path.join(kernelDirectory, executableName);
 command(process.execPath, [path.join(repositoryRoot, 'scripts/prepare-computer-use.mjs'), path.dirname(executable)], {stdio: 'inherit'});
 copyFileSync(executable, staged);
 cpSync(path.join(path.dirname(executable), 'computer-use'), path.join(kernelDirectory, 'computer-use'), {recursive: true});
-cpSync(path.join(metadata.target_directory, 'release/builtin_skills'), path.join(kernelDirectory, 'builtin_skills'), {recursive:true});
+const skillsSource = path.join(metadata.target_directory, 'release/builtin_skills');
+const skillsTarget = path.join(kernelDirectory, 'builtin_skills');
+verifyBuiltinDistribution(skillsSource);
+if (existsSync(skillsTarget)) verifyBuiltinDistribution(skillsTarget);
+cpSync(skillsSource, skillsTarget, {recursive:true});
+verifyBuiltinDistribution(skillsTarget);
 if (process.platform !== 'win32') chmodSync(staged, 0o755);
 copyFileSync(path.join(repositoryRoot, 'LICENSE'), path.join(kernelDirectory, 'LICENSE.txt'));
 for (const component of ['core', 'context']) {

@@ -210,6 +210,28 @@ pub fn run() -> io::Result<()> {
                     task_host.cancel_all();
                 }
             }));
+        } else if request.action == "callPluginTool" {
+            let pending = match host.begin_plugin_call(&request.payload) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    write(&output, &Reply::error(request.id, error))?;
+                    continue;
+                }
+            };
+            let task_host = host.clone();
+            let task_output = output.clone();
+            let task_failure = failure.clone();
+            tasks.push(runtime.spawn(async move {
+                let reply = task_host
+                    .complete_plugin_call(request.id, pending, sink)
+                    .await;
+                if let Err(error) = write(&task_output, &reply) {
+                    if let Ok(mut failure) = task_failure.lock() {
+                        *failure = Some(error.to_string());
+                    }
+                    task_host.cancel_all();
+                }
+            }));
         } else if request.action == "callViewTool" {
             let pending = match host.begin_view_call(&request.payload) {
                 Ok(pending) => pending,
@@ -384,6 +406,7 @@ pub fn run() -> io::Result<()> {
         } else if matches!(
             request.action.as_str(),
             "rollbackCheckpoint"
+                | "probeProviders"
                 | "getMemoryManagement"
                 | "correctMemory"
                 | "deleteMemory"

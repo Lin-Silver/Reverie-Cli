@@ -90,3 +90,90 @@ it('requires an explicit endpoint for a Registry entry with multiple remotes and
   fireEvent.click(screen.getByRole('button',{name:'准备安装 Remote fixture'}));
   expect(prepare).toHaveBeenCalledWith(entry,'https://example.invalid/two');
 });
+
+it('does not report an empty cache when the initial source list failed',async()=>{
+  const request=vi.fn().mockRejectedValue(new Error('Synthetic source list failure'));
+  window.reverie={request} as unknown as typeof window.reverie;
+  function Harness(){return <MarketsView controller={useMarkets(true)}/>;}
+  const view=render(<Harness/>);
+  expect((await screen.findByRole('alert')).textContent).toBe('Synthetic source list failure');
+  expect(view.container.querySelector('.market-empty')).toBeNull();
+  expect(view.container.querySelector('.market-pagination span')?.textContent).toBe('—');
+  expect(request.mock.calls).toEqual([['listMarkets',{}]]);
+});
+
+it('does not report an empty cache until a successful catalogue response',async()=>{
+  const state:MarketsState={revision:1,sources:[source]};
+  const request=vi.fn(async(action:string)=>action==='listMarkets'?{type:'markets',markets:state}:Promise.reject(new Error('Synthetic catalogue read failure')));
+  window.reverie={request} as unknown as typeof window.reverie;
+  function Harness(){return <MarketsView controller={useMarkets(true)}/>;}
+  const view=render(<Harness/>);
+  expect((await screen.findByRole('alert')).textContent).toBe('Synthetic catalogue read failure');
+  expect(view.container.querySelector('.market-empty')).toBeNull();
+  expect(view.container.querySelector('.market-pagination span')?.textContent).toBe('—');
+});
+
+it('keeps a confirmed successful empty catalogue visible',async()=>{
+  const state:MarketsState={revision:1,sources:[source]};
+  const request=vi.fn(async(action:string)=>action==='listMarkets'
+    ?{type:'markets',markets:state}
+    :{type:'market.entries',source,items:[],total:0,offset:0,next_offset:null,markets:state});
+  window.reverie={request} as unknown as typeof window.reverie;
+  function Harness(){return <MarketsView controller={useMarkets(true)}/>;}
+  render(<Harness/>);
+  expect(await screen.findByText('当前缓存中没有匹配条目。')).toBeTruthy();
+  expect(screen.getByText('0–0 / 0')).toBeTruthy();
+});
+
+it.each([false,true])('clears only the failed query after same-source success (nonempty %s)',async(nonempty)=>{
+  const state:MarketsState={revision:1,sources:[source]};
+  const entry:MarketEntry={id:'local:after',market_id:'local',name:'Recovered entry',description:'',version:'',source_kind:'relative',manifest:{},catalog_sha256:source.content_sha256};
+  let calls=0;
+  const request=vi.fn(async(action:string)=>{
+    if(action==='listMarkets')return {type:'markets',markets:state};
+    if(action==='queryMarket'){
+      if(++calls===1)throw new Error('First query failed');
+      const items=nonempty?[entry]:[];
+      return {type:'market.entries',source,items,total:items.length,offset:0,next_offset:null,markets:state};
+    }
+    throw new Error('Unexpected synthetic request');
+  });
+  window.reverie={request} as unknown as typeof window.reverie;
+  function Harness(){return <MarketsView controller={useMarkets(true)}/>;}
+  render(<Harness/>);
+  expect((await screen.findByRole('alert')).textContent).toBe('First query failed');
+  fireEvent.change(screen.getByLabelText('搜索已缓存的扩展'),{target:{value:'retry'}});
+  expect(await screen.findByText(nonempty?'1–1 / 1':'0–0 / 0')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  if(nonempty)expect(screen.getByRole('heading',{name:'Recovered entry'})).toBeTruthy();
+  else expect(screen.getByText('当前缓存中没有匹配条目。')).toBeTruthy();
+});
+
+it('ignores an older query failure and does not clear the independent source refresh error',async()=>{
+  const state:MarketsState={revision:1,sources:[source]};
+  let rejectOlder!:(error:Error)=>void;
+  let lists=0;
+  const request=vi.fn(async(action:string,payload:Record<string,unknown>)=>{
+    if(action==='listMarkets'){
+      if(++lists===2)throw new Error('Independent source read failed');
+      return {type:'markets',markets:state};
+    }
+    if(action==='queryMarket'){
+      if(payload.query==='')return new Promise((_resolve,reject)=>{rejectOlder=reject;});
+      return {type:'market.entries',source,items:[],total:0,offset:0,next_offset:null,markets:state};
+    }
+    throw new Error('Unexpected synthetic request');
+  });
+  window.reverie={request} as unknown as typeof window.reverie;
+  function Harness(){return <MarketsView controller={useMarkets(true)}/>;}
+  render(<Harness/>);
+  await waitFor(()=>expect(typeof rejectOlder).toBe('function'));
+  fireEvent.click(screen.getByRole('button',{name:'刷新来源列表'}));
+  expect((await screen.findByRole('alert')).textContent).toBe('Independent source read failed');
+  fireEvent.change(screen.getByLabelText('搜索已缓存的扩展'),{target:{value:'newer'}});
+  expect(await screen.findByText('0–0 / 0')).toBeTruthy();
+  await act(async()=>{rejectOlder(new Error('Stale query failed'));});
+  expect(screen.queryByText('Stale query failed')).toBeNull();
+  expect(screen.getByRole('alert').textContent).toBe('Independent source read failed');
+  expect(screen.getByText('当前缓存中没有匹配条目。')).toBeTruthy();
+});

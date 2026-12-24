@@ -48,3 +48,17 @@ it("coordinates parent, child and junction aliases while allowing a distinct man
   expect(parent.checkout).not.toBe(independent.checkout);expect(manager.list().filter(item=>item.state==="running")).toHaveLength(2);
   manager.release(parent.id);manager.release(independent.id);
 },15000);
+it("treats a gitignored subdirectory as a non-Git workspace instead of isolating the parent repository",async()=>{
+  const root=await fixture();const ignored=path.join(root,".runtime","case","workspace");const tracked=path.join(root,"nested");
+  await writeFile(path.join(root,".gitignore"),".runtime/\n");
+  await mkdir(ignored,{recursive:true});await mkdir(tracked,{recursive:true});
+  const manager=new ExecutionCoordinator(()=>{});
+  const ignoredLease=await manager.acquire(ignored,"ignored-session",false,true,true);
+  expect(ignoredLease.gitCheckout).toBe(false);
+  expect(ignoredLease.checkout).not.toContain(":task:");
+  manager.release(ignoredLease.id);
+  const trackedLease=await manager.acquire(tracked,"tracked-session",false,true,true);
+  expect(trackedLease.gitCheckout).toBe(true);
+  expect(trackedLease.checkout).toContain(":task:");
+  manager.release(trackedLease.id);
+},15000);

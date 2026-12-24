@@ -4,7 +4,18 @@ import type {ConnectorAuthorizationChoice, ConnectorDiscovery, ConnectorRecord, 
 
 type Management=Omit<CoreResponse<'listMcp'>,'type'>;
 interface Scope {root:string;generation:number}
-interface ConnectorViewState {root:string;management:Management|null;connectors:ConnectorsState|null;health:McpSnapshotState|null;diagnostics:Record<string,unknown>[];configurationDiagnostics:Record<string,unknown>[]}
+interface AcceptedCatalogue extends Scope {key:string;epoch:number;revision:number|null;revisionFloor:number|null}
+const managementRevision=(management:Management|null|undefined)=>{
+  const value=management?.mcp.revision;
+  return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:null;
+};
+const catalogueKey=(management:Management)=>JSON.stringify([
+  managementRevision(management),management.mcp.readable!==false,
+  management.servers.map(server=>JSON.stringify([
+    server.id,server.enabled,server.trust,server.fingerprint||[server.origin,server.type,server.url,server.command,server.cwd],
+  ])).sort(),
+]);
+interface ConnectorViewState {root:string;management:Management|null;connectors:ConnectorsState|null;health:McpSnapshotState|null;healthRefreshFailed?:boolean;managementReadFailed?:boolean;diagnostics:Record<string,unknown>[];configurationDiagnostics:Record<string,unknown>[]}
 export interface ConnectorDraft {name:string;serverId:string;query:string}
 export interface ConnectorReview {kind:'trust'|'remove'|'revoke'|'clear';root:string;serverId:string;name:string;server:McpServerRecord|null;credential:ConnectorRecord|null;revision:number|undefined;acknowledged:boolean}
 export interface ConnectorOAuthReview {root:string;discovery:ConnectorDiscovery;issuer:string;scopes:string[];registration:'dynamic'|'existing';clientId:string;clientAuthMethod:string;redirectUri:string;acknowledged:boolean}
@@ -17,7 +28,7 @@ export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
   const [draft,setDraft]=useState<ConnectorDraft>({name:'',serverId:'',query:''}),[state,setState]=useState<ConnectorViewState|null>(null);
   const [review,setReview]=useState<ConnectorReview|null>(null),[oauth,setOAuth]=useState<ConnectorOAuthReview|null>(null);
   const [loading,setLoading]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[pending,setPending]=useState<Operation|null>(null),[result,setResult]=useState<{root:string;content:unknown}|null>(null);
-  const scope=useRef(projectRoot),generation=useRef(0),alive=useRef(true),store=useRef(state),latest=useRef(draft),operation=useRef<Operation|null>(null),readGeneration=useRef(0);
+  const scope=useRef(projectRoot),generation=useRef(0),alive=useRef(true),store=useRef(state),latest=useRef(draft),operation=useRef<Operation|null>(null),readGeneration=useRef(0),acceptedCatalogue=useRef<AcceptedCatalogue|null>(null);
   if(scope.current!==projectRoot){scope.current=projectRoot;generation.current++;readGeneration.current++;}
   store.current=state;latest.current=draft;
   const bind=()=>({root:scope.current,generation:generation.current});
@@ -25,14 +36,25 @@ export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;generation.current++;};},[]);
   const patch=useCallback((value:Partial<ConnectorDraft>)=>setDraft(previous=>({...previous,...value})),[]);
   const acceptManagement=useCallback((management:Management,bound:Scope)=>{
-    if(!current(bound))return;
+    if(!current(bound))return false;
+    const accepted=acceptedCatalogue.current;
+    const previous=accepted&&current(accepted)?accepted:null;
+    const revision=managementRevision(management);
+    const priorFloor=previous?.revisionFloor??managementRevision(store.current?.root===bound.root?store.current.management:null);
+    if(priorFloor!==null&&revision!==null&&revision<priorFloor)return false;
+    const key=catalogueKey(management);
+    // Track transitions, not merely the final key: an older backend can return the
+    // same roster after disabling and then enabling a service without a revision.
+    // An unreadable/null reply can update diagnostics, but cannot erase the
+    // last ordered revision or make an older numbered reply eligible again.
+    acceptedCatalogue.current={...bound,key,revision,revisionFloor:revision??priorFloor,epoch:(previous?.epoch??0)+(previous?.key===key?0:1)};
     setState(previous=>{
       const existing=previous?.root===bound.root?previous:blank(bound.root);
-      const revision=existing.management?.mcp.revision;
-      if(revision!==null&&revision!==undefined&&management.mcp.revision!==null&&management.mcp.revision<revision)return existing;
-      return {...existing,management,health:revision===management.mcp.revision?existing.health:null,diagnostics:revision===management.mcp.revision?existing.diagnostics:[]};
+      const unchanged=existing.management&&catalogueKey(existing.management)===key;
+      return unchanged?{...existing,management}:{...existing,management,health:null,healthRefreshFailed:false,diagnostics:[]};
     });
     setDraft(previous=>management.servers.some(server=>server.id===previous.serverId)||store.current?.root===bound.root&&store.current.connectors?.connectors.some(record=>record.server_id===previous.serverId)?previous:{...previous,serverId:management.servers[0]?.id||''});
+    return true;
   },[current]);
   const acceptConnectors=useCallback((connectors:ConnectorsState,bound:Scope)=>{
     if(current(bound))setState(previous=>({...((previous?.root===bound.root?previous:null)||blank(bound.root)),connectors}));
@@ -45,13 +67,16 @@ export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
     ]);
     if(!current(bound)||read!==readGeneration.current)return null;
     setLoading(false);
-    if(mcp.status==='fulfilled')acceptManagement(mcp.value,bound);
+    const managementAccepted=mcp.status==='fulfilled'&&acceptManagement(mcp.value,bound);
+    if(mcp.status==='rejected'||managementAccepted){
+      setState(previous=>({...((previous?.root===bound.root?previous:null)||blank(bound.root)),managementReadFailed:mcp.status==='rejected'}));
+    }
     if(connectors.status==='fulfilled'){
       acceptConnectors(connectors.value.connectors,bound);
       setState(previous=>({...((previous?.root===bound.root?previous:null)||blank(bound.root)),configurationDiagnostics:connectors.value.mcp_diagnostics}));
     }
     const failures=[mcp,connectors].flatMap(reply=>reply.status==='rejected'?[message(reply.reason)]:[]);setError(failures.join('\n'));
-    return mcp.status==='fulfilled'&&connectors.status==='fulfilled'?{management:mcp.value,connectors:connectors.value.connectors}:null;
+    return managementAccepted&&mcp.status==='fulfilled'&&connectors.status==='fulfilled'?{management:mcp.value,connectors:connectors.value.connectors}:null;
   },[acceptConnectors,acceptManagement,current,mcpOnly]);
   useEffect(()=>{setReview(null);setOAuth(null);setResult(null);setError('');setNotice('');if(active&&projectRoot)void reload();},[active,projectRoot,reload]);
   useEffect(()=>window.reverie?.onEvent?.(envelope=>{
@@ -63,12 +88,12 @@ export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
       if(event.status==='callback_received'||event.status==='denied')void reload();
     }
   }),[reload,mcpOnly]);
-  const perform=async(action:string,serverId:string,work:(op:Operation)=>Promise<void>,authorizationId?:string)=>{
+  const perform=async(action:string,serverId:string,work:(op:Operation)=>Promise<void>,authorizationId?:string,reloadAfter=true)=>{
     if(operation.current)return;
     const op:Operation={...bind(),id:crypto.randomUUID(),action,serverId,authorizationId};
     operation.current=op;setPending(op);setError('');setNotice('');
-    try{await work(op);if(current(op))await reload();}
-    catch(failure){if(current(op)){await reload();setError(message(failure));}}
+    try{await work(op);if(reloadAfter&&current(op))await reload();}
+    catch(failure){if(current(op)){if(reloadAfter)await reload();if(current(op))setError(message(failure));}}
     finally{if(operation.current===op){operation.current=null;if(alive.current)setPending(null);}}
   };
   const clearHealth=(bound:Scope)=>{if(current(bound))setState(previous=>previous?.root===bound.root?{...previous,health:null,diagnostics:[]}:previous);};
@@ -134,9 +159,36 @@ export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
     const reply=await window.reverie.request('setConnectorApiKey',{server_id:server.id,expected_fingerprint:server.fingerprint,header,secret,confirmed:true,projectRoot:op.root,operation_id:op.id});acceptConnectors(reply.connectors,op);clearHealth(op);if(current(op))setResult({root:op.root,content:reply.connector});
   });
   const refresh=async()=>perform('refreshMcp','',async op=>{
-    const reply=await window.reverie.request('refreshMcp',{projectRoot:op.root,operation_id:op.id});if(current(op))setState(previous=>({...((previous?.root===op.root?previous:null)||blank(op.root)),health:reply.mcp,diagnostics:[...reply.mcp_diagnostics,...reply.authorization_diagnostics]}));
-  });
+    const accepted=acceptedCatalogue.current;
+    const started=accepted&&current(accepted)?accepted:null;
+    let reply:CoreResponse<'refreshMcp'>|null=null;
+    let failed=false,failure:unknown;
+    try {
+      reply=await window.reverie.request('refreshMcp',{projectRoot:op.root,operation_id:op.id});
+      if(reply.operation_id!==undefined&&reply.operation_id!==op.id){
+        reply=null;
+        throw new Error('MCP refresh result does not match the current operation.');
+      }
+    } catch(error){failed=true;failure=error;}
+    if(!current(op))return;
+    // Do not paint a staged acknowledgement as current until the existing re-list
+    // confirms the same configuration. Effective-set-only changes remain filtered
+    // in the renderer and do not invalidate a different, unaffected service.
+    const checked=await reload();
+    if(!current(op))return;
+    const latest=acceptedCatalogue.current;
+    if(!latest||!current(latest)||(started?latest.epoch!==started.epoch:latest.epoch!==1))return;
+    const confirmed=checked&&checked.management.mcp.readable!==false&&(latest.revisionFloor===null||latest.revision!==null);
+    if(!confirmed||!reply){
+      setState(previous=>previous?.root===op.root&&previous.health?{...previous,healthRefreshFailed:true}:previous);
+      if(failed)throw failure;
+      return;
+    }
+    setState(previous=>previous?.root===op.root?{...previous,health:reply.mcp,healthRefreshFailed:false,diagnostics:[...reply.mcp_diagnostics,...reply.authorization_diagnostics]}:previous);
+  },undefined,false);
   const readResource=async(serverId:string,uri:string)=>perform('readMcpResource',serverId,async op=>{
+    // The result panel represents the current explicit read, not the previous resource.
+    setResult(null);
     const reply=await window.reverie.request('readMcpResource',{server_id:serverId,uri,projectRoot:op.root,operation_id:op.id});if(current(op))setResult({root:op.root,content:reply.mcp});
   });
   const getPrompt=async(serverId:string,name:string,rawArguments:string)=>{
@@ -151,6 +203,6 @@ export function useConnectors(active:boolean,projectRoot:string,mcpOnly=false) {
   };
   const visible=state?.root===projectRoot?state:null;
   const selected=visible?.management?.servers.find(server=>server.id===draft.serverId)||null;
-  return {draft,patch,state:visible,selected,review:review?.root===projectRoot?review:null,oauth:oauth?.root===projectRoot?oauth:null,patchReview:(patch:Pick<ConnectorReview,'acknowledged'>)=>setReview(value=>value?{...value,...patch}:value),patchOAuth:(patch:Partial<Omit<ConnectorOAuthReview,'root'|'discovery'>>)=>setOAuth(value=>value?{...value,...patch,acknowledged:patch.acknowledged??false}:value),closeReview:()=>setReview(null),closeOAuth:()=>setOAuth(null),loading,error,notice,pending,result:result?.root===projectRoot?result.content:null,reload,configure,control,requestReview,confirmReview,discover,authorize,complete,cancelAuthorization,setApiKey,refresh,readResource,getPrompt,cancel};
+  return {draft,patch,state:visible,selected,review:review?.root===projectRoot?review:null,oauth:oauth?.root===projectRoot?oauth:null,patchReview:(patch:Pick<ConnectorReview,'acknowledged'>)=>setReview(value=>value?{...value,...patch}:value),patchOAuth:(patch:Partial<Omit<ConnectorOAuthReview,'root'|'discovery'>>)=>setOAuth(value=>value?{...value,...patch,acknowledged:patch.acknowledged??false}:value),closeReview:()=>setReview(null),closeOAuth:()=>setOAuth(null),loading,error,notice,pending,inventoryRefreshPending:pending?.action==='refreshMcp'&&current(pending),result:result?.root===projectRoot?result.content:null,reload,configure,control,requestReview,confirmReview,discover,authorize,complete,cancelAuthorization,setApiKey,refresh,readResource,getPrompt,cancel};
 }
 export type ConnectorsController=ReturnType<typeof useConnectors>;

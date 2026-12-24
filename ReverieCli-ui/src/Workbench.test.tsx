@@ -59,3 +59,166 @@ it("shows invalid review output as an error and preserves it in the saved record
   await screen.findByText("审查输出格式无效，请查看原文或重新审查");expect(screen.getByText("not JSON")).toBeTruthy();
   expect(workbench).toHaveBeenCalledWith("save-reviews",expect.objectContaining({reviews:[expect.objectContaining({output:"not JSON",formatError:expect.any(String),findings:[]})]}));
 });
+
+function browserFixture() {
+  const a = {id:"same-a",title:"A tab",url:"about:blank",busy:false,canGoBack:false,canGoForward:false};
+  const b = {...a,id:"same-b",title:"B tab before closing",canGoBack:true};
+  const liveB = {...b,title:"B tab from the new list"};
+  let next: Promise<(typeof a)[]> | undefined;
+  const browserPanel = vi.fn((root: string, sessionId: string, command: {operation:string;tab?:string}) => {
+    if (command.operation !== "list") return Promise.resolve([]);
+    const result = next;
+    next = undefined;
+    return result ?? Promise.resolve([a,b]);
+  });
+  Object.defineProperty(window,"reverie",{configurable:true,value:{
+    workbench:vi.fn(async(operation:string)=>reply(operation)),browserPanel,
+    onEvent:()=>()=>undefined,
+  }});
+  vi.stubGlobal("ResizeObserver",class { observe() {} disconnect() {} });
+  const bounds = vi.spyOn(HTMLElement.prototype,"getBoundingClientRect").mockReturnValue({
+    x:0,y:0,top:0,left:0,bottom:100,right:100,width:100,height:100,toJSON:()=>({}),
+  });
+  const open = async () => {
+    await act(async () => { fireEvent.click(screen.getByRole("button",{name:"工作面板"})); });
+    if (screen.queryByRole("button",{name:"浏览器"})?.getAttribute("aria-pressed") !== "true") {
+      await act(async () => { fireEvent.click(screen.getByRole("button",{name:"浏览器"})); });
+    }
+  };
+  const close = () => act(async () => { fireEvent.click(screen.getByRole("button",{name:"收起右侧栏"})); });
+  const chooseB = async () => {
+    const picker = await screen.findByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"});
+    await act(async () => { fireEvent.change(picker,{target:{value:b.id}}); });
+    expect(picker.value).toBe(b.id);
+  };
+  const delayNext = () => {
+    let resolve!:(items:(typeof a)[])=>void, reject!:(reason:Error)=>void;
+    next = new Promise((done,fail)=>{resolve=done;reject=fail;});
+    return Object.assign(resolve,{reject});
+  };
+  const placeSince = (since:number) => browserPanel.mock.calls.slice(since).flatMap(([, , command]) => command.operation === "show" ? [command.tab] : []);
+  const cleanupFixture = () => { cleanup(); bounds.mockRestore(); vi.unstubAllGlobals(); };
+  return {a,b,liveB,browserPanel,open,close,chooseB,delayNext,placeSince,cleanupFixture};
+}
+
+it("restores only the previously selected tab freshly confirmed after reopening the workbench",async()=>{
+  const fixture = browserFixture();
+  try {
+    render(<Workbench {...props}/>);
+    await fixture.open();
+    await fixture.chooseB();
+    const beforeClosing = fixture.browserPanel.mock.calls.length;
+    await fixture.close();
+    expect(screen.queryByRole("combobox",{name:"浏览器标签页"})).toBeNull();
+    const afterClosing = fixture.browserPanel.mock.calls.length;
+    expect(fixture.browserPanel.mock.calls.slice(beforeClosing).map(([, , command])=>command.operation)).toEqual(["hide"]);
+
+    const resolve = fixture.delayNext();
+    await fixture.open();
+    expect(screen.getByRole("status").textContent).toBe("正在加载…");
+    expect(screen.queryByRole("combobox",{name:"浏览器标签页"})).toBeNull();
+    expect(screen.queryByText(fixture.b.title)).toBeNull();
+    expect(fixture.placeSince(afterClosing)).toEqual([]);
+
+    await act(async () => resolve([fixture.a,fixture.liveB]));
+    const picker = screen.getByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"});
+    expect(picker.value).toBe(fixture.b.id);
+    expect(picker.title).toBe(fixture.liveB.title);
+    expect(screen.queryByText(fixture.b.title)).toBeNull();
+    expect(fixture.placeSince(afterClosing)).toEqual([fixture.b.id]);
+    expect(fixture.browserPanel.mock.calls.slice(afterClosing).map(([, , command])=>command.operation)).toEqual(["list","show"]);
+  } finally { fixture.cleanupFixture(); }
+});
+
+it("uses the first fresh tab when the previous selection no longer exists and does not restore it by ID later",async()=>{
+  const fixture = browserFixture();
+  try {
+    render(<Workbench {...props}/>);
+    await fixture.open();
+    await fixture.chooseB();
+    await fixture.close();
+    const missing = fixture.delayNext();
+    const afterClosing = fixture.browserPanel.mock.calls.length;
+    await fixture.open();
+    await act(async () => missing([fixture.a]));
+    expect(screen.getByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"}).value).toBe(fixture.a.id);
+    expect(fixture.placeSince(afterClosing)).toEqual([fixture.a.id]);
+    await fixture.close();
+    const later = fixture.delayNext();
+    await fixture.open();
+    await act(async () => later([fixture.a,fixture.liveB]));
+    expect(screen.getByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"}).value).toBe(fixture.a.id);
+    expect(fixture.placeSince(afterClosing)).toEqual([fixture.a.id,fixture.a.id]);
+  } finally { fixture.cleanupFixture(); }
+});
+
+it.each([
+  {root:"C:/other-project"},
+  {sessionId:"second"},
+  {assistantId:"aio" as const},
+])("does not reuse a selected tab in another workbench owner (%o)",async (owner)=>{
+  const fixture = browserFixture();
+  try {
+    const view = render(<Workbench {...props}/>);
+    await fixture.open();
+    await fixture.chooseB();
+    await fixture.close();
+    const resolve = fixture.delayNext();
+    const afterClosing = fixture.browserPanel.mock.calls.length;
+    view.rerender(<Workbench {...props} {...owner}/>);
+    await fixture.open();
+    expect(screen.queryByRole("combobox",{name:"浏览器标签页"})).toBeNull();
+    expect(fixture.placeSince(afterClosing)).toEqual([]);
+    await act(async () => resolve([fixture.a,fixture.liveB]));
+    expect(screen.getByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"}).value).toBe(fixture.a.id);
+    expect(fixture.placeSince(afterClosing)).toEqual([fixture.a.id]);
+    expect(fixture.browserPanel.mock.calls.slice(afterClosing).map(([root,sessionId])=>[root,sessionId]))
+      .toEqual(Array.from({length:2},()=>[owner.root ?? props.root,owner.sessionId ?? props.sessionId]));
+  } finally { fixture.cleanupFixture(); }
+});
+
+it("retains only the selection ID through a reopened list error until a deliberate retry confirms the tab",async()=>{
+  const fixture = browserFixture();
+  try {
+    render(<Workbench {...props}/>);
+    await fixture.open();
+    await fixture.chooseB();
+    await fixture.close();
+    const failed = fixture.delayNext();
+    const afterClosing = fixture.browserPanel.mock.calls.length;
+    await fixture.open();
+    await act(async () => failed.reject(new Error("Fixture tab list unavailable")));
+    expect(screen.getByRole("alert").textContent).toContain("Fixture tab list unavailable");
+    expect(screen.queryByText(fixture.b.title)).toBeNull();
+    expect(fixture.placeSince(afterClosing)).toEqual([]);
+    const resolve = fixture.delayNext();
+    await act(async () => { fireEvent.click(screen.getByRole("button",{name:"重试 · 浏览器标签页"})); });
+    expect(screen.getByRole("status").textContent).toBe("正在加载…");
+    expect(fixture.placeSince(afterClosing)).toEqual([]);
+    await act(async () => resolve([fixture.a,fixture.liveB]));
+    const picker=screen.getByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"});
+    expect(picker.value).toBe(fixture.b.id);
+    expect(picker.title).toBe(fixture.liveB.title);
+    expect(fixture.browserPanel.mock.calls.slice(afterClosing).map(([, , command])=>command.operation)).toEqual(["list","list","show"]);
+    expect(fixture.placeSince(afterClosing)).toEqual([fixture.b.id]);
+  } finally { fixture.cleanupFixture(); }
+});
+
+it("drops a prior owner preference after switching away and back while the workbench is closed",async()=>{
+  const fixture = browserFixture();
+  try {
+    const view=render(<Workbench {...props}/>);
+    await fixture.open();
+    await fixture.chooseB();
+    await fixture.close();
+    const afterClosing = fixture.browserPanel.mock.calls.length;
+    view.rerender(<Workbench {...props} sessionId="second"/>);
+    view.rerender(<Workbench {...props}/>);
+    const resolve=fixture.delayNext();
+    await fixture.open();
+    expect(fixture.placeSince(afterClosing)).toEqual([]);
+    await act(async () => resolve([fixture.a,fixture.liveB]));
+    expect(screen.getByRole<HTMLSelectElement>("combobox",{name:"浏览器标签页"}).value).toBe(fixture.a.id);
+    expect(fixture.placeSince(afterClosing)).toEqual([fixture.a.id]);
+  } finally { fixture.cleanupFixture(); }
+});

@@ -229,6 +229,9 @@ impl SessionStore {
         if !request.is_object() || !configuration.is_object() {
             return Err("A resumed run requires an object request and configuration.".into());
         }
+        if request.get(super::NATIVE_STARTED_ROOT).is_some() {
+            return Err("Caller metadata cannot establish a native started root.".into());
+        }
         let execution_root = request["executionRoot"]
             .as_str()
             .or_else(|| self.scope["workspace_path"].as_str())
@@ -614,6 +617,25 @@ impl SessionStore {
             snapshot,
             checkpoint,
             &self.checkpoint_path(&snapshot.source),
+        )
+    }
+}
+
+impl SessionStore {
+    pub(crate) fn prepared_acceptance_resume_parent(
+        &self,
+        session: &str,
+        run: &str,
+        configuration: &Value,
+        request: &Value,
+    ) -> Result<Option<String>> {
+        acceptance_resume_parent(
+            &self.db,
+            &self.database_path,
+            session,
+            run,
+            configuration,
+            request,
         )
     }
 }

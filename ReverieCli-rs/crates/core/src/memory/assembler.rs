@@ -42,7 +42,7 @@ impl MemoryOs {
         if !execution_root.is_dir() {
             return Err("Context execution root must be a directory.".into());
         }
-        let package = self.context(
+        let package = self.store.context_candidate(
             input.query,
             input.session_id,
             input.max_tokens.saturating_mul(38) / 100,
@@ -149,6 +149,7 @@ impl MemoryOs {
         }
         result.token_estimate = count_tokens(&result.content);
         check(cancelled)?;
+        self.store.touch_access(&result.records, cancelled)?;
         Ok(result)
     }
 }

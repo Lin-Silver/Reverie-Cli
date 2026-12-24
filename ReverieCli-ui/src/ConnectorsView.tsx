@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {Fragment, useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {ExternalLink, KeyRound, Plug, RefreshCw, Search, ShieldCheck, Square, Trash2, X} from 'lucide-react';
 import {useI18n} from './i18n';
@@ -72,19 +72,76 @@ function ApiKeyDialog({server,controller:c,close}:{server:McpServerRecord;contro
   </form></div>,document.body);
 }
 
+// The host annotates returned capabilities with server_id; server is only a legacy fallback.
+function catalogueOwner(row:Record<string,unknown>,canonical:'id'|'server_id',legacy:'server_id'|'server'):string|null {
+  const value=Object.hasOwn(row,canonical)?row[canonical]:row[legacy];
+  return typeof value==='string'&&value.trim().length>0?value:null;
+}
+
 export function ConnectorsView({controller:c,onOpenPlugin,mcpOnly=false}:{controller:ConnectorsController;onOpenPlugin?:(pluginId:string)=>void;mcpOnly?:boolean}) {
-  const {t}=useI18n(),configuration=useRef<HTMLTextAreaElement>(null),promptArguments=useRef<HTMLTextAreaElement>(null);
+  const {t,language}=useI18n(),configuration=useRef<HTMLTextAreaElement>(null),promptArguments=useRef<HTMLTextAreaElement>(null);
   const [configurationConfirmed,setConfigurationConfirmed]=useState(false),[apiServer,setApiServer]=useState<McpServerRecord|null>(null),[resourceUri,setResourceUri]=useState(''),[promptName,setPromptName]=useState('');
   const root=c.state?.root||'',selected=c.selected,busy=Boolean(c.pending),servers=c.state?.management?.servers||[],credentials=mcpOnly?[]:c.state?.connectors?.connectors||[];
   useEffect(()=>{setApiServer(null);setConfigurationConfirmed(false);if(configuration.current)configuration.current.value='';},[root]);
   useEffect(()=>{setResourceUri('');setPromptName('');if(promptArguments.current)promptArguments.current.value='';},[root,c.draft.serverId]);
   const credential=credentials.find(value=>value.server_id===c.draft.serverId),orphans=credentials.filter(value=>!servers.some(server=>server.id===value.server_id));
   const query=c.draft.query.toLocaleLowerCase(),visibleServers=servers.filter(server=>`${server.name} ${server.id} ${server.url}`.toLocaleLowerCase().includes(query));
-  const health=c.state?.health?.servers.map(connectorObject).find(value=>value&&(value.id===selected?.id||value.server_id===selected?.id))||c.state?.diagnostics.find(value=>value.server_id===selected?.id);
-  const capabilities=(kind:'tools'|'resources'|'resource_templates'|'prompts')=>c.state?.health?.[kind].map(connectorObject).filter((value):value is Record<string,unknown>=>Boolean(value)&&(value?.server_id===selected?.id||value?.server===selected?.id))||[];
+  const snapshots=selected?c.state?.health?.servers.map(connectorObject).filter(value=>value&&catalogueOwner(value,'id','server_id')===selected.id)||[]:[];
+  // Competing records cannot confirm which snapshot is current for the selected service.
+  const ambiguousInventory=snapshots.length>1;
+  const snapshot=snapshots[0];
+  // A disabled catalogue row is not evidence of current capabilities, even if it carries stale ready data.
+  const inventory=ambiguousInventory||snapshot?.enabled===false?undefined:snapshot;
+  const health=ambiguousInventory?undefined:inventory||c.state?.diagnostics.find(value=>value.server_id===selected?.id);
+  const status=health?String(health.status):null;
+  const rawEffectiveServerIds=c.state?.management?.effective_server_ids;
+  const effectiveServerIds=Array.isArray(rawEffectiveServerIds)&&rawEffectiveServerIds.every(id=>typeof id==='string')
+    ? rawEffectiveServerIds : undefined;
+  const outsideEffectiveSet=(id:string)=>effectiveServerIds?.includes(id)===false;
+  const inventoryReady=selected?.enabled&&!outsideEffectiveSet(selected.id)&&(inventory?.status==='ready'||inventory?.status==='partial');
+  const managementReadFailed=c.state?.managementReadFailed===true;
+  const managementUnreadable=c.state?.management?.mcp.readable===false;
+  const managementStatusPending=c.loading||managementReadFailed;
+  const cannotConfirmServices=managementReadFailed||managementUnreadable;
+  const fromLastRead=(text:string)=>language==='en-US'?'Last read: '+text:'上次读取：'+text;
+  const outsideEffectiveLabel=language==='en-US'?'Not in the current execution set':'不在当前执行集合';
+  const showLastConfirmedHealth = inventoryReady && (c.inventoryRefreshPending || c.state?.healthRefreshFailed || managementStatusPending)
+    && (inventory?.status === 'ready' || inventory?.status === 'partial');
+  // A refresh without a replacement snapshot retains unsuccessful reads too.
+  const heldFailure = (c.inventoryRefreshPending || c.state?.healthRefreshFailed)
+    && (inventory?.status === 'error' || inventory?.status === 'authorization_required');
+  // Display the negotiated version already returned in the selected catalogue;
+  // it is not a fresh protocol probe or evidence of permission/capability.
+  const protocolVersion=inventoryReady&&!managementUnreadable&&selected?.trust===true&&
+    inventory?.enabled===true&&inventory?.trust===true&&
+    (inventory.protocol_version==='2025-06-18'||inventory.protocol_version==='2025-11-25')
+    ? inventory.protocol_version : null;
+  const protocolVersionLabel=protocolVersion===null
+    ? (language==='en-US'?'Unconfirmed':'未确认')
+    : showLastConfirmedHealth?(language==='en-US'?'Last confirmed: ':'上次确认：')+protocolVersion:protocolVersion;
+  const healthLabel = showLastConfirmedHealth
+    ? inventory?.status === 'ready'
+      ? (language === 'en-US' ? 'Last confirmed: Connection healthy' : '上次确认：连接正常')
+      : (language === 'en-US' ? 'Last confirmed: Some capabilities available' : '上次确认：部分能力可用')
+    : !selected?.enabled
+      ? (managementStatusPending?fromLastRead(t('已禁用')):t('已禁用'))
+      : outsideEffectiveSet(selected.id)
+        ? (managementStatusPending?fromLastRead(outsideEffectiveLabel):outsideEffectiveLabel)
+        : ambiguousInventory
+          ? (language==='en-US'?'The connection status could not be confirmed':'无法确认连接状态')
+          : status&&(managementStatusPending||heldFailure)?fromLastRead(t(statusLabels[status]||status)):t(status ? (statusLabels[status] || status) : '尚未连接');
+  const capabilities=(kind:'tools'|'resources'|'resource_templates'|'prompts')=>selected
+    ? c.state?.health?.[kind].map(connectorObject).filter((value):value is Record<string,unknown>=>value!==null&&catalogueOwner(value,'server_id','server')===selected.id)||[]
+    : [];
+  const advertised=connectorObject(inventory?.capabilities);
+  // The host redacts keys as well as values. Any masked top-level key makes
+  // a missing declaration ambiguous; never try to reconstruct that key.
+  const declarationKeysKnown=advertised!==null&&!Object.keys(advertised).some(key=>key.includes('[redacted]'));
+  const absentDeclaration=language==='en-US'?'Not advertised':'未声明';
   return <div className="connectors-page"><header className="page-heading"><div><h1>{t(mcpOnly?'MCP':'Connectors 与 MCP')}</h1><p>{t(mcpOnly?'配置与连接诊断':'配置、信任、连接健康与授权分别管理。')}</p></div><div className="connector-actions"><button className="secondary-button" type="button" disabled={c.loading} onClick={()=>void c.reload()}><RefreshCw size={14}/>{t('刷新状态')}</button><button className="primary-button" type="button" disabled={busy} onClick={()=>void c.refresh()}><Plug size={14}/>{t('连接并刷新能力')}</button></div></header>
     <p className="connector-help">{t('刷新能力会连接当前生效的全部服务；未信任项不会启动。')}</p>
     {c.pending&&<div className="connector-operation" role="status"><span>{c.pending.action} · {c.pending.serverId||c.pending.root}</span><button type="button" className="secondary-button" onClick={()=>void c.cancel()}><Square size={14}/>{t('停止')}</button></div>}{c.error&&<pre role="alert" className="connector-error">{c.error}</pre>}{c.notice&&<p role="status">{t(c.notice)}</p>}
+    {managementReadFailed&&c.state?.management&&!managementUnreadable&&<p role="status" className="connector-help">{language==='en-US'?'Could not read the MCP configuration; showing the last read status.':'无法读取 MCP 配置；当前显示上次已读取的状态。'}</p>}
     <details className="connector-configuration"><summary>{t('添加或完整替换手动 MCP 配置')}</summary><form onSubmit={event=>{event.preventDefault();if(!configurationConfirmed||busy)return;const raw=configuration.current?.value||'';if(configuration.current)configuration.current.value='';setConfigurationConfirmed(false);void c.configure(raw,true);}}><fieldset disabled={busy}>
       <label>{t('手动 MCP 名称')}<input value={c.draft.name} onChange={event=>{c.patch({name:event.target.value});setConfigurationConfirmed(false);}} required/></label>
       <label>{t('完整 MCP 配置 JSON')}<textarea ref={configuration} defaultValue={emptyConfiguration} rows={7} spellCheck={false} onChange={()=>setConfigurationConfirmed(false)} required/></label>
@@ -92,14 +149,45 @@ export function ConnectorsView({controller:c,onOpenPlugin,mcpOnly=false}:{contro
     </fieldset></form></details>
     {c.state?.management?.mcp.diagnostics.length||c.state?.diagnostics.length||c.state?.configurationDiagnostics.length?<details className="connector-diagnostics" open><summary>{t('配置与连接诊断')}</summary><pre>{JSON.stringify({configuration:c.state?.management?.mcp.diagnostics,mcp:c.state?.configurationDiagnostics,connection:c.state?.diagnostics},null,2)}</pre></details>:null}
     <div className="connectors-layout"><section className="connector-selection" aria-label={t('MCP 服务列表')}><label className="connector-search"><Search size={15}/><input aria-label={t('筛选 MCP 服务')} value={c.draft.query} onChange={event=>c.patch({query:event.target.value})}/></label>
-      {visibleServers.map(server=><button type="button" className={`connector-selector${c.draft.serverId===server.id?' selected':''}`} key={server.id} onClick={()=>c.patch({serverId:server.id})}><strong>{server.name}</strong><small>{server.origin} · {t(server.enabled?'已启用':'已禁用')} · {t(server.trust?'已信任':'等待信任')}</small><code>{server.id}</code>{!c.state?.management?.effective_server_ids.includes(server.id)&&<small>{t('不在当前执行集合')}</small>}</button>)}
-      {orphans.filter(value=>value.server_id.toLocaleLowerCase().includes(query)).map(value=><button type="button" className={`connector-selector${c.draft.serverId===value.server_id?' selected':''}`} key={value.server_id} onClick={()=>c.patch({serverId:value.server_id})}><strong>{value.server_id}</strong><small>{t('配置已移除')} · {t('仍有本地凭据')}</small></button>)}{!visibleServers.length&&!orphans.length&&<p>{t('尚无匹配的 MCP 服务。')}</p>}
-    </section><section className="connector-detail">{selected?<><header><div><h2>{selected.name}</h2><code>{selected.id}</code></div><span>{t(health?statusLabels[String(health.status)]||String(health.status):'尚未连接')}</span></header><ServerIdentity server={selected}/>
+      {visibleServers.map(server=><button type="button" className={`connector-selector${c.draft.serverId===server.id?' selected':''}`} key={server.id} onClick={()=>c.patch({serverId:server.id})}><strong>{server.name}</strong><small>{server.origin} · {t(server.enabled?'已启用':'已禁用')} · {t(server.trust?'已信任':'等待信任')}</small><code>{server.id}</code>{outsideEffectiveSet(server.id)&&<small>{t('不在当前执行集合')}</small>}</button>)}
+      {orphans.filter(value=>value.server_id.toLocaleLowerCase().includes(query)).map(value=><button type="button" className={`connector-selector${c.draft.serverId===value.server_id?' selected':''}`} key={value.server_id} onClick={()=>c.patch({serverId:value.server_id})}><strong>{value.server_id}</strong><small>{t('配置已移除')} · {t('仍有本地凭据')}</small></button>)}{!visibleServers.length&&!orphans.length&&<p>{cannotConfirmServices?(language==='en-US'?'The MCP service list could not be confirmed.':'无法确认 MCP 服务列表。'):c.loading?(language==='en-US'?'Reading the MCP service list…':'正在读取 MCP 服务列表…'):t('尚无匹配的 MCP 服务。')}</p>}
+    </section><section className="connector-detail">{selected?<><header><div><h2>{selected.name}</h2><code>{selected.id}</code></div><span>{healthLabel}</span></header><ServerIdentity server={selected}/><dl className="connector-identity"><div><dt>{language==='en-US'?'Negotiated protocol version':'协商协议版本'}</dt><dd>{protocolVersionLabel}</dd></div></dl>
       {selected.origin==='manual'?<div className="connector-controls"><label>{t('信任此执行配置')}<input type="checkbox" checked={selected.trust} disabled={busy} onChange={event=>event.target.checked?void c.requestReview('trust',selected.id):void c.control(selected,'setMcpTrust',false)}/></label><label>{t('启用此 MCP 服务')}<input type="checkbox" checked={selected.enabled} disabled={busy} onChange={event=>void c.control(selected,'setMcpEnabled',event.target.checked)}/></label><button type="button" className="secondary-button" disabled={busy} onClick={()=>void c.requestReview('remove',selected.id)}><Trash2 size={14}/>{t('移除配置')}</button></div>:<div><p>{t('此 MCP 由插件提供；信任和启用请在所属插件中管理。')}</p>{onOpenPlugin&&<button type="button" className="secondary-button" onClick={()=>onOpenPlugin(selected.origin.replace(/^plugin:/,''))}>{t('打开所属插件')}</button>}</div>}
       {!mcpOnly&&selected.type!=='stdio'&&<section className="connector-authorization"><h3>{t('Connector 授权')}</h3><p>{t(statusLabels[credential?.status||'not_authorized']||credential?.status||'尚未授权')}</p>{credential&&<dl className="connector-identity"><div><dt>{t('授权资源')}</dt><dd><code>{credential.resource||'—'}</code></dd></div><div><dt>{t('授权服务器')}</dt><dd><code>{credential.issuer||'—'}</code></dd></div><div><dt>{t('授权范围')}</dt><dd>{credential.scopes?.join(', ')||'—'}</dd></div><div><dt>{t('凭据存储')}</dt><dd>{credential.credential_storage||'—'}</dd></div></dl>}
         <div className="connector-actions"><button type="button" className="primary-button" disabled={busy||!selected.enabled||!selected.trust} onClick={()=>void c.discover(selected)}><ShieldCheck size={14}/>{t('发现并审阅 OAuth')}</button><button type="button" className="secondary-button" disabled={busy||!selected.enabled||!selected.trust} onClick={()=>setApiServer(selected)}><KeyRound size={14}/>{t('设置 API Key')}</button>{credential?.credential_configured&&<button type="button" className="secondary-button" disabled={busy} onClick={()=>void c.requestReview('revoke',selected.id)}>{t('撤销授权')}</button>}</div>
       </section>}
-      {(['tools','resources','resource_templates','prompts'] as const).map(kind=><details className="connector-capabilities" key={kind}><summary>{t({tools:'工具',resources:'资源',resource_templates:'资源模板',prompts:'提示词'}[kind])} · {capabilities(kind).length}</summary><pre>{JSON.stringify(capabilities(kind),null,2)}</pre></details>)}
+      {inventoryReady&&(c.inventoryRefreshPending
+        ? <p role="status">{language==='en-US'?'Refresh in progress; showing the last successful catalogue.':'正在刷新；当前显示上次成功读取的目录。'}</p>
+        : c.state?.healthRefreshFailed
+          ? <p role="status">{language==='en-US'?'Refresh failed; showing the last successful catalogue.':'刷新失败；当前显示上次成功读取的目录。'}</p>
+          : null)}
+      {([['tools','工具','tools/list'],['resources','资源','resources/list'],['resource_templates','资源模板','resources/templates/list'],['prompts','提示词','prompts/list']] as const).map(([kind,label,method])=>{
+        if(!inventoryReady)return <div className="connector-capabilities" key={kind}>{t(label)} · {t('尚未加载')}</div>;
+        const entries=capabilities(kind),errors=inventory?.errors;
+        // In a partial native snapshot, a failed list has no count, not a successful zero.
+        const listError=Array.isArray(errors)?errors.find((error):error is string=>typeof error==='string'&&error.startsWith(method+':')):undefined;
+        const failed=inventory?.status==='partial'&&(Array.isArray(errors)?Boolean(listError):!entries.length);
+        const rpcPrefix=method+': MCP JSON-RPC error ';
+        // Display only a reserved numeric code from the native header, never the server's message.
+        const rpcCode=failed&&selected?.trust===true&&inventory?.id===selected.id&&inventory?.enabled===true&&inventory?.trust===true&&listError?.startsWith(rpcPrefix)
+          ? /^(-(?:32700|3260[0-3]|320[0-9]{2})): /.exec(listError.slice(rpcPrefix.length))?.[1]:undefined;
+        // Keep the native open state for this catalogue only. No entries are mounted while it is unavailable.
+        const retainPanel=selected.trust===true&&Boolean(selected.fingerprint)&&inventory?.id===selected.id
+          &&inventory?.enabled===true&&inventory?.trust===true;
+        // Native discovery skips lists whose handshake capability is absent.
+        // Both resource lists share the same declaration. Never hide received entries or errors.
+        const notAdvertised=!failed&&retainPanel&&c.state?.management?.mcp.readable===true&&entries.length===0
+          &&declarationKeysKnown&&!Object.hasOwn(advertised,kind==='resource_templates'?'resources':kind);
+        const hideList=failed||notAdvertised;
+        const panelKey=JSON.stringify([root,selected.id,selected.fingerprint,selected.trust,kind]);
+        return <Fragment key={panelKey}>
+          {failed&&<div className="connector-capabilities">{t(label)} · {t('不可用')}{rpcCode&&<> <code>JSON-RPC {rpcCode}</code></>}</div>}
+          {notAdvertised&&<div className="connector-capabilities">{t(label)} · {showLastConfirmedHealth?fromLastRead(absentDeclaration):absentDeclaration}</div>}
+          {(!hideList||retainPanel)&&<details className="connector-capabilities" hidden={hideList} aria-hidden={hideList||undefined}>
+            {!hideList&&<><summary>{t(label)} · {entries.length}</summary><pre>{JSON.stringify(entries,null,2)}</pre></>}
+          </details>}
+        </Fragment>;
+      })}
       {selected.trust&&selected.enabled&&<div className="connector-capability-forms"><form onSubmit={event=>{event.preventDefault();if(resourceUri.trim()&&!busy)void c.readResource(selected.id,resourceUri.trim());}}><label>{t('资源 URI')}<input value={resourceUri} onChange={event=>setResourceUri(event.target.value)} required/></label><button type="submit" className="secondary-button" disabled={busy||!resourceUri.trim()}>{t('读取资源')}</button></form><form onSubmit={event=>{event.preventDefault();if(!promptName.trim()||busy)return;const args=promptArguments.current?.value||'{}';if(promptArguments.current)promptArguments.current.value='';void c.getPrompt(selected.id,promptName.trim(),args);}}><label>{t('提示词名称')}<input value={promptName} onChange={event=>setPromptName(event.target.value)} required/></label><label>{t('提示词参数 JSON')}<textarea ref={promptArguments} defaultValue="{}" rows={3} spellCheck={false}/></label><button type="submit" className="secondary-button" disabled={busy||!promptName.trim()}>{t('读取提示词')}</button></form></div>}
     </>:credential?<><h2>{credential.server_id}</h2><pre>{JSON.stringify(credential,null,2)}</pre></>:<div className="empty-panel"><Plug size={26}/><strong>{t(mcpOnly?'选择 MCP 服务':'选择 MCP 服务查看配置与授权。')}</strong></div>}
     {credential?.credential_configured&&<button type="button" className="secondary-button" disabled={busy} onClick={()=>void c.requestReview('clear',credential.server_id)}><Trash2 size={14}/>{t('仅清理本地凭据')}</button>}

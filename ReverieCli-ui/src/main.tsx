@@ -7,10 +7,11 @@ import "./liquid-glass.css";
 import "./classic-light.css";
 import "./ui-density.css";
 import { applyTheme, normalizeTheme, THEME_STORAGE_KEY } from "./theme";
+import { readPresentationCache } from "./presentation-cache";
 import { applyUiPreferences, DEFAULT_UI_PREFERENCES } from "./preferences";
 
 applyTheme(
-  normalizeTheme(localStorage.getItem(THEME_STORAGE_KEY)),
+  normalizeTheme(readPresentationCache(THEME_STORAGE_KEY)),
   window.matchMedia("(prefers-color-scheme: dark)").matches,
 );
 applyUiPreferences(DEFAULT_UI_PREFERENCES);

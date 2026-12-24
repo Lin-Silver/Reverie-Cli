@@ -406,10 +406,16 @@ impl KernelHost {
             keep_last_messages: target.keep_last_messages,
             ..Default::default()
         };
-        let model_snapshot = target
+        let mut model_snapshot = target
             .plugin_command
             .map(|command| command.model_snapshot(&snapshot))
             .transpose()?;
+        if !crate::skills::pixelcore_allowed(target.config["mode"].as_str().unwrap_or_default()) {
+            let view = model_snapshot.get_or_insert_with(|| snapshot.clone());
+            for entry in &mut view.active {
+                crate::skills::project_restricted_skill_result(&mut entry.message)?;
+            }
+        }
         let Some(mut request) = compaction::prepare(
             model_snapshot.as_ref().unwrap_or(&snapshot),
             &checkpoint,

@@ -158,6 +158,121 @@ fn legacy_fixture(memory: &MemoryStore, items: &[MemoryItem]) -> Result<Connecti
 }
 
 #[test]
+fn memory_initialization_cancel_does_not_publish_an_incomplete_database() -> Result<()> {
+    let (root, project, _, _) = fixture()?;
+    let data = root.join("fresh");
+    let directory = data.join("memory");
+    let error = MemoryStore::open_with_cancel(&data, &project, &|| {
+        directory.read_dir().is_ok_and(|mut entries| {
+            entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != ".rust-3.0.lock"))
+        })
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert!(MemoryStore::open_existing(&data, &project)?.is_none());
+    assert_eq!(MemoryStore::open(&data, &project)?.revision()?, 0);
+    Ok(())
+}
+
+#[test]
+fn memory_management_withholds_unverified_and_partial_legacy_payloads() -> Result<()> {
+    let (_, project, data, memory) = fixture()?;
+    let mut item = MemoryItem::new("private fixture", "fact", "user", "explicit_statement")?;
+    item.metadata
+        .insert("workspace_id".into(), json!(memory.workspace_id));
+    let mut foreign = item.clone();
+    foreign.id = "other".into();
+    foreign
+        .metadata
+        .insert("workspace_id".into(), json!("elsewhere"));
+    for last in [serde_json::to_value(foreign)?, json!({"id":"incomplete"})] {
+        fs::write(
+            data.join("memory/memory_items.json"),
+            serde_json::to_vec(&json!({"items":[item,last]}))?,
+        )?;
+        let preview = MemoryStore::legacy_management_preview(&data, &project, &|| false)?;
+        assert!(!preview.diagnostic.issues.is_empty());
+        assert!(preview.diagnostic.record_count > 0);
+        assert!(preview.records.is_empty());
+        assert!(
+            memory
+                .management_snapshot(&|| false)?
+                .legacy
+                .records
+                .is_empty()
+        );
+        let plan = memory.legacy_import_dry_run(&|| false)?;
+        assert!(!plan.can_import);
+        assert_eq!(plan.would_import, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_json_rejects_unknown_schema_and_invalid_explicit_ownership() -> Result<()> {
+    let (root, project, data, memory) = fixture()?;
+    fs::write(
+        data.join("project_metadata.json"),
+        serde_json::to_vec(&json!({"project_path":project}))?,
+    )?;
+    let mut item = MemoryItem::new("old fixture", "fact", "user", "explicit_statement")?;
+    item.metadata
+        .insert("workspace_id".into(), json!(memory.workspace_id));
+    let source = data.join("memory/memory_items.json");
+    let mut malformed = serde_json::to_value(&item)?;
+    malformed["metadata"]["workspace_id"] = json!(false);
+    for input in [
+        json!({"schema_version":99,"items":[item]}),
+        json!({"schema_version":"unknown","items":[item]}),
+        json!({"items":[malformed]}),
+    ] {
+        let bytes = serde_json::to_vec(&input)?;
+        fs::write(&source, &bytes)?;
+        let plan = memory.legacy_import_dry_run(&|| false)?;
+        assert!(!plan.can_import, "{input}");
+        assert!(!plan.diagnostic.issues.is_empty());
+        assert!(memory.get(&item.id, false)?.is_none());
+        let backup = root.join("blocked.json");
+        assert!(
+            memory
+                .import_legacy(&plan.diagnostic.source_digest, &backup, &|| false)
+                .is_err()
+        );
+        assert!(!backup.exists());
+        assert_eq!(fs::read(&source)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_sqlite_duplicate_ids_and_missing_version_block_the_entire_snapshot() -> Result<()> {
+    let (_, _, _, memory) = fixture()?;
+    let mut item = MemoryItem::new("duplicate", "fact", "user", "explicit_statement")?;
+    item.metadata
+        .insert("workspace_id".into(), json!(memory.workspace_id));
+    let db = legacy_fixture(&memory, &[item])?;
+    db.execute_batch(
+        "ALTER TABLE memories RENAME TO original;
+        CREATE TABLE memories AS SELECT * FROM original UNION ALL SELECT * FROM original;",
+    )?;
+    for change in ["", "DELETE FROM memory_meta WHERE key='schema_version'"] {
+        db.execute_batch(change)?;
+        let plan = memory.legacy_import_dry_run(&|| false)?;
+        assert!(!plan.can_import);
+        assert!(!plan.diagnostic.issues.is_empty());
+        assert!(
+            memory
+                .management_snapshot(&|| false)?
+                .legacy
+                .records
+                .is_empty()
+        );
+    }
+    assert_eq!(memory.revision()?, 0);
+    Ok(())
+}
+
+#[test]
 fn memory_verified_python_is_readonly_compatible_and_reports_unknown_owner() -> Result<()> {
     let (_, _, _, memory) = fixture()?;
     let mut legacy = MemoryItem::new(
@@ -634,6 +749,113 @@ fn memory_legacy_mixed_corrupt_future_and_stale_plans_never_import_or_inject() -
     assert_eq!(memory.inspect_legacy(&|| false)?.schema_version, Some(99));
     assert!(!memory.legacy_import_dry_run(&|| false)?.can_import);
     assert_eq!(memory.revision()?, 0);
+    Ok(())
+}
+
+#[test]
+fn memory_sqlite_import_rechecks_owner_and_source_set_before_commit() -> Result<()> {
+    for mutation in ["owner", "source_set"] {
+        let (root, project, data, memory) = fixture()?;
+        let mut item = MemoryItem::new(
+            "synthetic legacy SQLite import",
+            "fact",
+            "legacy_fixture",
+            "explicit_statement",
+        )?;
+        item.metadata
+            .insert("workspace_id".into(), json!(memory.workspace_id));
+        let source_db = data.join("memory/memory.sqlite3");
+        let source = legacy_fixture(&memory, &[item])?;
+        let plan = memory.legacy_import_dry_run(&|| false)?;
+        assert!(plan.can_import, "{mutation}");
+        let backup = root.join("legacy-backup.sqlite3");
+        let injected = std::cell::Cell::new(false);
+        let outcome = memory.import_legacy(&plan.diagnostic.source_digest, &backup, &|| {
+            if backup.exists() && !injected.replace(true) {
+                match mutation {
+                    "owner" => {
+                        let foreign_project = root.join("foreign-project");
+                        fs::create_dir_all(&foreign_project).unwrap();
+                        let foreign_project = foreign_project.canonicalize().unwrap();
+                        fs::write(
+                            data.join("project_metadata.json"),
+                            serde_json::to_vec(&json!({
+                                "project_path": foreign_project.to_string_lossy(),
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    "source_set" => {
+                        fs::write(
+                            data.join("memory/memory_items.json"),
+                            serde_json::to_vec(&json!({"items": []})).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            false
+        });
+        assert!(outcome.is_err(), "{mutation}");
+        assert!(
+            outcome
+                .unwrap_err()
+                .to_string()
+                .contains("source or owner changed during import"),
+            "{mutation}"
+        );
+        assert!(injected.get(), "{mutation}");
+        assert!(backup.exists(), "{mutation}");
+        assert_eq!(memory.revision()?, 0, "{mutation}");
+        assert_eq!(
+            memory.inspect_legacy(&|| false)?.ownership,
+            if mutation == "owner" {
+                "conflict"
+            } else {
+                "unknown"
+            },
+            "{mutation}"
+        );
+        if mutation == "source_set" {
+            assert!(
+                memory
+                    .inspect_legacy(&|| false)?
+                    .issues
+                    .iter()
+                    .any(|issue| issue.contains("Both legacy SQLite and JSON exist")),
+                "source_set"
+            );
+        }
+        assert_eq!(
+            source.query_row("SELECT COUNT(*) FROM memories", [], |row| row
+                .get::<_, i64>(0))?,
+            1,
+            "{mutation}"
+        );
+        let backup_db = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            backup_db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
+            "ok",
+            "{mutation}"
+        );
+        drop(backup_db);
+        drop(source);
+        drop(memory);
+        let reopened = MemoryStore::open_existing(&data, &project)?;
+        let reopened = reopened.expect("fixture initialized native storage before import");
+        assert_eq!(reopened.revision()?, 0, "{mutation}");
+        assert!(
+            reopened
+                .load_items(&MemoryFilter::default(), &|| false)?
+                .is_empty(),
+            "{mutation}"
+        );
+        let native_path = data.join("memory/rust-3.0.sqlite3");
+        assert!(native_path.exists(), "{mutation}");
+        assert!(source_db.exists(), "legacy original must be preserved");
+    }
     Ok(())
 }
 
@@ -1605,5 +1827,734 @@ fn managed_correction_events_redact_credentials_without_normalizing_safe_bytes()
     let event = memory.get_event(event_id, &|| false)?.unwrap();
     assert_eq!(event.payload["content"], "  [REDACTED]\r\n中😀  ");
     assert!(!serde_json::to_string(&event)?.contains("MEMORY_MANAGEMENT_SYNTHETIC_CREDENTIAL"));
+    Ok(())
+}
+
+#[test]
+fn memory_recall_large_public_limit_keeps_the_normal_result_cap() -> Result<()> {
+    let (_, _, _, memory) = fixture()?;
+    for index in 0..53 {
+        let mut item = MemoryItem::new(
+            &format!("cache_marker 记忆 恢复 记录 {index}"),
+            "fact",
+            "user",
+            "explicit_statement",
+        )?;
+        item.id = format!("rank_{index:02}");
+        memory.upsert(item, &|| false)?;
+    }
+    let ids = |limit| -> Result<Vec<String>> {
+        let (_, hits, _) =
+            memory.recall_snapshot("cache_marker", &MemoryFilter::default(), limit, &|| false)?;
+        Ok(hits.into_iter().map(|hit| hit.item.id).collect())
+    };
+    let bounded = ids(500)?;
+    assert_eq!(bounded.len(), 50);
+    assert_eq!(ids(usize::MAX)?, bounded);
+    Ok(())
+}
+
+#[test]
+fn memory_diversity_rechecks_new_and_skipped_hits_in_stable_order() -> Result<()> {
+    let hit = |id: usize, content: &str, score: f64| MemorySearchHit {
+        item: MemoryItem {
+            id: format!("{id:02}"),
+            content: content.into(),
+            ..Default::default()
+        },
+        score,
+        reasons: vec![],
+        components: Default::default(),
+    };
+    let mut hits: Vec<_> = (0..40).map(|i| hit(i, "缓存 恢复", 5.0)).collect();
+    // Only the first 40 can compete each round. 41 is distinct from 40
+    // but duplicates the first selection. Equal utilities keep ID order.
+    hits.push(hit(40, "索引 视图", 4.9));
+    hits.push(hit(41, "缓存 恢复", 4.8));
+    hits.push(hit(42, "review agenda", 4.7));
+    let selected = retrieval::select_diverse(hits.clone(), 5, &|| false)?;
+    assert_eq!(
+        selected
+            .iter()
+            .map(|h| h.item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["00", "40", "01", "42", "02"]
+    );
+    let checks = std::cell::Cell::new(0);
+    let cancelled = retrieval::select_diverse(hits, 5, &|| {
+        checks.set(checks.get() + 1);
+        checks.get() >= 10
+    });
+    assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+    Ok(())
+}
+
+#[test]
+fn memory_initialization_process_exit_preserves_a_restartable_store() -> Result<()> {
+    if let Some(root) = std::env::var_os("REVERIE_MEMORY_INIT_EXIT_FIXTURE") {
+        let root = PathBuf::from(root);
+        let data = root.join("new-data");
+        let _ = MemoryStore::open_with_cancel(&data, &root.join("project"), &|| {
+            if data.join("memory").read_dir().is_ok_and(|mut files| {
+                files.any(|entry| entry.is_ok_and(|entry| entry.file_name() != ".rust-3.0.lock"))
+            }) {
+                std::process::exit(43);
+            }
+            false
+        });
+        panic!("initialization never reached the write boundary");
+    }
+    let (root, project, _, _) = fixture()?;
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "memory::tests::memory_initialization_process_exit_preserves_a_restartable_store",
+        ])
+        .env("REVERIE_MEMORY_INIT_EXIT_FIXTURE", &root)
+        .status()?;
+    assert_eq!(result.code(), Some(43));
+    let data = root.join("new-data");
+    assert!(MemoryStore::open_existing(&data, &project)?.is_none());
+    assert_eq!(MemoryStore::open(&data, &project)?.revision()?, 0);
+    Ok(())
+}
+
+#[test]
+fn memory_repeated_tool_soft_delete_does_not_append_a_second_event() -> Result<()> {
+    let (_, project, data, store) = fixture()?;
+    let item = store.upsert(
+        MemoryItem::new("same delete", "fact", "user", "explicit_statement")?,
+        &|| false,
+    )?;
+    let os = MemoryOs { store };
+    let request = json!({"action":"delete","memory_id":item.id});
+    for _ in 0..2 {
+        assert_eq!(os.manage(&request, "session", &|| false)?["deleted"], true);
+    }
+    let reopened = MemoryStore::open(&data, &project)?;
+    assert_eq!(reopened.revision()?, 2);
+    assert_eq!(reopened.history(&item.id)?.len(), 2);
+    assert_eq!(reopened.event_status()?["native_count"], 1);
+    Ok(())
+}
+
+#[test]
+fn memory_auto_consolidation_only_consumes_the_committed_event() -> Result<()> {
+    let (_, _, _, store) = fixture()?;
+    let os = MemoryOs { store };
+    let event = |text: &str| {
+        MemoryEvent::new(
+            "user_message",
+            json!({"content":text}),
+            "user",
+            "session",
+            &os.store.workspace_id,
+        )
+    };
+    os.record_event(event("Always use deferred rendering."), false, &|| false)?;
+    let current = event("Prefer fresh fixtures.");
+    for _ in 0..2 {
+        os.record_event(current.clone(), true, &|| false)?;
+    }
+    let rows = os.store.load_items(&MemoryFilter::default(), &|| false)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_event_ids, vec![current.id]);
+    assert_eq!(os.store.consolidate_recent(20, &|| false)?.len(), 1);
+    assert_eq!(os.store.revision()?, 2);
+    Ok(())
+}
+
+#[test]
+fn memory_supersession_cannot_extend_an_expired_interval() -> Result<()> {
+    for correct in [true, false] {
+        let (_, _, _, store) = fixture()?;
+        let mut old = MemoryItem::new("expired", "fact", "user", "explicit_statement")?;
+        old.created_at = "2000-01-01T00:00:00Z".into();
+        old.updated_at = old.created_at.clone();
+        old.valid_from = old.created_at.clone();
+        old.valid_to = "2001-01-01T00:00:00Z".into();
+        let old = store.upsert(old, &|| false)?;
+        if correct {
+            store.correct(&old.id, "fresh", &[], &|| false)?.unwrap();
+        } else {
+            store.supersede(
+                std::slice::from_ref(&old.id),
+                MemoryItem::new("fresh", "fact", "user", "explicit_statement")?,
+                &|| false,
+            )?;
+        }
+        let filter = MemoryFilter {
+            as_of: "2002-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        assert!(store.load_items(&filter, &|| false)?.is_empty());
+        assert_eq!(store.get(&old.id, true)?.unwrap().valid_to, old.valid_to);
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_private_conflicts_are_only_visible_to_the_owning_session() -> Result<()> {
+    let (_, _, _, store) = fixture()?;
+    let os = MemoryOs { store };
+    for content in ["use red", "use green"] {
+        os.manage(
+            &json!({"action":"remember","scope":"session","content":content,"topic":"colour"}),
+            "author",
+            &|| false,
+        )?;
+    }
+    let conflicts = |s: &str| os.manage(&json!({"action":"conflicts"}), s, &|| false);
+    assert_eq!(conflicts("elsewhere")?["conflicts"], json!([]));
+    assert_eq!(
+        conflicts("author")?["conflicts"].as_array().unwrap().len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_projected_out_records_cannot_consume_list_slots_or_reappear_as_conflicts() -> Result<()> {
+    let (_, _, _, store) = fixture()?;
+    let mut visible = MemoryItem::new("stable", "fact", "user", "explicit_statement")?;
+    visible.updated_at = "2001-01-01T00:00:00Z".into();
+    let visible = store.upsert(visible, &|| false)?;
+    let mut hidden = MemoryItem::new(
+        "private obsolete body",
+        "preference",
+        "user",
+        "inferred_from_event",
+    )?;
+    hidden.metadata.insert("topic".into(), json!("render"));
+    let hidden = store.upsert(hidden, &|| false)?;
+    let os = MemoryOs { store }.with_event_projector(std::sync::Arc::new(|_| Ok(None)));
+    let list = os.manage(&json!({"action":"list","limit":1}), "s", &|| false)?;
+    let result=os.manage(&json!({"action":"remember","memory_type":"preference","topic":"render","content":"new rendering"}),"s",&||false)?;
+    assert_eq!(result["conflicts"], json!([]));
+    assert!(!result.to_string().contains(&hidden.id));
+    assert_eq!(list["memories"][0]["id"], visible.id);
+    assert_eq!(os.store.get(&hidden.id, false)?.unwrap(), hidden);
+    Ok(())
+}
+
+#[test]
+fn memory_only_evolution_can_assert_validated_or_confirmed_provenance() -> Result<()> {
+    let (_, _, _, store) = fixture()?;
+    let os = MemoryOs { store };
+    for provenance in ["validated_feedback", "user_confirmed_feedback"] {
+        assert!(
+            os.manage(
+                &json!({"action":"remember","provenance":provenance,"content":"unreviewed"}),
+                "s",
+                &|| false
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(os.store.revision()?, 0);
+    assert_eq!(os.store.event_status()?["native_count"], 0);
+    Ok(())
+}
+
+#[test]
+fn memory_evaluation_only_application_links_receipt_after_restart() -> Result<()> {
+    let (_, project, data, store) = fixture()?;
+    let os = MemoryOs { store };
+    for target in [
+        "workflow_memory",
+        "tool_manifest_guidance",
+        "retrieval_ranking",
+        "prompt_digest",
+    ] {
+        let proposal = os.evolve(
+            &json!({"action":"propose","target":target,"feedback":"Check the fixture."}),
+            "s",
+            false,
+            &|| false,
+        )?;
+        let id = &proposal["proposal"]["id"];
+        os.evolve(
+            &json!({"action":"evaluate","proposal_id":id,"score":0.7}),
+            "s",
+            false,
+            &|| false,
+        )?;
+        let apply = json!({"action":"apply","proposal_id":id});
+        let first = os.evolve(&apply, "s", false, &|| false)?;
+        let reopened = MemoryOs::open(&data, &project)?;
+        let again = reopened.evolve(&apply, "s", false, &|| false)?;
+        assert_eq!(again["already_applied"], true);
+        assert_eq!(first["memory"], again["memory"]);
+        let memory = &again["memory"];
+        let event_id = memory["source_event_ids"][0]
+            .as_str()
+            .expect("application event link");
+        assert_eq!(memory["evidence"][0]["event_id"], event_id);
+        let event = reopened.store.get_event(event_id, &|| false)?.unwrap();
+        assert_eq!(event.event_type, "learning_proposal_applied");
+        assert_eq!(&event.payload["proposal_id"], id);
+        assert_eq!(event.payload["memory_id"], memory["id"]);
+    }
+    assert_eq!(os.store.revision()?, 4);
+    assert_eq!(os.store.event_status()?["native_count"], 4);
+    Ok(())
+}
+
+#[test]
+fn memory_history_suppression_checks_the_emitted_auto_prefix() -> Result<()> {
+    let (_, project, data, _) = fixture()?;
+    let index = MemoryIndexer::new(&data, &project)?;
+    let excluded = format!("always {}Σ", "Ο".repeat(472));
+    let sources = [index.snapshot(
+        "s1",
+        1,
+        "2001-01-01T00:00:00Z",
+        vec![json!({"role":"user","content":format!("{excluded}Α")})],
+    )];
+    for cached in [false, true] {
+        if cached {
+            index.rebuild(&sources, 0, &|| false)?;
+        }
+        let before = index.query(&sources, "", 1, 16000, &[], &|| false)?;
+        assert_eq!(before["auto_memory"][0]["content"], excluded);
+        let result = index.query(
+            &sources,
+            "",
+            1,
+            16000,
+            std::slice::from_ref(&excluded),
+            &|| false,
+        )?;
+        assert_eq!(result["auto_memory"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_generation_rejects_changed_sources_at_the_publication_boundary() -> Result<()> {
+    let (_, project, data, _) = fixture()?;
+    let index = MemoryIndexer::new(&data, &project)?;
+    let first = [index.snapshot(
+        "s1",
+        1,
+        "2001-01-01T00:00:00Z",
+        vec![json!({"role":"user","content":"original"})],
+    )];
+    index.rebuild(&first, 0, &|| false)?;
+    let changed = [index.snapshot(
+        "s1",
+        2,
+        "2001-01-02T00:00:00Z",
+        vec![json!({"role":"user","content":"new"})],
+    )];
+    let checked = std::cell::Cell::new(false);
+    let validate = || -> Result<()> {
+        checked.set(true);
+        Err("source session was deleted".into())
+    };
+    let result = index.rebuild_checked(&changed, 1, &|| false, validate);
+    assert!(
+        result.is_err(),
+        "published a generation from a deleted session"
+    );
+    assert!(checked.get());
+    assert_eq!(index.status()?["revision"], 1);
+    struct Guard<'a>(&'a MemoryIndexer, u64);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.0.status().unwrap()["revision"], self.1);
+        }
+    }
+    index.rebuild_checked(&changed, 1, &|| false, || Ok(Guard(&index, 2)))?;
+    let fresh = MemoryIndexer::new(&data.join("fresh"), &project)?;
+    let stop = std::cell::Cell::new(false);
+    assert!(
+        fresh
+            .rebuild_checked(&first, 0, &|| stop.get(), || {
+                stop.set(true);
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!fresh.database_path.exists());
+    fresh.rebuild_checked(&first, 0, &|| false, || Ok(Guard(&fresh, 1)))?;
+    Ok(())
+}
+
+#[test]
+fn memory_connection_contention_before_begin_is_cancellable() -> Result<()> {
+    let (_, _, _, store) = fixture()?;
+    let blocker = Connection::open(&store.database_path)?;
+    blocker.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")?;
+    let start = Instant::now();
+    let err = store
+        .upsert(
+            MemoryItem::new("contended", "fact", "user", "explicit_statement")?,
+            &|| start.elapsed() >= Duration::from_millis(400),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    drop(blocker);
+    assert_eq!(store.revision()?, 0);
+    Ok(())
+}
+
+#[test]
+fn memory_assembler_counts_only_records_in_the_final_package() -> Result<()> {
+    let (_, _, _, store) = fixture()?;
+    let item = store.upsert(
+        MemoryItem::new("journal", "instruction", "user", "explicit_statement")?,
+        &|| false,
+    )?;
+    let os = MemoryOs { store };
+    let assemble = |limit| {
+        os.assemble(
+            AssemblyInput {
+                query: "journal",
+                session_id: "s",
+                code_evidence: &[],
+                recent_messages: &[],
+                max_tokens: limit,
+            },
+            &|text| {
+                let header = usize::from(text.contains("[REVERIE CONTEXT ENGINE MEMORY PACKAGE]"));
+                let memory = usize::from(text.contains("[REVERIE PROJECT MEMORY EVIDENCE]"));
+                header * 72 + memory * 35
+            },
+            &|| false,
+        )
+    };
+    let small = assemble(100)?;
+    assert!(small.records.is_empty());
+    assert_eq!(os.store.get(&item.id, false)?.unwrap().access_count, 0);
+    assert_eq!(assemble(120)?.records.len(), 1);
+    assert_eq!(os.store.get(&item.id, false)?.unwrap().access_count, 1);
+    Ok(())
+}
+
+#[test]
+fn memory_legacy_projected_event_is_resolved_after_restart_without_copying_source() -> Result<()> {
+    let (_, project, data, store) = fixture()?;
+    let event = MemoryEvent::new(
+        "user_message",
+        json!({"content":"Always prefer Vulkan backend."}),
+        "user",
+        "s",
+        &store.workspace_id,
+    );
+    let path = data.join("memory/events.jsonl");
+    let bytes = serde_json::to_vec(&event)?;
+    fs::write(&path, &bytes)?;
+    let item = store.consolidate_recent(10, &|| false)?.remove(0);
+    let os = MemoryOs::open(&data, &project)?
+        .with_event_projector(std::sync::Arc::new(|event| Ok(Some(event.clone()))));
+    let get = || os.manage(&json!({"action":"get","memory_id":item.id}), "s", &|| false);
+    assert_eq!(get()?["memory"]["content"], item.content);
+    assert_eq!(fs::read(&path)?, bytes);
+    assert_eq!(os.store.event_status()?["native_count"], 0);
+    let mut foreign = event.clone();
+    foreign.workspace_id = "other".into();
+    fs::write(&path, serde_json::to_vec(&foreign)?)?;
+    assert!(get().is_err());
+    let mut changed = event.clone();
+    changed.payload = json!({"content":"Always use a different backend."});
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}",
+            serde_json::to_string(&event)?,
+            serde_json::to_string(&changed)?
+        ),
+    )?;
+    assert!(get().is_err());
+    Ok(())
+}
+
+#[test]
+fn memory_imported_decision_event_is_not_recreated_after_erasure() -> Result<()> {
+    let (root, project, data, store) = fixture()?;
+    let event = MemoryEvent::new(
+        "user_message",
+        json!({"content":"We decided to use Vulkan."}),
+        "user",
+        "s",
+        &store.workspace_id,
+    );
+    fs::write(
+        data.join("memory/events.jsonl"),
+        serde_json::to_vec(&event)?,
+    )?;
+    let mut item = MemoryItem::new("legacy decision", "decision", "user", "inferred_from_event")?;
+    item.memory_type = "decision".into();
+    item.metadata
+        .insert("workspace_id".into(), json!(store.workspace_id));
+    item.source_event_ids.push(event.id);
+    fs::write(
+        data.join("memory/memory_items.json"),
+        serde_json::to_vec(&json!({"items":[item]}))?,
+    )?;
+    let plan = store.legacy_import_dry_run(&|| false)?;
+    store.import_legacy(
+        &plan.diagnostic.source_digest,
+        &root.join("backup.json"),
+        &|| false,
+    )?;
+    assert!(store.delete(&item.id, true, &|| false)?);
+    let reopened = MemoryStore::open(&data, &project)?;
+    for _ in 0..2 {
+        assert!(reopened.consolidate_recent(10, &|| false)?.is_empty());
+    }
+    assert!(
+        reopened
+            .load_items(&MemoryFilter::default(), &|| false)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_imported_proposals_require_an_id_and_reciprocal_memory_identity() -> Result<()> {
+    let (root, _, data, store) = fixture()?;
+    let unrelated = store.upsert(
+        MemoryItem::new("independent", "fact", "user", "explicit_statement")?,
+        &|| false,
+    )?;
+    let os = MemoryOs { store };
+    let mut proposal = os.evolve(
+        &json!({"action":"propose","feedback":"check output","target":"workflow_memory"}),
+        "s",
+        false,
+        &|| false,
+    )?["proposal"]
+        .clone();
+    let path = data.join("memory/learning_proposals.json");
+    proposal["id"] = json!("legacy-1");
+    proposal["status"] = json!("applied");
+    proposal["applied_memory_id"] = json!(unrelated.id);
+    fs::write(&path, serde_json::to_vec(&json!({"proposals":[proposal]}))?)?;
+    let plan = os.feedback_import_dry_run(&|| false)?;
+    os.import_feedback_legacy(
+        plan["source_sha256"].as_str().unwrap(),
+        &root.join("feedback.json"),
+        &|| false,
+    )?;
+    assert!(
+        os.evolve(
+            &json!({"action":"apply","proposal_id":"legacy-1"}),
+            "s",
+            false,
+            &|| false
+        )
+        .is_err()
+    );
+    proposal["id"] = json!(" ");
+    fs::write(&path, serde_json::to_vec(&json!({"proposals":[proposal]}))?)?;
+    assert!(os.feedback_import_dry_run(&|| false).is_err());
+    assert_eq!(os.store.revision()?, 1);
+    Ok(())
+}
+
+#[test]
+fn memory_audit_preserves_remember_event_tags_after_restart() -> Result<()> {
+    let (_, project, data, store) = fixture()?;
+    let os = MemoryOs { store };
+    let result = os.manage(
+        &json!({"action":"remember","content":"example","tags":["render","偏好"]}),
+        "s",
+        &|| false,
+    )?;
+    let id = result["memory"]["source_event_ids"][0].as_str().unwrap();
+    let event = MemoryStore::open(&data, &project)?
+        .get_event(id, &|| false)?
+        .unwrap();
+    assert_eq!(event.tags, vec!["render", "偏好"]);
+    Ok(())
+}
+
+#[test]
+fn memory_page_limit_rolls_back_event_record_fts_and_revision() -> Result<()> {
+    let (_, project, data, store) = fixture()?;
+    let original = store.upsert(
+        MemoryItem::new("preserve", "fact", "user", "explicit_statement")?,
+        &|| false,
+    )?;
+    let event = MemoryEvent::new(
+        "user_message",
+        json!({"content":"never committed"}),
+        "user",
+        "s",
+        &store.workspace_id,
+    );
+    // Exercise SQLite's capacity limit without consuming the machine's free space.
+    let error = store
+        .write(&|| false, |tx, next| {
+            events::insert_event(tx, &event)?;
+            let pages: i64 = tx.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            let cap: i64 = tx.query_row(&format!("PRAGMA max_page_count={pages}"), [], |row| {
+                row.get(0)
+            })?;
+            assert_eq!(pages, cap);
+            let mut item = original.clone();
+            item.content = "overflow".repeat(131072);
+            put(tx, &item, next, "upsert")?;
+            Ok(((), true))
+        })
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DiskFull),
+        "{error}"
+    );
+    let reopened = MemoryStore::open(&data, &project)?;
+    assert_eq!(reopened.revision()?, 1);
+    assert_eq!(reopened.get(&original.id, true)?.unwrap(), original);
+    assert_eq!(reopened.history(&original.id)?.len(), 1);
+    assert!(reopened.get_event(&event.id, &|| false)?.is_none());
+    let hits: i64 = reopened.connect_readonly()?.query_row(
+        "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'preserve'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(hits, 1);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn memory_readonly_file_rejects_mutation_without_changing_snapshot() -> Result<()> {
+    let (_, project, data, store) = fixture()?;
+    let item = store.upsert(
+        MemoryItem::new("read only", "fact", "user", "explicit_statement")?,
+        &|| false,
+    )?;
+    let original = fs::metadata(&store.database_path)?.permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&store.database_path, readonly)?;
+    let result = store.correct(&item.id, "not writable", &[], &|| false);
+    fs::set_permissions(&store.database_path, original)?;
+    assert!(result.is_err());
+    let reopened = MemoryStore::open(&data, &project)?;
+    assert_eq!(reopened.revision()?, 1);
+    assert_eq!(reopened.get(&item.id, false)?.unwrap(), item);
+    Ok(())
+}
+
+#[test]
+fn memory_process_exit_rolls_back_uncommitted_event_and_record() -> Result<()> {
+    if let Some(root) = std::env::var_os("REVERIE_MEMORY_CRASH_CASE") {
+        let root = PathBuf::from(root);
+        assert_eq!(
+            fs::read(root.join("interrupt.marker"))?,
+            b"synthetic-memory-test"
+        );
+        let store = MemoryStore::open(&root.join("data"), &root.join("project"))?;
+        store.write(&|| false, |tx, next| -> Result<((), bool)> {
+            let event = MemoryEvent::new(
+                "user_message",
+                json!({"content":"uncommitted"}),
+                "user",
+                "s",
+                &store.workspace_id,
+            );
+            events::insert_event(tx, &event)?;
+            let item = store.prepare(MemoryItem::new(
+                "uncommitted",
+                "fact",
+                "user",
+                "explicit_statement",
+            )?)?;
+            put(tx, &item, next, "upsert")?;
+            tx.execute_batch("UPDATE memory_meta SET value='2' WHERE key='revision'")?;
+            std::process::exit(47)
+        })?;
+        panic!("transaction did not exit");
+    }
+    let (root, project, data, store) = fixture()?;
+    fs::write(root.join("interrupt.marker"), b"synthetic-memory-test")?;
+    let item = store.upsert(
+        MemoryItem::new("preserved", "fact", "user", "explicit_statement")?,
+        &|| false,
+    )?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "memory::tests::memory_process_exit_rolls_back_uncommitted_event_and_record",
+        ])
+        .env("REVERIE_MEMORY_CRASH_CASE", &root)
+        .output()?;
+    assert_eq!(output.status.code(), Some(47), "{output:?}");
+    let reopened = MemoryStore::open(&data, &project)?;
+    assert_eq!(reopened.revision()?, 1);
+    assert_eq!(reopened.event_status()?["native_count"], 0);
+    assert_eq!(
+        reopened.load_items(&MemoryFilter::default(), &|| false)?,
+        vec![item]
+    );
+    assert_eq!(
+        reopened
+            .connect_readonly()?
+            .query_row("SELECT count(*) FROM memory_history", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_large_wal_backup_restores_into_an_independent_store() -> Result<()> {
+    let (root, project, _, store) = fixture()?;
+    let db = legacy_fixture(&store, &[])?;
+    let mut item = MemoryItem::new("保存 Vulkan 渲染配置", "fact", "user", "explicit_statement")?;
+    item.extra.insert(
+        "legacy_extension".into(),
+        json!({"nested":"a".repeat(4096)}),
+    );
+    item.metadata
+        .insert("workspace_id".into(), json!(store.workspace_id));
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    for index in 0..1024 {
+        item.id = format!("legacy-{index:04}");
+        item.content = format!("Vulkan 渲染配置 {index}");
+        db.execute(
+            "INSERT INTO memories VALUES(?1,?2,?3,?4,?5,?6,'[]',?7,?8,?9)",
+            params![
+                item.id,
+                item.fingerprint(),
+                item.scope,
+                item.memory_type,
+                item.status,
+                item.content,
+                item.confidence,
+                item.updated_at,
+                serde_json::to_string(&item)?
+            ],
+        )?;
+    }
+    db.execute_batch("COMMIT")?;
+    let backup = root.join("backup.sqlite3");
+    let plan = store.legacy_import_dry_run(&|| false)?;
+    assert_eq!(plan.would_import, 1024);
+    let receipt = store.import_legacy(&plan.diagnostic.source_digest, &backup, &|| false)?;
+    assert_eq!(receipt["imported"], 1024);
+    assert_eq!(
+        receipt["backup"]["sha256"],
+        hex(&sha2::Sha256::digest(fs::read(&backup)?))
+    );
+    let restored_data = root.join("restored");
+    let restored = MemoryStore::open(&restored_data, &project)?;
+    fs::copy(&backup, restored_data.join("memory/memory.sqlite3"))?;
+    let restored_plan = restored.legacy_import_dry_run(&|| false)?;
+    assert_eq!(
+        restored_plan.diagnostic.source_digest,
+        plan.diagnostic.source_digest
+    );
+    assert_eq!(restored_plan.diagnostic.records, plan.diagnostic.records);
+    assert_eq!(restored.revision()?, 0);
+    assert_eq!(restored.get(&item.id, false)?, Some(item.clone()));
+    assert_eq!(store.get(&item.id, false)?, Some(item));
+    assert_eq!(store.revision()?, 1);
     Ok(())
 }

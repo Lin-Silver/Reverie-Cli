@@ -6,6 +6,7 @@ use std::{collections::HashSet, sync::LazyLock};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+mod background;
 mod native;
 #[cfg(windows)]
 mod pointer;
@@ -63,6 +64,13 @@ const TOOLS: &[Tool] = &[
         &[],
         &["app"],
         false,
+    ),
+    tool(
+        "computer_create_desktop",
+        "Create a new Windows Shell virtual desktop without switching the active desktop. Enforces a hard maximum of 5 virtual desktops across the current session and fails closed on unsupported platforms or OS builds.",
+        &[],
+        &[],
+        true,
     ),
     tool(
         "computer_window",
@@ -393,10 +401,17 @@ impl Run {
                 false,
             )));
         }
+        let background_policy = background::policy_active(&self.config);
+        if let Some(refused) = background::enforce_policy(name, p, background_policy) {
+            return Ok(result(refused));
+        }
         let _lease = tokio::select! {biased;
             _ = cancel.cancelled() => return Ok(result(failure(name,"CANCELLED","Cancelled before desktop dispatch.",false))),
             guard = DESKTOP.lock() => guard,
         };
+        if name == "computer_create_desktop" {
+            return Ok(result(create_desktop(control).await));
+        }
         let state = self
             .desktop
             .get_or_try_init(|| async {
@@ -455,7 +470,9 @@ impl Run {
         if tool.writes || name == "computer_list_windows" {
             state.pointer = None;
         }
-        Ok(result(state.execute(tool, p, control).await))
+        Ok(result(
+            state.execute(tool, p, background_policy, control).await,
+        ))
     }
 }
 
@@ -496,7 +513,13 @@ impl Desktop {
         ))
     }
 
-    async fn execute(&mut self, tool: &Tool, p: &Value, control: &super::RunControl) -> Value {
+    async fn execute(
+        &mut self,
+        tool: &Tool,
+        p: &Value,
+        background_policy: bool,
+        control: &super::RunControl,
+    ) -> Value {
         let cancel = &control.cancel;
         let name = tool.name.trim_start_matches("computer_");
         let mut command = name.replace('_', "-");
@@ -536,6 +559,11 @@ impl Desktop {
             self.refs.clear();
             self.window = None;
             return error;
+        }
+        let target_background =
+            background_policy || background::target_is_inactive_desktop(window.as_ref());
+        if let Some(refused) = background::enforce_policy(tool.name, p, target_background) {
+            return refused;
         }
         #[cfg(windows)]
         if name == "press_key" {
@@ -689,6 +717,76 @@ impl Desktop {
     }
 }
 
+#[cfg(windows)]
+async fn create_desktop(control: &super::RunControl) -> Value {
+    let cancel = &control.cancel;
+    let _occupation = match reverie_platform::desktop::occupy(cancel, true).await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return failure("create-desktop", error.code, error.message, error.uncertain);
+        }
+    };
+    let commit_gate = control.commit_gate.clone();
+    let worker_cancel = cancel.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        let _commit = super::lock(&commit_gate).map_err(|_| {
+            failure(
+                "create-desktop",
+                "INPUT_BUSY",
+                "Desktop creation is unavailable.",
+                false,
+            )
+        })?;
+        if reverie_platform::desktop::escape_down() {
+            worker_cancel.cancel();
+        }
+        if worker_cancel.is_cancelled() {
+            return Err(failure(
+                "create-desktop",
+                "CANCELLED",
+                "Cancelled before creating the virtual desktop.",
+                false,
+            ));
+        }
+        reverie_platform::desktop::create_virtual_desktop()
+            .map_err(|e| failure("create-desktop", e.code, e.message, e.uncertain))
+    })
+    .await;
+    match created {
+        Ok(Ok(desktop)) => json!({
+            "version": "2.6",
+            "ok": true,
+            "command": "create-desktop",
+            "data": {
+                "desktop_id": desktop.desktop_id,
+                "active_desktop_id": desktop.active_desktop_id,
+                "active_desktop_unchanged": desktop.active_desktop_unchanged,
+                "desktop_count": desktop.desktop_count,
+                "desktop_limit": desktop.desktop_limit,
+                "desktop_ids": desktop.desktop_ids,
+                "external_race_detected": desktop.external_race_detected,
+                "verification_scope": "shell_virtual_desktop_com",
+                "disposition": {
+                    "delivery": desktop.delivery,
+                    "retry": "unsafe"
+                }
+            }
+        }),
+        Ok(Err(err)) => err,
+        Err(err) => failure("create-desktop", "DESKTOP_CREATE_FAILED", err, true),
+    }
+}
+
+#[cfg(not(windows))]
+async fn create_desktop(_control: &super::RunControl) -> Value {
+    failure(
+        "create-desktop",
+        "BACKGROUND_UNSUPPORTED",
+        "Shell virtual desktop creation is only supported on Windows 11.",
+        false,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,5 +894,17 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn create_desktop_tool_is_write_gated_and_rejects_unexpected_arguments() {
+        let index = TOOLS
+            .iter()
+            .position(|tool| tool.name == "computer_create_desktop")
+            .unwrap();
+        assert_eq!(read_only("computer_create_desktop"), Some(false));
+        assert!(VALIDATORS[index].is_valid(&json!({})));
+        assert!(!VALIDATORS[index].is_valid(&json!({"switch":true})));
+        assert!(!VALIDATORS[index].is_valid(&json!({"fallback":"hotkey"})));
     }
 }

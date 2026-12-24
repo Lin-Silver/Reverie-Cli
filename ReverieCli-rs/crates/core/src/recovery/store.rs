@@ -261,6 +261,54 @@ impl RecoveryStore {
         Ok(records)
     }
 
+    pub(crate) fn visit_applied_file_changes(
+        &self,
+        owner: &RecoveryOwner,
+        mut visit: impl FnMut(&FileOperation, &FileOperation),
+    ) -> Result<bool> {
+        const CANDIDATE_LIMIT: i64 = 100;
+        owner.validate()?;
+        let db = self.connect()?;
+        // Look ahead by one owner-scoped root/path pair in the same statement.
+        // This bounds snapshot decoding, not the existing grouping over ledger history.
+        let mut statement = db.prepare(
+            "WITH paths AS MATERIALIZED (
+                SELECT min(sequence) AS first, max(sequence) AS last
+                FROM file_operations WHERE owner=?1 AND state='applied'
+                GROUP BY root,path ORDER BY last DESC LIMIT (?2 + 1)
+             )
+             SELECT a.record,a.sha256,b.record,b.sha256,visible.first,visible.last,
+                    EXISTS(SELECT 1 FROM paths LIMIT 1 OFFSET ?2)
+             FROM (SELECT first,last FROM paths ORDER BY last DESC LIMIT ?2) visible
+             JOIN file_operations a ON a.sequence=visible.first
+             JOIN file_operations b ON b.sequence=visible.last
+             ORDER BY visible.last DESC",
+        )?;
+        let mut rows = statement.query(params![&owner.key, CANDIDATE_LIMIT])?;
+        let mut partial = false;
+        while let Some(row) = rows.next()? {
+            partial = row.get(6)?;
+            let first: FileOperation =
+                decode(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?)?;
+            let last: FileOperation = decode(&row.get::<_, String>(2)?, &row.get::<_, String>(3)?)?;
+            first.validate()?;
+            last.validate()?;
+            if first.identity.owner != *owner
+                || last.identity.owner != *owner
+                || first.state != "applied"
+                || last.state != "applied"
+                || first.sequence != row.get::<_, i64>(4)?
+                || last.sequence != row.get::<_, i64>(5)?
+                || first.execution_root != last.execution_root
+                || first.relative_path != last.relative_path
+            {
+                return Err("Recovery operation identity is corrupt.".into());
+            }
+            visit(&first, &last);
+        }
+        Ok(partial)
+    }
+
     pub fn begin_mutation(
         &self,
         lease: &RootLease,

@@ -35,11 +35,23 @@ impl SessionStore {
     /// Export the complete ordered transcript, including exact stored payloads and recovery history.
     /// Configuration and private recovery metadata are projected; original payloads are unchanged.
     pub fn export_transcript(&self, id: &str) -> Result<Value> {
+        self.export_transcript_inner(id, false)
+    }
+
+    pub(crate) fn export_scoped_transcript(&self, id: &str) -> Result<Value> {
+        self.export_transcript_inner(id, true)
+    }
+
+    fn export_transcript_inner(&self, id: &str, require_owner: bool) -> Result<Value> {
         validate_id(id)?;
         let tx = self.db.unchecked_transaction()?;
-        let source = load_transcript(&tx, id)?;
-        let conversation = &source.conversation;
+        let conversation = load_conversation(&tx, id)?;
         let mut metadata: Value = serde_json::from_str(&conversation.metadata)?;
+        if require_owner {
+            self.require_transcript_owner(&metadata)?;
+        }
+        let source = load_transcript_records(&tx, conversation)?;
+        let conversation = &source.conversation;
         super::disk_recovery::project_metadata(
             metadata
                 .as_object_mut()
@@ -282,8 +294,56 @@ impl SessionStore {
         self.page(id, None, 60)
     }
 
+    pub(crate) fn require_transcript_owner(&self, metadata: &Value) -> Result<()> {
+        let provenance = self.owner_provenance(metadata, |recorded, requested| {
+            crate::config::verify_recorded_project(recorded)
+                .is_ok_and(|current| current.as_deref() == Some(requested))
+        });
+        let ordinary_in_aio = self.scope["assistant_id"] == "aio"
+            && provenance == Some("database_scope")
+            && (!metadata["workspace_id"].is_null() || !metadata["workspace_path"].is_null());
+        if provenance.is_none() || ordinary_in_aio {
+            return Err("Conversation not found in the requested scope.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preflight_ordinary_transcript(&self, id: &str, revision: i64) -> Result<()> {
+        validate_id(id)?;
+        let tx = self.db.unchecked_transaction()?;
+        self.check_ordinary_transcript_target(&tx, id, revision)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn check_ordinary_transcript_target(
+        &self,
+        db: &Connection,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<()> {
+        if id == "aio-mainline" {
+            return Err("Conversation not found in the requested scope.".into());
+        }
+        let conversation = load_conversation(db, id)?;
+        self.require_transcript_owner(&serde_json::from_str(&conversation.metadata)?)?;
+        if conversation.revision != expected_revision {
+            return Err(
+                "Conversation revision conflict; reload before changing its transcript.".into(),
+            );
+        }
+        ensure_idle(db, id)
+    }
+
     fn transcript_source(&self, id: &str, expected_revision: i64) -> Result<ContextSnapshot> {
         validate_id(id)?;
+        if self.scope["assistant_id"] != "aio" {
+            let tx = self.db.unchecked_transaction()?;
+            self.check_ordinary_transcript_target(&tx, id, expected_revision)?;
+            let snapshot = super::context::load_snapshot(&tx, id)?;
+            tx.commit()?;
+            return Ok(snapshot);
+        }
         ensure_idle(&self.db, id)?;
         let snapshot = self.context_snapshot(id)?;
         if snapshot.source.revision != expected_revision {
@@ -296,14 +356,38 @@ impl SessionStore {
 }
 
 fn load_transcript(db: &Connection, id: &str) -> Result<TranscriptSnapshot> {
-    let conversation = db.query_row("SELECT id,name,created_at,updated_at,metadata,revision,message_count FROM conversations WHERE id=? AND deleted=0",[id],|row|Ok(TranscriptConversation {
-        id:row.get(0)?,name:row.get(1)?,created_at:row.get(2)?,updated_at:row.get(3)?,metadata:row.get(4)?,revision:row.get(5)?,message_count:row.get(6)?,
-    })).optional()?.ok_or("Conversation not found.")?;
+    load_transcript_records(db, load_conversation(db, id)?)
+}
+
+fn load_conversation(db: &Connection, id: &str) -> Result<TranscriptConversation> {
+    db.query_row(
+        "SELECT id,name,created_at,updated_at,metadata,revision,message_count FROM conversations WHERE id=? AND deleted=0",
+        [id],
+        |row| {
+            Ok(TranscriptConversation {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+                metadata: row.get(4)?,
+                revision: row.get(5)?,
+                message_count: row.get(6)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| "Conversation not found.".into())
+}
+
+fn load_transcript_records(
+    db: &Connection,
+    conversation: TranscriptConversation,
+) -> Result<TranscriptSnapshot> {
     let records = db
         .prepare(
             "SELECT sequence,id,payload,digest FROM messages WHERE session_id=? ORDER BY sequence",
         )?
-        .query_map([id], |row| {
+        .query_map([&conversation.id], |row| {
             Ok(ContextRecord {
                 sequence: row.get(0)?,
                 id: row.get(1)?,
@@ -554,7 +638,8 @@ mod tests {
 
     fn fixture(count: i64) -> (tempfile::TempDir, SessionStore, String) {
         let directory = tempfile::tempdir().unwrap();
-        let mut store = SessionStore::open(directory.path(), directory.path()).unwrap();
+        let project = crate::config::canonical_project(directory.path()).unwrap();
+        let mut store = SessionStore::open(directory.path(), &project).unwrap();
         let page = store.create(Some("原文😀"), Map::from_iter([
             ("runtime_config".into(), json!({"api_key":"private", "settings":{"api_proxy":"http://user:private@proxy.invalid:80"},"unknown":42})),
             ("pinned_skills".into(), json!(["writer"])),
@@ -616,6 +701,39 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn ordinary_transcript_rejects_foreign_metadata_before_writing_a_checkpoint() {
+        let (directory, mut store, id) = fixture(4);
+        let foreign = tempfile::tempdir().unwrap();
+        let foreign = crate::config::canonical_project(foreign.path()).unwrap();
+        let before = raw(&store, &id);
+        let expected = revision(&store, &id);
+        for metadata in [
+            crate::config::workspace_metadata(&foreign),
+            json!({"assistant_id":"aio"}),
+            json!({"workspace_path":7}),
+        ] {
+            store
+                .db
+                .execute(
+                    "UPDATE conversations SET metadata=? WHERE id=?",
+                    params![metadata.to_string(), id],
+                )
+                .unwrap();
+            assert!(
+                store
+                    .fork_transcript(&id, expected, Some(2), None, None)
+                    .is_err()
+            );
+            assert!(store.rewind_transcript(&id, expected, 1, true).is_err());
+            assert_eq!(store.selected().unwrap().as_deref(), Some(id.as_str()));
+            assert_eq!(raw(&store, &id), before);
+            assert_eq!(history_count(&store, &id), 0);
+            assert_eq!(revision(&store, &id), expected);
+            assert!(!directory.path().join("context_checkpoints").exists());
+        }
     }
 
     #[test]

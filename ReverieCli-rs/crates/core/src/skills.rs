@@ -45,6 +45,66 @@ const SKIP: &[&str] = &[
     "venv",
 ];
 
+pub(crate) fn pixelcore_allowed(mode: &str) -> bool {
+    matches!(
+        crate::modes::normalize(mode),
+        Ok("reverie" | "aio" | "reverie-gamer")
+    )
+}
+
+// Project native Skill results on request copies only. Other sources can share the same name.
+pub(crate) fn project_skill_history<'a>(
+    mode: &str,
+    messages: impl IntoIterator<Item = &'a mut Value>,
+) -> Result<()> {
+    if !pixelcore_allowed(mode) {
+        for message in messages {
+            project_restricted_skill_result(message)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn project_restricted_skill_result(message: &mut Value) -> Result<()> {
+    use reverie_platform::ToolResult;
+    if message["role"] != "tool"
+        || !matches!(
+            message["name"].as_str(),
+            Some("skill_lookup" | "skill_search" | "skills_help")
+        )
+    {
+        return Ok(());
+    }
+    let Some(mut result) = message["content"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<ToolResult>(s).ok())
+    else {
+        return Ok(());
+    };
+    let restricted = |row: &Value| row["scope"] == "Built-in" && row["key"] == "pixelcore";
+    if restricted(&result.data) {
+        result = ToolResult::fail("The original built-in Skill is unavailable in this context.");
+    } else if let Some(items) = result.data.get_mut("items").and_then(Value::as_array_mut) {
+        let before = items.len();
+        items.retain(|row| !restricted(row));
+        let removed = before - items.len();
+        if removed == 0 {
+            return Ok(());
+        }
+        if let Some(count) = result.data["count"].as_u64() {
+            result.data["count"] = json!(count.saturating_sub(removed as u64));
+        }
+        if let Some(pins) = result.data["pinned"].as_array_mut() {
+            pins.retain(|name| name.as_str().is_none_or(|s| normalize(s) != "pixelcore"));
+        }
+        result.output = serde_json::to_string_pretty(&result.data)?;
+    } else {
+        return Ok(());
+    }
+    message["content"] = json!(serde_json::to_string(&result)?);
+    Ok(())
+}
+
 pub(crate) fn tool_definition() -> Value {
     json!({
         "type":"function",
@@ -355,6 +415,11 @@ impl SkillCatalog {
             && skill.row.key == "reverie-engine"
             && !["gamer", "reverie-gamer"].contains(&mode))
             || !seen_files.insert(identity(&skill.path))
+        {
+            return;
+        }
+        // Reserve the canonical file above even when another root overlaps the installation.
+        if skill.row.scope == "Built-in" && skill.row.key == "pixelcore" && !pixelcore_allowed(mode)
         {
             return;
         }

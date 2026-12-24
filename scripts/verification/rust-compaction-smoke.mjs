@@ -151,7 +151,7 @@ async function stop() {
 }
 
 function raw(id) {
-  const db = new DatabaseSync(dbPath, {readOnly: true});
+  const db = new DatabaseSync(path.toNamespacedPath(dbPath), {readOnly: true});
   try {
     db.exec('BEGIN');
     const conversation = {...db.prepare('SELECT id,name,created_at,updated_at,metadata,revision,message_count FROM conversations WHERE id=?').get(id)};
@@ -194,7 +194,7 @@ async function seeded(name, capacity = 128000, longTail = false) {
     {role: 'tool', tool_call_id: `old-b-${name}`, name: 'search_files', content: longTail ? block.repeat(4000) : 'Observed old search result'},
     {role: 'Reverie', content: 'Both old calls completed.'},
     {role: 'user', content: `Stored user ${name}\r\n全部正文😀\n`, attachment: {path: '原文.png', revision: 7}}];
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(path.toNamespacedPath(dbPath));
   try {
     db.exec('BEGIN IMMEDIATE');
     const insert = db.prepare('INSERT INTO messages VALUES (?,?,?,?,?)');

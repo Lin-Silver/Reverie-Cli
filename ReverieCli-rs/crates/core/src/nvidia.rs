@@ -169,7 +169,8 @@ pub(super) fn source(config: &Value) -> Value {
     let (rows, live) = catalog(cfg);
     let selected = selected(cfg, rows);
     let id = selected.map(|row| text(row, "id")).unwrap_or_default();
-    let models: Vec<_> = rows.iter().map(|row| json!({
+    let models: Vec<_> = rows.iter().map(|row| {
+        let mut model = json!({
         "id":text(row,"id"),"display_name":row["display_name"].as_str().unwrap_or(text(row,"id")),
         "description":text(row,"description"),"transport":"openai-chat",
         "context_length":row["context_length"].as_u64(),"max_output_tokens":row["max_output_tokens"].as_u64(),
@@ -178,7 +179,17 @@ pub(super) fn source(config: &Value) -> Value {
         "tool_calling":row["tool_calling"]!=false,"thinking":row["thinking"]==true,
         "reasoning":reasoning(row, if row["id"]==id { cfg } else { &Value::Null }),
         "deprecated":row["deprecated"]==true
-    })).collect();
+        });
+        let declaration = &row["tool_calling_declaration"];
+        if live
+            && declaration["source"].as_str() == Some("provider_catalog")
+            && let Some(supported) = declaration["supported"].as_bool()
+        {
+            model["tool_calling_declaration"] =
+                json!({"source":"provider_catalog","supported":supported});
+        }
+        model
+    }).collect();
     let key_source = if key(cfg).is_none() {
         "none"
     } else if text(cfg, "api_key").is_empty() {
@@ -343,8 +354,14 @@ pub(super) async fn fetch(cfg: &Value, proxy: &str) -> crate::Result<Option<Valu
     if cfg["enabled"] == false {
         return Ok(None);
     }
-    let models =
-        crate::provider_catalog::fetch("NVIDIA", &base_url(cfg), &token, proxy, &BUILTIN).await?;
+    let models = crate::provider_catalog::fetch_with_tool_declarations(
+        "NVIDIA",
+        &base_url(cfg),
+        &token,
+        proxy,
+        &BUILTIN,
+    )
+    .await?;
     Ok(Some(
         json!({"connection_key":connection_key(cfg),"models":models}),
     ))

@@ -1,5 +1,10 @@
 use super::{EventSink, KernelHost, Result, Run, RunControl, lock};
-use crate::lsp::{self, Authorizations, ServerConfig};
+use crate::{
+    config,
+    lsp::{self, Authorizations, ServerConfig},
+    project_storage,
+    session::SessionStore,
+};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 struct Project {
     root: PathBuf,
     execution_root: PathBuf,
-    data: PathBuf,
+    data: Option<PathBuf>,
     app: PathBuf,
 }
 
@@ -29,29 +34,32 @@ impl KernelHost {
         cancel: CancellationToken,
     ) -> Result<Value> {
         let current = project.clone();
-        let verification_cancel = cancel.clone();
+        let discovery_cancel = cancel.clone();
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
-            if cancel.is_cancelled() {
+            if discovery_cancel.is_cancelled() {
                 return Err("LSP operation cancelled before discovery.".into());
             }
-            let authorization = Authorizations::open_for_execution_with_cancel(
-                &current.data,
+            let authorization = Authorizations::review_for_execution(
+                current.data.as_deref(),
                 &current.root,
                 &current.execution_root,
-                &|| cancel.is_cancelled(),
             )?;
             let mut reviews = Vec::new();
             let mut effective = Vec::new();
             for config in configurations(&current.root)? {
-                reviews.push(authorization.inspect(&config)?);
-                effective.push(authorization.apply(config)?);
+                let (review, config) = authorization.inspect_and_apply(config)?;
+                reviews.push(review);
+                effective.push(config);
             }
             let leases = crate::plugins::PluginStore::new(&current.app)?
-                .leases(&current.root, &|| cancel.is_cancelled())?;
+                .leases(&current.root, &|| discovery_cancel.is_cancelled())?;
             effective.extend(super::extensions::plugin_lsp(&leases)?);
             Ok((reviews, effective))
         })
         .await??;
+        if cancel.is_cancelled() {
+            return Err("LSP operation cancelled after discovery.".into());
+        }
         let root = project.execution_root.clone();
         let original_root = project.root.clone();
         let owner = original_root.clone();
@@ -63,6 +71,8 @@ impl KernelHost {
             event["automatic"] = json!(true);
             sink(event);
         });
+        // A reused language server shares this authorization verifier across
+        // queries. Only the query itself may observe its cancellation token.
         let verify: lsp::Verify = Arc::new(move |effective| {
             if let Some(id) = effective.origin.strip_prefix("plugin/") {
                 let owner = effective
@@ -81,24 +91,16 @@ impl KernelHost {
                 }
                 return Ok(());
             }
-            let authorization = Authorizations::open_for_execution_with_cancel(
-                &project.data,
+            let authorization = Authorizations::review_for_execution(
+                project.data.as_deref(),
                 &project.root,
                 &project.execution_root,
-                &|| verification_cancel.is_cancelled(),
             )?;
             let current = configurations(&project.root)?
                 .into_iter()
                 .find(|config| config.id() == effective.id())
                 .ok_or("Language-server configuration was removed; refresh before use.")?;
-            let current = authorization.apply(current)?;
-            if current.fingerprint()? != effective.fingerprint()? {
-                return Err(
-                    "Language-server configuration or authorization changed; refresh before use."
-                        .into(),
-                );
-            }
-            authorization.verify_effective(effective)
+            authorization.verify_current(current, effective)
         });
         let runtime = self
             .lsp
@@ -121,52 +123,72 @@ impl KernelHost {
         if payload.get("executionRoot").is_some() {
             return Err("LSP scope uses a saved session and task identity, not an executionRoot supplied by the request.".into());
         }
-        let project = {
-            let mut kernel = lock(&self.kernel)?;
-            if let Some(root) = payload["projectRoot"].as_str() {
-                kernel.configure_project(root)?;
-            }
+        let (active_root, active_data, app) = {
+            let kernel = lock(&self.kernel)?;
             if kernel.assistant_mode {
                 return Err("Project LSP management is unavailable in assistant scope.".into());
             }
-            let execution_root = if let Some(run) = payload.get("runId") {
-                let run = run
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("LSP runId must be a nonempty task identity.")?;
-                let session = payload["sessionId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("LSP task scope requires its sessionId.")?;
-                let root = kernel
-                    .session_store()?
-                    .recorded_session_execution_root(session, run)?
-                    .ok_or("LSP task does not belong to this live project session.")?;
-                let canonical = crate::config::canonical_project(&root)?;
-                if canonical != root {
-                    return Err(
-                        "The task execution root changed; review its owner before using LSP."
-                            .into(),
-                    );
-                }
-                canonical
-            } else {
-                if let Some(session) = payload.get("sessionId") {
-                    kernel.session_store()?.page(
-                        session.as_str().ok_or("LSP sessionId must be a string.")?,
-                        None,
-                        1,
-                    )?;
-                }
-                kernel.project_root.clone()
-            };
-            Project {
-                root: kernel.project_root.clone(),
-                execution_root,
-                data: kernel.project_data_dir.clone(),
-                app: kernel.app_root.clone(),
-            }
+            (
+                kernel.project_root.clone(),
+                kernel.project_data_dir.clone(),
+                kernel.app_root.clone(),
+            )
         };
+        let scope = payload.clone();
+        let mut project = tokio::task::spawn_blocking(move || -> Result<Project> {
+            let root = match scope.get("projectRoot") {
+                None | Some(Value::Null) => active_root.clone(),
+                Some(Value::String(root)) if !root.is_empty() => {
+                    config::canonical_project(Path::new(root))?
+                }
+                _ => return Err("Invalid language-service project.".into()),
+            };
+            let data = if root == active_root {
+                Some(active_data)
+            } else {
+                project_storage::find_owned_data(&app.join(".reverie/projects"), &root)?
+            };
+            let session = match scope.get("sessionId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(session)) if !session.is_empty() => Some(session.as_str()),
+                _ => return Err("LSP sessionId must be a nonempty session identity.".into()),
+            };
+            let run = match scope.get("runId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(run)) if !run.is_empty() => Some(run.as_str()),
+                _ => return Err("LSP runId must be a nonempty task identity.".into()),
+            };
+            let execution_root = if let Some(session) = session {
+                let base = data
+                    .as_ref()
+                    .ok_or("LSP session does not belong to this project.")?;
+                let mut store =
+                    SessionStore::open_read_only_scope(base, config::workspace_metadata(&root))?
+                        .ok_or("LSP session does not belong to this project.")?;
+                store.page(session, None, 1)?;
+                if let Some(run) = run {
+                    let recorded = store
+                        .recorded_session_execution_root(session, run)?
+                        .ok_or("LSP task does not belong to this live project session.")?;
+                    config::verify_recorded_project(&recorded)?.ok_or(
+                        "The task execution root changed; review its owner before using LSP.",
+                    )?
+                } else {
+                    root.clone()
+                }
+            } else if run.is_some() {
+                return Err("LSP task scope requires its sessionId.".into());
+            } else {
+                root.clone()
+            };
+            Ok(Project {
+                root,
+                execution_root,
+                data,
+                app,
+            })
+        })
+        .await??;
         let cancel = self.context_cancel.child_token();
         if action != "getLspStatus" {
             let request: reverie_protocol::LspControlRequest =
@@ -185,29 +207,79 @@ impl KernelHost {
             let current = project.clone();
             let action = action.to_owned();
             let cancelled = cancel.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let config = configurations(&current.root)?
-                    .into_iter()
-                    .find(|config| config.id() == server)
-                    .ok_or("Language-server identity is missing or belongs to a plugin.")?;
-                let authorization = Authorizations::open_for_execution_with_cancel(
-                    &current.data,
-                    &current.root,
-                    &current.execution_root,
-                    &|| cancelled.is_cancelled(),
-                )?;
-                if action == "setLspTrust" {
-                    authorization.set_trust(&config, &identity, revision, value, &|| {
-                        cancelled.is_cancelled()
-                    })?;
-                } else {
-                    authorization.set_enabled(&config, &identity, revision, value, &|| {
-                        cancelled.is_cancelled()
-                    })?;
-                }
-                Ok(())
-            })
-            .await??;
+            project.data = Some(
+                tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                    let config = configurations(&current.root)?
+                        .into_iter()
+                        .find(|config| config.id() == server)
+                        .ok_or("Language-server identity is missing or belongs to a plugin.")?;
+                    let authorization = Authorizations::review_for_execution(
+                        current.data.as_deref(),
+                        &current.root,
+                        &current.execution_root,
+                    )?;
+                    // An initialized store already has the exact transaction checks.
+                    // The response below will refresh status and retire the revoked server.
+                    if action == "setLspTrust"
+                        && !value
+                        && let Some(data) = current.data.as_ref()
+                        && authorization.revoke_existing_trust(
+                            &config,
+                            &identity,
+                            revision,
+                            &|| cancelled.is_cancelled(),
+                        )?
+                    {
+                        return Ok(data.clone());
+                    }
+                    let reviewed = authorization.inspect(&config)?;
+                    if reviewed["identity_sha256"] != identity
+                        || reviewed["authorization_revision"] != revision
+                    {
+                        return Err(
+                            "LSP identity or authorization changed; refresh before updating."
+                                .into(),
+                        );
+                    }
+                    if action == "setLspEnabled" && value && reviewed["trusted"] != true {
+                        return Err(
+                            "Trust the current language-server identity before enabling.".into(),
+                        );
+                    }
+                    if value && reviewed["executable"].is_null() {
+                        return Err(
+                            "LSP executable is missing; installation is never implicit.".into()
+                        );
+                    }
+                    if cancelled.is_cancelled() {
+                        return Err("LSP authorization cancelled before updating.".into());
+                    }
+                    let data = match current.data {
+                        Some(data) => data,
+                        None => project_storage::resolve(
+                            &current.app.join(".reverie/projects"),
+                            &current.root,
+                        )?,
+                    };
+                    let authorization = Authorizations::open_for_execution_with_cancel(
+                        &data,
+                        &current.root,
+                        &current.execution_root,
+                        &|| cancelled.is_cancelled(),
+                    )?;
+                    if action == "setLspTrust" {
+                        authorization.set_trust(&config, &identity, revision, value, &|| {
+                            cancelled.is_cancelled()
+                        })?;
+                    } else {
+                        authorization.set_enabled(&config, &identity, revision, value, &|| {
+                            cancelled.is_cancelled()
+                        })?;
+                    }
+                    Ok(data)
+                })
+                .await??,
+            );
         }
         Ok((
             "lsp.status",
@@ -232,7 +304,7 @@ impl KernelHost {
             Project {
                 root: run.root.clone(),
                 execution_root: run.execution_root.clone(),
-                data: run.data.clone(),
+                data: Some(run.data.clone()),
                 app: run.app.clone(),
             },
             sink,

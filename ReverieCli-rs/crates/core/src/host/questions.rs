@@ -157,6 +157,7 @@ impl KernelHost {
                 Waiter {
                     sender,
                     options: choices,
+                    once_only: false,
                 },
             );
             lock(&run.store)?.set_running_state(&run.session, &run.id, "waiting_user")?;

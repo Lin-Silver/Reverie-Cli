@@ -2,6 +2,9 @@ use super::{PanelKind, Tui};
 use reverie_core::Result;
 use reverie_protocol::Reply;
 use serde_json::{Value, json};
+
+mod citation_display;
+mod usage_display;
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -46,6 +49,23 @@ pub(super) fn operation_id(kind: &str) -> Result<String> {
         std::process::id(),
         NEXT_OPERATION.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+fn check_context_stop(id: &str) -> Result<()> {
+    if !id.starts_with("terminal-context-") {
+        return Err(
+            "The active task is not a Context Engine job; /context stop left it running.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn search_payload(words: &[String]) -> Result<Value> {
+    let query = words.join(" ");
+    if query.trim().is_empty() {
+        return Err("Use /context search <query>.".into());
+    }
+    Ok(json!({"query":query,"strategy":"auto"}))
 }
 
 impl Tui {
@@ -135,29 +155,7 @@ impl Tui {
         Ok(())
     }
     pub(super) fn context_usage_label(&self) -> String {
-        if self.context_usage["max_tokens"].as_u64().unwrap_or(0) == 0 {
-            return String::new();
-        }
-        let scope = if self.context_usage["basis"] == "native_next_request_estimate" {
-            "Next request"
-        } else {
-            "Saved context"
-        };
-        let mut label = format!(
-            "{scope} ~{}/{} tokens ({:.0}% local estimate)",
-            self.context_usage["total_tokens"].as_u64().unwrap_or(0),
-            self.context_usage["max_tokens"].as_u64().unwrap_or(0),
-            self.context_usage["percentage"].as_f64().unwrap_or(0.0)
-        );
-        let policy = &self.context_usage["compaction_policy"];
-        if policy["mode"] == "assistant_messages" {
-            label.push_str(&format!(
-                " · 计次模式 {}/{} original assistant messages",
-                policy["original_assistant_messages"].as_u64().unwrap_or(0),
-                policy["threshold"].as_u64().unwrap_or(95)
-            ));
-        }
-        label
+        usage_display::format_context_usage(&self.context_usage)
     }
     pub(super) fn print_compaction_reply(&mut self, reply: &Reply, owner: &RunOwner) -> Result<()> {
         if reply.kind == "error" {
@@ -180,10 +178,15 @@ impl Tui {
         }
         Ok(())
     }
-    pub(super) fn start_context_operation(&mut self, action: &str, payload: Value) -> Result<()> {
-        if self.background.is_some() {
-            return Err("A Context Engine operation is already active; use /context stop.".into());
+    pub(super) fn start_context_operation(
+        &mut self,
+        action: &str,
+        mut payload: Value,
+    ) -> Result<()> {
+        if self.background.is_some() || self.plugin_startup.is_some() {
+            return Err("A background operation is active; wait for it to settle.".into());
         }
+        payload["operationId"] = json!(operation_id("context")?);
         let pending = self.host.begin_context_job(action, &payload)?;
         let host = self.host.clone();
         let sink = self.sink.clone();
@@ -236,24 +239,28 @@ impl Tui {
             if self.compaction_owner.is_some() {
                 self.status = "Stopping context compaction · preserving saved history".into();
             }
-        } else {
-            let state = self.request("getSemanticResources", json!({})).await?;
-            let root = self.host.project_root()?.to_string_lossy().into_owned();
-            if let Some(operation) = state["semantic"]["operations"]
-                .as_array()
-                .and_then(|operations| {
-                    operations.iter().find(|operation| {
-                        operation["action"] == "watchWorkspace" && operation["project_root"] == root
-                    })
+        } else if self.background.is_none() {
+            self.stop_project_watch_cycle().await?;
+        }
+        Ok(())
+    }
+    async fn stop_project_watch_cycle(&mut self) -> Result<()> {
+        let state = self.request("getSemanticResources", json!({})).await?;
+        let root = self.host.project_root()?.to_string_lossy().into_owned();
+        if let Some(operation) = state["semantic"]["operations"]
+            .as_array()
+            .and_then(|operations| {
+                operations.iter().find(|operation| {
+                    operation["action"] == "watchWorkspace" && operation["project_root"] == root
                 })
-                .and_then(|operation| operation["operation_id"].as_str())
-            {
-                self.request(
-                    "stopContextOperation",
-                    json!({"operationId":operation,"projectRoot":root}),
-                )
-                .await?;
-            }
+            })
+            .and_then(|operation| operation["operation_id"].as_str())
+        {
+            self.request(
+                "stopContextOperation",
+                json!({"operationId":operation,"projectRoot":root}),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -270,7 +277,11 @@ impl Tui {
                 )
                 .map_err(Into::into);
         }
-        if let Some(results) = reply.fields.get("results").and_then(Value::as_array) {
+        if reply.kind == "context.results" {
+            for line in citation_display::format_search_results(&reply.fields) {
+                self.screen.print(&line)?;
+            }
+        } else if let Some(results) = reply.fields.get("results").and_then(Value::as_array) {
             self.screen.print(&format!(
                 "Retrieval: {}",
                 reply
@@ -319,7 +330,15 @@ impl Tui {
             Some("compact")=>self.start_compaction(&args[1..].join(" "))?,
             Some("lsp")=>self.lsp_command(&args[1..]).await?,
             Some("memory")=>self.memory_command(&args[1..])?,
-            Some("stop"|"cancel")=>self.stop_context_operation().await?,
+            Some("stop"|"cancel")=>{
+                if self.background.is_some() {
+                    check_context_stop(&self.background_id)?;
+                    if self.background.as_ref().is_some_and(|job| job.is_finished()) {
+                        return Ok(());
+                    }
+                }
+                self.stop_context_operation().await?;
+            }
             Some("watch")=>{
                 let enabled=match args.get(1).map(String::as_str) {Some("on")=>true,Some("off")=>false,_=>return Err("Use /context watch on or /context watch off.".into())};
                 self.request("setSetting",json!({"key":"auto_index","value":enabled})).await?;
@@ -344,7 +363,7 @@ impl Tui {
                 let state=self.request("getSemanticResources",json!({})).await?;
                 self.panel(PanelKind::ContextRemoval,format!("Remove managed resources {digest}?"),vec!["Cancel".into(),"Remove resources after checking task leases".into()],json!({"manifestSha256":digest,"confirmed":true,"expectedRevision":state["semantic"]["revision"]}),false);
             }
-            Some("search")=>self.start_context_operation("queryContext",json!({"query":args[1..].join(" "),"strategy":"auto"}))?,
+            Some("search")=>self.start_context_operation("queryContext",search_payload(&args[1..])?)?,
             _=>return Err("Unknown Context Engine command; use /context help.".into()),
         }
         Ok(())
@@ -354,6 +373,33 @@ impl Tui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_stop_only_accepts_engine_operations() {
+        check_context_stop(&operation_id("context").unwrap()).unwrap();
+        for id in [
+            "",
+            "compact:x",
+            "media:x",
+            "market:x",
+            "plugin:x",
+            "terminal-memory-mutation-x",
+            "terminal-recovery-x",
+            "terminal-connector-x",
+        ] {
+            assert!(check_context_stop(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn context_search_rejects_blank_input_before_queuing() {
+        assert!(search_payload(&[]).is_err());
+        assert!(search_payload(&["  ".into()]).is_err());
+        assert_eq!(
+            search_payload(&["第二章".into(), "灯塔".into()]).unwrap(),
+            json!({"query":"第二章 灯塔","strategy":"auto"})
+        );
+    }
 
     #[test]
     fn management_operation_ids_do_not_require_a_session_and_are_unique() {

@@ -85,9 +85,11 @@ impl Fixture {
                     )
                     .unwrap();
                 }
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
+                let timeout = Some(Duration::from_secs(3));
+                stream.set_read_timeout(timeout).unwrap();
+                // The client may reject Content-Length before draining the body.
+                // A blocked fixture writer must not keep Drop's join alive.
+                stream.set_write_timeout(timeout).unwrap();
                 let mut data = Vec::new();
                 let mut buffer = [0; 4096];
                 loop {
@@ -1125,6 +1127,35 @@ async fn multiple_images_preserve_completed_artifacts_if_later_data_is_invalid()
     assert_eq!(read_call(&id).unwrap().unwrap().artifacts, result.artifacts);
 }
 
+#[test]
+fn fixture_finishes_even_when_the_peer_never_drains_an_oversized_reply() {
+    let fixture = Fixture::new(vec![Response {
+        body: vec![b' '; 32 * 1024 * 1024 + 1],
+        ..response(json!({}))
+    }]);
+    let address = fixture
+        .base
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches("/v1");
+    let mut peer = std::net::TcpStream::connect(address).unwrap();
+    peer.write_all(b"GET /v1/test HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let cleanup = thread::spawn(move || {
+        drop(fixture);
+        done.send(()).unwrap();
+    });
+    let result = finished.recv_timeout(Duration::from_secs(8));
+    // Close even on failure, so the red test can collect its own worker.
+    drop(peer);
+    cleanup.join().unwrap();
+    assert!(
+        result.is_ok(),
+        "fixture blocked while writing to a peer that never reads"
+    );
+}
+
 #[tokio::test]
 async fn oversized_http_response_and_encoded_image_are_rejected_before_writing_artifacts() {
     for reply in [
@@ -1153,3 +1184,6 @@ async fn oversized_http_response_and_encoded_image_are_rejected_before_writing_a
         assert_eq!(fixture.observed().len(), 1);
     }
 }
+
+#[path = "verified_read_tests.rs"]
+mod verified_read_tests;

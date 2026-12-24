@@ -97,6 +97,7 @@ async fn fixture() -> (
                     "resources/list" => {
                         json!({"resources":[{"uri":"ui://fixture/view","mimeType":"text/html;profile=mcp-app"}]})
                     }
+                    "resources/templates/list" => json!({"resourceTemplates":[]}),
                     "resources/read" => {
                         json!({"contents":[{"uri":"ui://fixture/view","mimeType":"text/html;profile=mcp-app","text":"<p>App resource</p>","_meta":{"ui":{"csp":{"connectDomains":["https://unapproved.example"]}},"private":SYNTHETIC_SECRET}}]})
                     }

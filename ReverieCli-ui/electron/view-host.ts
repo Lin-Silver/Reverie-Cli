@@ -147,17 +147,23 @@ export class ViewHost {
    * view the kernel resolved outside the default artifact root can still bind.
    * Returns the realpath'd root that was trusted.
    */
-  async allowRoot(root: string): Promise<string> {
+  async allowRoot(root: string, stillOwnsGeneration?: () => boolean): Promise<string> {
     const resolved = path.resolve(String(root ?? ""));
     const real = await realpath(resolved).catch(() => null);
     if (!real || !(await stat(real).then(info => info.isDirectory(), () => false))) {
       throw new Error(`Trusted view root is not an existing directory: ${root}`);
     }
+    // Do not retain a previously selected root if its owner closed during the filesystem check.
+    if (stillOwnsGeneration && stillOwnsGeneration() !== true) throw new Error("View owner expired before retaining its root.");
     this.#trustedRoots.add(real);
     return real;
   }
 
-  async register(registration: ViewRegistration): Promise<ViewBinding> {
+  async register(
+    registration: ViewRegistration,
+    stillOwnsGeneration?: () => boolean,
+    commitOwnedBinding?: (token: string) => string | undefined,
+  ): Promise<ViewBinding> {
     const { viewId, revision, sessionId } = registration;
     if (!IDENTIFIER.test(String(viewId ?? ""))) throw new Error("View id is not acceptable.");
     if (!IDENTIFIER.test(String(sessionId ?? ""))) throw new Error("View session id is not acceptable.");
@@ -182,12 +188,21 @@ export class ViewHost {
     const total = await this.#bundleBytes(directory);
     if (total > MAX_VIEW_BUNDLE_BYTES) throw new Error(`View bundle exceeds the total size limit (${total} bytes).`);
 
-    this.release(viewId);
+    // The trusted caller may have lost its generation during asynchronous checks.
+    // Fail before the synchronous replacement/insert; never release another binding.
+    if (stillOwnsGeneration && stillOwnsGeneration() !== true) throw new Error("View resolution expired before publication.");
     const token = randomBytes(16).toString("hex");
     const binding: ViewBinding = { token, viewId, revision, sessionId, directory, entry, mimeType, url: `${VIEW_SCHEME}://${token}/${entry}`, policyId: VIEW_POLICY_ID };
+    if (commitOwnedBinding) {
+      // No await between reserving the exact interaction and publishing its token.
+      const previousToken = commitOwnedBinding(token);
+      if (previousToken) this.releaseToken(previousToken);
+    } else this.release(viewId);
     this.#bindings.set(token, binding);
     return binding;
   }
+
+  releaseToken(token: string): boolean { return this.#bindings.delete(token); }
 
   release(viewId: string): number {
     let removed = 0;

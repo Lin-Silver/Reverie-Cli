@@ -39,6 +39,7 @@ impl RecoveryRun {
         root: &Path,
         request: &Value,
     ) -> Result<Self> {
+        sessions.check_saved_prompt(session_id, run_id, request)?;
         if request.get("_native_recovery_invalidated").is_some() {
             return Err(
                 "This recovery continuation was invalidated by a committed restore.".into(),
@@ -61,6 +62,7 @@ impl RecoveryRun {
             if owner != session_id
                 || !["queued", "running"].contains(&state.as_str())
                 || saved["_native_started"] == true
+                || (saved["promptAlreadySaved"] == true) != (request["promptAlreadySaved"] == true)
                 || saved.get("_native_recovery_invalidated").is_some()
                 || saved_root(&execution_root)?.canonicalize()? != root.canonicalize()?
             {
@@ -192,6 +194,7 @@ impl RecoveryRun {
         {
             return Err("Queued recovery state or revision conflict.".into());
         }
+        sessions.check_saved_prompt(session_id, run_id, &saved["request"])?;
         let source = sessions.context_snapshot(session_id)?;
         if source.source != queued.context.source {
             return Err("The queued original context changed before root preparation.".into());
@@ -244,6 +247,13 @@ impl RecoveryRun {
             true,
         )?;
         Ok((prepared, revision))
+    }
+
+    pub(super) fn check_root_identity(&self, expected: &str) -> Result<()> {
+        if self.lease.identity()? != expected {
+            return Err("AiO acceptance review directory identity changed.".into());
+        }
+        Ok(())
     }
 
     pub fn checkpoint_id(&self) -> &str {
@@ -797,41 +807,57 @@ fn journal_failure(
     journal: &RollbackJournal,
     message: &str,
 ) -> Value {
-    let status = match journal.state.as_str() {
-        "conflict" => "conflict",
-        "compensated" => "compensated",
-        _ => "recovery_required",
+    let (restored_files, pending_paths) = if journal.state != "compensated" {
+        store
+            .observe_journal(owner, &journal.id)
+            .map(|observation| {
+                let restored = journal
+                    .plan
+                    .items
+                    .iter()
+                    .zip(observation.items.iter())
+                    .filter(|(_, position)| {
+                        matches!(position.as_str(), "target" | "source_and_target")
+                    })
+                    .map(|(item, _)| item.relative_path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                let pending = journal
+                    .plan
+                    .items
+                    .iter()
+                    .zip(observation.items.iter())
+                    .filter(|(_, position)| {
+                        !matches!(position.as_str(), "target" | "source_and_target")
+                    })
+                    .map(|(item, _)| item.relative_path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                (restored, pending)
+            })
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
     };
+    let status = journal_failure_status(
+        journal.state.as_str(),
+        !restored_files.is_empty(),
+        !pending_paths.is_empty(),
+    );
     let mut result = failure(status, message);
-    if status != "compensated"
-        && let Ok(observation) = store.observe_journal(owner, &journal.id)
-    {
-        result["restored_files"] = json!(
-            journal
-                .plan
-                .items
-                .iter()
-                .zip(observation.items.iter())
-                .filter(|(_, position)| matches!(position.as_str(), "target" | "source_and_target"))
-                .map(|(item, _)| &item.relative_path)
-                .collect::<Vec<_>>()
-        );
-        result["pending_paths"] = json!(
-            journal
-                .plan
-                .items
-                .iter()
-                .zip(observation.items.iter())
-                .filter(|(_, position)| !matches!(
-                    position.as_str(),
-                    "target" | "source_and_target"
-                ))
-                .map(|(item, _)| &item.relative_path)
-                .collect::<Vec<_>>()
-        );
+    if journal.state != "compensated" {
+        result["restored_files"] = json!(restored_files);
+        result["pending_paths"] = json!(pending_paths);
     }
     result["journal_id"] = json!(journal.id);
     result
+}
+
+fn journal_failure_status(state: &str, has_restored: bool, has_pending: bool) -> &'static str {
+    match state {
+        "conflict" => "conflict",
+        "compensated" => "compensated",
+        _ if has_restored && has_pending => "partial",
+        _ => "recovery_required",
+    }
 }
 
 fn failure(status: &str, message: &str) -> Value {

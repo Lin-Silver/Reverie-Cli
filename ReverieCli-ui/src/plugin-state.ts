@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {CorePayload, CoreResponse, PluginInspection, PluginUpdateCheck} from './core-protocol';
 import type {PluginCandidate, PluginSourceKind, PluginSourceRequest} from './generated/core-types';
 import type {PluginRecord, PluginsState, SettingsState} from './types';
@@ -25,25 +25,40 @@ export function usePlugins(active:boolean,projectRoot:string,publish:(plugins:Pl
   const [review,setReview]=useState<PluginReview|null>(null),[loading,setLoading]=useState(false),[inspecting,setInspecting]=useState(false),[error,setError]=useState('');
   const [pending,setPending]=useState<PluginOperation|null>(null),[updates,setUpdates]=useState<PluginUpdateProgress|null>(null);
   const activeOperation=useRef<PluginOperation|null>(null);
+  const inventoryGeneration=useRef(0);
+  const [inventoryStale,setInventoryStale]=useState(false),[inventoryError,setInventoryError]=useState('');
+  const [inspectionFailure,setInspectionFailure]=useState<{root:string;pluginId:string;revision:PluginsState['revision'];attempt:number;message:string}|null>(null);
   const startupStore=useRef<Record<string,PluginStartupState>>({});
   const [startup,setStartup]=useState<Record<string,PluginStartupState>>({});
   const alive=useRef(true),scope=useRef(projectRoot),loadedRoot=useRef(''),latest=useRef(draft),store=useRef(state),publishRef=useRef(publish),operation=useRef(false),generation=useRef(0);
   scope.current=projectRoot;latest.current=draft;publishRef.current=publish;
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;generation.current++;};},[]);
+  // Invalidate an earlier visit even if the intervening project never opens the inventory.
+  useLayoutEffect(()=>{inventoryGeneration.current++;setLoading(false);setInventoryStale(false);setInventoryError('');},[projectRoot]);
   const patch=useCallback((value:Partial<PluginDraft>)=>setDraft(current=>({...current,...value})),[]);
   const accept=useCallback((plugins:PluginsState,root:string,settings?:SettingsState)=>{
-    if(!alive.current||scope.current!==root)return;
-    if(loadedRoot.current===root&&store.current?.revision!==undefined&&plugins.revision!==undefined&&plugins.revision<store.current.revision)return;
+    if(!alive.current||scope.current!==root)return false;
+    if(loadedRoot.current===root&&store.current?.revision!==undefined&&plugins.revision!==undefined&&plugins.revision<store.current.revision)return false;
     loadedRoot.current=root;store.current=plugins;setState(plugins);publishRef.current(plugins,settings,root);
     setDraft(current=>plugins.records.some(record=>record.id===current.pluginId)?current:{...current,pluginId:plugins.records[0]?.id||'',candidateSha256:''});
+    return true;
   },[]);
   const reload=useCallback(async(scan=false):Promise<PluginsState|null>=>{
     const root=scope.current;if(!root)return null;
     if(scan){const operationId=crypto.randomUUID();return (await mutate('refreshPlugins',root,()=>window.reverie.request('refreshPlugins',{projectRoot:root,operation_id:operationId}),operationId))?.plugins||null;}
-    setLoading(true);setError('');
-    try {const response=await window.reverie.request('listPlugins',{projectRoot:root});accept(response.plugins,root);return response.plugins;}
-    catch(failure){if(alive.current&&scope.current===root)setError(message(failure));return null;}
-    finally{if(alive.current&&scope.current===root)setLoading(false);}
+    const attempt=++inventoryGeneration.current;
+    const ownsRead=()=>alive.current&&scope.current===root&&inventoryGeneration.current===attempt;
+    setLoading(true);setError('');setInventoryError('');
+    try {
+      const response=await window.reverie.request('listPlugins',{projectRoot:root});
+      if(!ownsRead())return null;
+      // A regressed receipt cannot confirm the cached status even when the read itself resolved.
+      if(accept(response.plugins,root))setInventoryStale(false);
+      else if(loadedRoot.current===root&&store.current!==null)setInventoryStale(true);
+      return response.plugins;
+    }
+    catch(failure){if(ownsRead()){setInventoryStale(loadedRoot.current===root&&store.current!==null);setInventoryError(message(failure));}return null;}
+    finally{if(ownsRead())setLoading(false);}
   },[accept]);
   useEffect(()=>{setError('');setReview(null);},[projectRoot]);
   useEffect(()=>{if(active&&projectRoot)void reload();},[active,projectRoot,reload]);
@@ -63,9 +78,16 @@ export function usePlugins(active:boolean,projectRoot:string,publish:(plugins:Pl
         if(response.type==='error'){
           startupStore.current[root]={...current,done:true,error:response.error||'Plugin startup check failed.',progress:{...current.progress,status:'failed',checks:current.progress.checks.map(check=>!check.status||check.status==='pending'?{...check,status:'unconfirmed'}:check)}};
         }else if(response.type==='plugins'&&response.operation_id===current.operation.operationId&&response.plugins&&['completed','cancelled','already_checking'].includes(response.status||'')){
+          const snapshot=response.plugins;
+          const fullSnapshot=Array.isArray(snapshot.records)&&snapshot.summary&&typeof snapshot.summary==='object'&&!Array.isArray(snapshot.summary);
+          if(!fullSnapshot||(response.status==='completed'&&(!Number.isSafeInteger(snapshot.revision)||snapshot.revision!<0)))return;
           const checks=new Map(current.progress.checks.map(check=>[check.plugin_id,check]));for(const check of response.checks||[])checks.set(check.plugin_id,check);
           startupStore.current[root]={...current,done:true,progress:{...current.progress,status:response.status!,checks:[...checks.values()].map(check=>response.status==='cancelled'&&(!check.status||check.status==='pending')?{...check,status:'cancelled'}:check)}};
-          accept(response.plugins,root,response.settings);
+          const previous=loadedRoot.current===root?store.current:null;
+          const advances=!previous||(previous.revision!==undefined&&snapshot.revision!==undefined&&snapshot.revision>previous.revision);
+          if(accept(snapshot,root,response.settings)&&response.status==='completed'&&advances){
+            setInventoryStale(false);setInventoryError('');
+          }
         }else return;
       }else return;
       setStartup({...startupStore.current});return;
@@ -83,11 +105,15 @@ export function usePlugins(active:boolean,projectRoot:string,publish:(plugins:Pl
   useEffect(()=>window.reverie?.onEvent?.(consumeEvent),[consumeEvent]);
   useEffect(()=>{for(const event of startupEvents||[])consumeEvent(event);},[consumeEvent,startupEvents]);
   useEffect(()=>{
-    const current=++generation.current,root=projectRoot;
-    if(!active||!root||!draft.pluginId){setInspecting(false);return;}
+    const current=++generation.current,root=projectRoot,pluginId=draft.pluginId,revision=state?.revision;
+    setInspectionFailure(null);
+    if(!active||!root||!pluginId){setInspecting(false);return;}
     setInspecting(true);
-    void window.reverie.request('inspectPlugin',{pluginId:draft.pluginId,projectRoot:root}).then(detail=>{if(alive.current&&current===generation.current)setInspection(detail);})
-      .catch(failure=>{if(alive.current&&current===generation.current)setError(message(failure));})
+    void window.reverie.request('inspectPlugin',{pluginId,projectRoot:root}).then(detail=>{if(alive.current&&current===generation.current)setInspection(detail);})
+      .catch(failure=>{
+        if(alive.current&&current===generation.current&&scope.current===root&&latest.current.pluginId===pluginId)
+          setInspectionFailure({root,pluginId,revision,attempt:current,message:message(failure)});
+      })
       .finally(()=>{if(alive.current&&current===generation.current)setInspecting(false);});
   },[active,projectRoot,draft.pluginId,state?.revision]);
   const mutate=async(action:string,label:string,work:()=>Promise<StateReply>,operationId?:string):Promise<StateReply|undefined>=>{
@@ -174,6 +200,10 @@ export function usePlugins(active:boolean,projectRoot:string,publish:(plugins:Pl
   const current=loadedRoot.current===projectRoot?state:null;
   const selected=current?.records.find(record=>record.id===draft.pluginId)||null;
   const candidate=selected?.candidates?.find(value=>value.sha256===draft.candidateSha256)||selected?.candidates?.find(value=>value.sha256===selected.active_sha256)||selected?.candidates?.[0]||null;
-  return {draft,patch,state:current,selected,candidate,inspection:inspection?.record.id===selected?.id?inspection:null,review,patchReview:(value:Partial<Pick<PluginReview,'acknowledged'|'contentApproved'|'profileApproved'>>)=>setReview(current=>current?{...current,...value}:current),closeReview:()=>setReview(null),loading,inspecting,error:error||(updates?.projectRoot===projectRoot?'':currentStartup?.error||''),pending:visiblePending,updates:visibleUpdates,reload,prepare,update,control,requestReview,confirmReview,cancel};
+  // Only this ordinary detail read owns its error. Inventory and write-operation receipts stay independent.
+  const inspectionError=active&&inspectionFailure?.root===projectRoot&&inspectionFailure.pluginId===selected?.id&&
+    inspectionFailure.revision===current?.revision&&inspectionFailure.attempt===generation.current
+    ?inspectionFailure.message:null;
+  return {draft,patch,state:current,selected,candidate,inspectionError,inspection:inspection?.record.id===selected?.id?inspection:null,review,patchReview:(value:Partial<Pick<PluginReview,'acknowledged'|'contentApproved'|'profileApproved'>>)=>setReview(current=>current?{...current,...value}:current),closeReview:()=>setReview(null),loading,inspecting,inventoryStale,error:error||inventoryError||(updates?.projectRoot===projectRoot?'':currentStartup?.error||''),pending:visiblePending,updates:visibleUpdates,reload,prepare,update,control,requestReview,confirmReview,cancel};
 }
 export type PluginsController=ReturnType<typeof usePlugins>;

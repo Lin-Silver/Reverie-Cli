@@ -8,6 +8,10 @@ export const TOKEN_BUDGET = 12000;
 export const FRAGMENT_LINES = 72;
 export const TOP_K = 10;
 export const QUALITY_TRIALS = 30;
+export const QUALITY_THRESHOLDS = Object.freeze({
+  basic_recall_at_10_macro_minimum: 0.21875,
+  hard_recall_at_10_macro_minimum: 0.15260416666666668,
+});
 export const estimateTokens = text => Math.floor(Array.from(text).length / 4);
 const sha256 = text => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 const stripLegacyTrailingWhitespace = text => text.replace(
@@ -177,6 +181,11 @@ export function evaluateRepeatedSet(labels, responses) {
       overlength_runs: rows.filter(row => !row.actual_fragment_bounds_passed).length, trials: rows };
   });
   const averageFamily = (group, family) => mean(group.filter(row => row.family === family).map(row => row.recall_at_10_mean));
+  const basicRecall = averageFamily(results, 'basic');
+  const hardRecall = averageFamily(results, 'hard');
+  const fragmentBoundsPassed = results.every(result => result.overlength_runs === 0);
+  const thresholdsMet = fragmentBoundsPassed && basicRecall >= QUALITY_THRESHOLDS.basic_recall_at_10_macro_minimum &&
+    hardRecall >= QUALITY_THRESHOLDS.hard_recall_at_10_macro_minimum;
   const domains = Object.fromEntries([...new Set(results.map(row => row.domain))].map(domain => {
     const group = results.filter(row => row.domain === domain);
     return [domain, { queries: group.length,
@@ -188,10 +197,11 @@ export function evaluateRepeatedSet(labels, responses) {
     aggregation: 'mean Recall per question over 30 trials, then equal-weight per-question macro average',
     queries: results.length, observations: responses.length, trials_per_query: QUALITY_TRIALS,
     budget: scores[0].budget, domains,
-    basic_recall_at_10_macro: averageFamily(results, 'basic'), hard_recall_at_10_macro: averageFamily(results, 'hard'),
+    basic_recall_at_10_macro: basicRecall, hard_recall_at_10_macro: hardRecall,
     basic_macro_range: range(scores.map(score => score.basic_recall_at_10_macro).filter(value => value !== null)),
     hard_macro_range: range(scores.map(score => score.hard_recall_at_10_macro).filter(value => value !== null)),
-    actual_fragment_bounds_passed: results.every(result => result.overlength_runs === 0),
+    actual_fragment_bounds_passed: fragmentBoundsPassed,
+    quality_gate: { ...QUALITY_THRESHOLDS, actual_fragment_bounds_passed: fragmentBoundsPassed, thresholds_met: thresholdsMet },
     ndcg_at_10: null, ndcg_status: scores[0].ndcg_status, results };
 }
 

@@ -145,11 +145,11 @@ async fn line(reader: &mut BufReader<tokio::process::ChildStdout>) -> Result<Opt
     }
 }
 
-async fn write_stdin(writer: &Mutex<ChildStdin>, message: &Value) -> Result<()> {
+async fn write_stdin(writer: &Mutex<Option<ChildStdin>>, message: &Value) -> Result<()> {
     write_owned_stdin(writer, message, None).await
 }
 async fn write_owned_stdin(
-    writer: &Mutex<ChildStdin>,
+    writer: &Mutex<Option<ChildStdin>>,
     message: &Value,
     owner: Option<&CancellationToken>,
 ) -> Result<()> {
@@ -168,6 +168,9 @@ async fn write_owned_stdin(
         return Ok(());
     }
     // Once a JSONL frame starts, finish it under the lock rather than corrupting the next frame.
+    let writer = writer
+        .as_mut()
+        .ok_or("MCP child stdin is already closed.")?;
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
@@ -176,7 +179,7 @@ async fn write_owned_stdin(
 struct StdioConnection {
     child: Child,
     tree: ProcessTree,
-    writer: Arc<Mutex<ChildStdin>>,
+    writer: Arc<Mutex<Option<ChildStdin>>>,
     receiver: mpsc::Receiver<Result<Value>>,
     reader: JoinHandle<()>,
     stderr: JoinHandle<()>,
@@ -211,12 +214,12 @@ impl StdioConnection {
             command.env(name, expand_env(value, &config.env));
         }
         let (mut child, tree) = ProcessTree::spawn(&mut command)?;
-        let writer = Arc::new(Mutex::new(
+        let writer = Arc::new(Mutex::new(Some(
             child
                 .stdin
                 .take()
                 .ok_or("MCP child stdin is unavailable.")?,
-        ));
+        )));
         let stdout = child
             .stdout
             .take()
@@ -301,7 +304,9 @@ impl StdioConnection {
     }
     async fn close(&mut self) {
         let _ = tokio::time::timeout(Duration::from_millis(200), async {
-            self.writer.lock().await.shutdown().await
+            // Dropping the pipe sends EOF even when the reader still holds an
+            // Arc to this slot. Shares the frame lock with all RPC writers.
+            drop(self.writer.lock().await.take());
         })
         .await;
         let _ = tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await;
@@ -310,6 +315,14 @@ impl StdioConnection {
         self.reader.abort();
         self.stderr.abort();
     }
+}
+
+fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case("text/event-stream"))
 }
 
 async fn read_http(
@@ -327,11 +340,7 @@ async fn read_http(
         notify,
         ..
     } = context;
-    let streaming = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"));
+    let streaming = is_event_stream(response.headers());
     let mut decoder = Decoder::default();
     let mut body = Vec::new();
     let mut replies = JoinSet::new();
@@ -467,12 +476,7 @@ async fn open_sse(
         response=tokio::time::timeout(Duration::from_secs(15),client.get(base.clone()).headers(headers.clone()).send())=>response.map_err(|_|failed("MCP SSE connection timed out.",Delivery::NotStarted))?.map_err(|error|failed(format!("MCP SSE connection failed: {}",error.without_url()),Delivery::NotStarted))?,
     };
     status(&response, Delivery::NotStarted)?;
-    if !response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
-    {
+    if !is_event_stream(response.headers()) {
         return Err(failed(
             "The MCP legacy SSE endpoint did not return an event stream.",
             Delivery::NotStarted,
@@ -745,12 +749,132 @@ fn rpc_response(message: Value, id: &Value) -> Result<Value> {
             Delivery::Completed,
         ));
     }
-    message.get("result").cloned().ok_or_else(|| {
+    let result = message.get("result").ok_or_else(|| {
         failed(
             "MCP response has neither a result nor an error.",
             Delivery::Unknown,
         )
-    })
+    })?;
+    if !result.is_object() {
+        return Err(failed(
+            "MCP returned a non-object JSON-RPC result.",
+            Delivery::Unknown,
+        ));
+    }
+    Ok(result.clone())
+}
+
+fn valid_uri(value: &Value) -> bool {
+    static URI: std::sync::LazyLock<jsonschema::Validator> = std::sync::LazyLock::new(|| {
+        jsonschema::options()
+            .offline()
+            .should_validate_formats(true)
+            .build(&json!({"type":"string","format":"uri"}))
+            .expect("constant MCP URI schema")
+    });
+    URI.is_valid(value)
+}
+
+fn valid_bytes(value: &Value) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    value
+        .as_str()
+        .is_some_and(|data| STANDARD.decode(data).is_ok())
+}
+
+fn valid_resource_contents(value: &Value) -> bool {
+    valid_uri(&value["uri"])
+        && value.get("_meta").is_none_or(Value::is_object)
+        && value.get("mimeType").is_none_or(Value::is_string)
+        && (value["text"].is_string() || valid_bytes(&value["blob"]))
+}
+
+fn valid_role(value: &Value) -> bool {
+    matches!(value.as_str(), Some("user" | "assistant"))
+}
+
+fn valid_annotations(value: &Value) -> bool {
+    value.is_object()
+        && value.get("audience").is_none_or(|roles| {
+            roles
+                .as_array()
+                .is_some_and(|items| items.iter().all(valid_role))
+        })
+        && value
+            .get("priority")
+            .is_none_or(|p| p.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)))
+        && value.get("lastModified").is_none_or(Value::is_string)
+}
+
+fn valid_icon(value: &Value) -> bool {
+    valid_uri(&value["src"])
+        && value.get("mimeType").is_none_or(Value::is_string)
+        && value
+            .get("theme")
+            .is_none_or(|theme| matches!(theme.as_str(), Some("light" | "dark")))
+        && value.get("sizes").is_none_or(|sizes| {
+            sizes
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        })
+}
+
+fn valid_prompt_content(block: &Value, protocol: &str) -> bool {
+    if block.get("_meta").is_some_and(|v| !v.is_object())
+        || block
+            .get("annotations")
+            .is_some_and(|v| !valid_annotations(v))
+    {
+        return false;
+    }
+    match block["type"].as_str() {
+        Some("text") => block["text"].is_string(),
+        Some("image" | "audio") => block["mimeType"].is_string() && valid_bytes(&block["data"]),
+        Some("resource") => valid_resource_contents(&block["resource"]),
+        Some("resource_link") => {
+            valid_uri(&block["uri"])
+                && block["name"].is_string()
+                && ["title", "description", "mimeType"]
+                    .iter()
+                    .all(|key| block.get(*key).is_none_or(Value::is_string))
+                && block
+                    .get("size")
+                    .is_none_or(|size| size.as_f64().is_some_and(|n| n.fract() == 0.0))
+                && (protocol != "2025-11-25"
+                    || block.get("icons").is_none_or(|icons| {
+                        icons
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(valid_icon))
+                    }))
+        }
+        _ => false,
+    }
+}
+
+// Validate the wire shape before public redaction or private App hydration. Keep extension fields intact.
+fn read_result(method: &str, protocol: &str, result: Value) -> Result<Value> {
+    let valid = match method {
+        "resources/read" => result["contents"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(valid_resource_contents)),
+        "prompts/get" => {
+            result.get("description").is_none_or(Value::is_string)
+                && result["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().all(|item| {
+                        valid_role(&item["role"])
+                            && valid_prompt_content(&item["content"], protocol)
+                    })
+                })
+        }
+        _ => return Ok(result),
+    };
+    if !valid || result.get("_meta").is_some_and(|value| !value.is_object()) {
+        return Err(failed(
+            format!("MCP {method} returned an invalid result structure."),
+            Delivery::Unknown,
+        ));
+    }
+    Ok(result)
 }
 
 impl Connection {
@@ -969,6 +1093,13 @@ impl Connection {
         {
             self.cancel_request(context, id).await;
         }
+        let result = result.and_then(|value| {
+            read_result(
+                message["method"].as_str().unwrap_or_default(),
+                protocol,
+                value,
+            )
+        });
         if result.as_ref().err().is_some_and(|error| {
             error.downcast_ref::<Failure>().is_none_or(|failure| {
                 failure.delivery == Delivery::Unknown || failure.authorization.is_some()
@@ -1050,6 +1181,29 @@ impl Connection {
                 connection.cancel.cancel();
                 connection.reader.abort();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_event_stream;
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+    #[test]
+    fn sse_content_type_matches_the_exact_case_insensitive_media_type() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_event_stream(&headers));
+        for (value, expected) in [
+            ("text/event-stream", true),
+            ("TeXt/EvEnt-StReAm \t; charset=UTF-8", true),
+            ("text/event-streaming; charset=utf-8", false),
+            ("text/event-stream+json", false),
+            ("application/json; note=text/event-stream", false),
+            ("text/plain, text/event-stream", false),
+        ] {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(value));
+            assert_eq!(is_event_stream(&headers), expected, "{value}");
         }
     }
 }

@@ -2,8 +2,8 @@
   "agents/openai.yaml": "8619a54e8c098122a7f3881394f84ca89b684366e848233a29ad18b6ec363935",
   "LICENSE": "5066fc443e5da70a1b1630f6310c699f38d61c1578bb41546ec4da6d7aa9c298",
   "LICENSES/OpenMotion-MIT.txt": "23472398724cc81d04fd10c51bd99b89a13366155eb79b9cbf01c102b07d783b",
-  "NOTICE.md": "ec33fdf67e4da038d555709d89b5fd224b915c48b941fbc970765d14251df317",
-  "PROVENANCE.json": "ba1a58b34db5ada8b6fdf6f7ec082ed01d0c844d376f0a6de4b546a16ab5d49c",
+  "NOTICE.md": "45c8abc6596f88070fd5d941f9ac98173583db85a60e4311d6c8d86e26cd0cf9",
+  "PROVENANCE.json": "3bbcc1f129a58780646464a757eb284086515f16ea75b02fb0616386edbe2794",
   "references/easing-and-springs.md": "6fa6b1d2c30116bc66e6b92de3473464cf3333aed511dbfdb03a52cd5a5cf55d",
   "references/integration.md": "e1d006af6693c21dc7ef9d67f50d518e35e0b7243cfc8ad01339d1326a7e0f91",
   "references/spec-format.md": "6027bb184a91ebdb5eeaa06d7c74a82f170a1120056771fd42064ca2929b3514",
@@ -27,6 +27,6 @@
   "runtime/lib/store.mjs": "19df218bdf484ae6223b2e61dfceb966a61d03ed713cddbb982a04d5287424e7",
   "runtime/lib/tools.mjs": "76ee9ec6b9fd85d7f8a5b5954d489bf76f89a8d05e21ceef1f5ca4d123df8c6f",
   "runtime/templates/index.mjs": "d5ec63bbe92f68d5b74b7befcf9b4f09394129076b564730cb05ed7a7692c2aa",
-  "runtime/vendor/openmotion.mjs": "98c0430b10a9ea1d0b5e50392eae0f27f893adbb7e759b651c11d861eefcfe4b",
+  "runtime/vendor/openmotion.mjs": "323a42d73d1cfecfc929a4f3950e3e65251ff6d84ff3b5f588ba88fee767aa9f",
   "SKILL.md": "0307d7d1267c22804a9e36837c1cd66588bc93fb4f732e9ba6080b0d8845b6e7"
 }

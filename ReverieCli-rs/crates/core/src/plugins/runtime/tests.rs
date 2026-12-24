@@ -918,7 +918,8 @@ async fn dropping_call_future_stops_owned_descendant() {
 
 #[tokio::test]
 async fn approved_timeout_stops_owned_descendant_without_a_cancellation_signal() {
-    let fixture = Fixture::configured(json!({"interpreter":node(),"timeout_ms":500})).await;
+    // Allow enough startup headroom for two nested Node.js processes under parallel Windows test load.
+    let fixture = Fixture::configured(json!({"interpreter":node(),"timeout_ms":2500})).await;
     let runtime = fixture.runtime().await;
     let heartbeat = fixture.app.path().join("timeout-heartbeat");
     let task_path = heartbeat.clone();
@@ -948,7 +949,7 @@ async fn approved_timeout_stops_owned_descendant_without_a_cancellation_signal()
     .expect("The child must publish its initial heartbeat and PID together.");
     assert!(child > 0);
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap()

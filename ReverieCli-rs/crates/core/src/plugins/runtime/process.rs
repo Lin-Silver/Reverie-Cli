@@ -19,6 +19,21 @@ use tokio_util::sync::CancellationToken;
 const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 256 * 1024;
 
+type RuntimeError = Box<dyn std::error::Error + Send + Sync>;
+
+fn directory_error(stage: &'static str, error: RuntimeError) -> RuntimeError {
+    let Some(io_error) = error.downcast_ref::<std::io::Error>() else {
+        return error;
+    };
+    if io_error.kind() != std::io::ErrorKind::NotADirectory {
+        return error;
+    }
+    match io_error.raw_os_error() {
+        Some(code) => format!("Runtime {stage}: invalid directory (OS error {code}).").into(),
+        None => format!("Runtime {stage}: invalid directory.").into(),
+    }
+}
+
 pub(super) struct Launch {
     program: PathBuf,
     program_sha256: String,
@@ -171,7 +186,8 @@ impl Launch {
         if !cwd.is_dir() {
             return Err("Runtime working directory must be inside the approved package.".into());
         }
-        let cwd = crate::config::canonical_project(&cwd)?;
+        let cwd = crate::config::canonical_project(&cwd)
+            .map_err(|error| directory_error("working directory check", error.into()))?;
         if cfg!(windows) && cwd.to_string_lossy().encode_utf16().count() >= 260 {
             return Err("Runtime working directory exceeds the Windows native process path limit; use a shorter application installation path.".into());
         }
@@ -191,7 +207,8 @@ impl Launch {
                 environment.insert(name.clone(), value.into());
             }
         }
-        let data = super::data::ManagedData::prepare(owner, &configuration["legacy_root"], cancel)?;
+        let data = super::data::ManagedData::prepare(owner, &configuration["legacy_root"], cancel)
+            .map_err(|error| directory_error("managed data preparation", error))?;
         let root = crate::config::canonical_project(data.active_root())?
             .to_string_lossy()
             .into_owned();
@@ -276,8 +293,35 @@ pub(super) async fn run(
     if command_units > if cfg!(windows) { 30_000 } else { 65_536 } {
         return Err("Runtime arguments exceed the native command-line size limit.".into());
     }
-    let _data_operation = launch.data.lock(cancel).await?;
+    let _data_operation = launch
+        .data
+        .lock(cancel)
+        .await
+        .map_err(|error| directory_error("managed data lock", error))?;
     let mut command = Command::new(&launch.program);
+    // An RC registration is already a process launch. Do not inherit arbitrary
+    // host credentials or interpreter options in either phase. Explicit manifest
+    // entries and the managed root bindings below still take precedence.
+    command.env_clear();
+    #[cfg(windows)]
+    let platform = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"];
+    #[cfg(not(windows))]
+    let platform = [
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TZ",
+    ];
+    for name in ["PATH", "TEMP", "TMP", "TMPDIR"]
+        .into_iter()
+        .chain(platform)
+    {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
         .args(&launch.prefix)
         .args(arguments)
@@ -286,7 +330,8 @@ pub(super) async fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, mut tree) = ProcessTree::spawn(&mut command)?;
+    let (mut child, mut tree) = ProcessTree::spawn(&mut command)
+        .map_err(|error| directory_error("process launch", error))?;
     let mut stdout = child
         .stdout
         .take()
@@ -342,4 +387,28 @@ pub(super) async fn run(
         stderr: String::from_utf8_lossy(&err).into_owned(),
         success: status.is_some_and(|status| status.success()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::directory_error;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn invalid_directory_diagnostic_names_stage_without_leaking_path() {
+        let error = directory_error(
+            "process launch",
+            Error::new(ErrorKind::NotADirectory, "private-test-path").into(),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Runtime process launch: invalid directory."
+        );
+        let unrelated = Error::from(ErrorKind::PermissionDenied);
+        let expected = unrelated.to_string();
+        assert_eq!(
+            directory_error("process launch", unrelated.into()).to_string(),
+            expected
+        );
+    }
 }

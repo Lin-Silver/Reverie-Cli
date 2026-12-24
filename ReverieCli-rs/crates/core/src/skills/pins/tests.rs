@@ -105,6 +105,39 @@ fn legacy_names_remain_unresolved_until_explicitly_reselected() {
 }
 
 #[test]
+fn desktop_workspace_skill_pin_rejects_changed_or_substituted_copies() {
+    let owner = fixture();
+    let task = fixture();
+    let repo = owner.path().canonicalize().unwrap();
+    let tree = task.path().canonicalize().unwrap();
+    for root in [&repo, &tree] {
+        fs::remove_dir_all(root.join("user")).unwrap();
+    }
+    let original = selected(&catalog(&repo));
+    let verified = |pins: &SkillPins| {
+        let mut run = pins.clone();
+        let execution = catalog(&tree);
+        run.bind_checkout(&catalog(&repo), &repo, &tree);
+        execution.guidance_bound(&run, "QUESTION").is_ok()
+    };
+    assert!(verified(&original));
+    assert!(!verified(
+        &SkillPins::from_saved(&json!(["shared"])).unwrap()
+    ));
+    let file = "workspace/shared/SKILL.md";
+    fs::remove_file(tree.join(file)).unwrap();
+    assert!(!verified(&original));
+    fs::write(tree.join(file), "---\nname: shared\n---\nOTHER_BODY").unwrap();
+    assert!(!verified(&original));
+    fs::copy(repo.join(file), tree.join(file)).unwrap();
+    fs::rename(tree.join("workspace/shared"), tree.join("workspace/other")).unwrap();
+    assert!(!verified(&original));
+    fs::rename(tree.join("workspace/other"), tree.join("workspace/shared")).unwrap();
+    fs::remove_file(repo.join(file)).unwrap();
+    assert!(!verified(&original));
+}
+
+#[test]
 fn ordinary_body_refresh_keeps_identity_but_path_or_scope_change_does_not() {
     let directory = fixture();
     let pins = selected(&catalog(directory.path()));
@@ -148,6 +181,7 @@ fn invalid_saved_shape_and_more_than_four_pins_are_not_silently_truncated() {
         json!(["one", "two", "three", "four", "five"]),
         json!({"pinned_skills":["one"],"pinned_skill_bindings":[]}),
         json!({"pinned_skills":["one"],"pinned_skill_bindings":{"one":{"kind":"unknown"}}}),
+        json!({"pinned_skills":["one"],"pinned_skill_bindings":{"one":{"kind":"checkout","path":"one","hash":"digest","allow_implicit":true}}}),
     ] {
         assert!(SkillPins::from_saved(&value).is_err(), "{value}");
     }

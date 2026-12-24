@@ -1,8 +1,18 @@
 //! Physical coordinates are bound to the DWM frame captured by Windows Graphics Capture.
+mod background;
 mod keyboard;
 mod occupation;
+mod virtual_desktop;
+pub use background::{
+    BackgroundAction, BackgroundFrame, BackgroundTarget, DesktopCreateGate, DesktopInventory,
+    MAX_VIRTUAL_DESKTOPS, check_background_action,
+};
 pub use keyboard::WindowKey;
 pub use occupation::occupy;
+pub use virtual_desktop::{
+    CreatedVirtualDesktop, create_virtual_desktop, is_supported_virtual_desktop_build,
+    is_window_on_current_desktop,
+};
 
 use serde::Serialize;
 use windows_sys::Win32::{
@@ -13,7 +23,7 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetThreadDpiAwarenessContext,
         },
         Input::KeyboardAndMouse::*,
@@ -145,28 +155,53 @@ pub fn observe_foreground(exclude_pids: &[u32]) -> Option<ForegroundObservation>
 pub struct Window {
     handle: usize,
     pid: u32,
+    tid: u32,
     pub frame: Bounds,
     dpi: u32,
     desktop: Bounds,
 }
 
-// Keep the per-monitor context on this synchronous thread only.
+// Keep the per-monitor context on this synchronous thread only. A worker can
+// be reused even if the observation unwinds, so restore on every exit path.
+struct RestoreDpi<'a> {
+    previous: DPI_AWARENESS_CONTEXT,
+    restored: &'a mut bool,
+}
+
+impl Drop for RestoreDpi<'_> {
+    fn drop(&mut self) {
+        // The non-null context came from this same thread immediately before the operation.
+        *self.restored = !unsafe { SetThreadDpiAwarenessContext(self.previous) }.is_null();
+    }
+}
+
 fn physical<T>(operation: impl FnOnce() -> Option<T>) -> Option<T> {
     let previous =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if previous.is_null() {
         return None;
     }
+    let mut restored = false;
+    let guard = RestoreDpi {
+        previous,
+        restored: &mut restored,
+    };
     let result = operation();
-    let restored = unsafe { SetThreadDpiAwarenessContext(previous) };
-    if restored.is_null() {
+    drop(guard);
+    if !restored {
         return None;
     }
     result
 }
 
 fn window_handle(id: &str) -> Option<usize> {
-    id.strip_prefix("w-")?.parse().ok()
+    let digits = id.strip_prefix("w-")?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let handle = digits.parse().ok()?;
+    // A desktop or broadcast pseudo-handle can never identify one observed window.
+    (handle != 0 && handle != HWND_BROADCAST as usize).then_some(handle)
 }
 
 impl Window {
@@ -181,9 +216,11 @@ impl Window {
         let mut frame = RECT::default();
         // Read-only HWND queries; Win32 validates handles and fills the local output buffers.
         unsafe {
-            if handle == 0
-                || pid == 0
-                || GetWindowThreadProcessId(hwnd, &mut actual_pid) == 0
+            if handle == 0 || pid == 0 {
+                return None;
+            }
+            let tid = GetWindowThreadProcessId(hwnd, &mut actual_pid);
+            if tid == 0
                 || actual_pid != pid
                 || IsWindowVisible(hwnd) == 0
                 || IsIconic(hwnd) != 0
@@ -217,9 +254,20 @@ impl Window {
             {
                 return None;
             }
+            // Bounds and scale are separate reads, not an atomic OS snapshot. Do not
+            // publish them if the window ceased to be observable or changed owner.
+            let mut final_pid = 0;
+            if IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || GetWindowThreadProcessId(hwnd, &mut final_pid) != tid
+                || final_pid != pid
+            {
+                return None;
+            }
             Some(Self {
                 handle,
                 pid,
+                tid,
                 frame,
                 dpi,
                 desktop,
@@ -530,6 +578,150 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_equality_requires_the_same_owner_thread_and_geometry() {
+        let stamp = Window {
+            handle: 42,
+            pid: 17,
+            tid: 11,
+            frame: Bounds {
+                x: 4,
+                y: 10,
+                width: 240,
+                height: 160,
+            },
+            dpi: 96,
+            desktop: Bounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        let current = stamp.clone();
+        assert_eq!(stamp, current);
+        let changed = Window {
+            tid: 12,
+            ..current.clone()
+        };
+        assert_ne!(stamp, changed);
+        assert_ne!(
+            stamp,
+            Window {
+                frame: Bounds {
+                    x: 5,
+                    ..current.frame
+                },
+                ..current.clone()
+            }
+        );
+        assert_ne!(
+            stamp,
+            Window {
+                dpi: 144,
+                ..current
+            }
+        );
+    }
+
+    #[test]
+    fn a_live_message_only_fixture_and_its_closed_handle_are_never_observable() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::w;
+
+        struct Fixture(HWND);
+        impl Fixture {
+            fn create() -> Self {
+                // Message-only parent, never shown, no focus or user input.
+                let handle = unsafe {
+                    CreateWindowExW(
+                        0,
+                        w!("STATIC"),
+                        w!("Reverie Window Lifecycle Test"),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+                Self(handle)
+            }
+
+            fn assert_unobservable(&self, pid: u32) {
+                let mut owner = 0;
+                let tid = unsafe { GetWindowThreadProcessId(self.0, &mut owner) };
+                assert_eq!(owner, pid);
+                assert_eq!(tid, unsafe { GetCurrentThreadId() });
+                assert_eq!(unsafe { IsWindowVisible(self.0) }, 0);
+                let id = format!("w-{}", self.0 as usize);
+                assert!(Window::observe(&id, pid).is_none());
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                // The sole HWND is ours; it is destroyed on its owner test thread.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let pid = std::process::id();
+        let fixture = Fixture::create();
+        fixture.assert_unobservable(pid);
+        let closed = fixture.0;
+        let id = format!("w-{}", closed as usize);
+        drop(fixture);
+        assert_eq!(unsafe { IsWindow(closed) }, 0);
+        assert!(Window::observe(&id, pid).is_none());
+        Fixture::create().assert_unobservable(pid);
+    }
+
+    #[test]
+    fn window_identity_rejects_ambiguous_and_non_target_handles() {
+        assert_eq!(window_handle("w-42"), Some(42));
+        for id in ["w-0", "w-+42", "w--1", "w-65535", "42", "w-42 ", "w-"] {
+            assert!(window_handle(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn physical_restores_the_callers_dpi_context_even_on_unwind() {
+        use windows_sys::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_UNAWARE,
+            GetThreadDpiAwarenessContext,
+        };
+
+        // A dedicated, windowless thread keeps even a failing test isolated.
+        std::thread::spawn(|| {
+            let context_is = |context| unsafe {
+                AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context) != 0
+            };
+            assert!(
+                !unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) }.is_null()
+            );
+            assert_eq!(
+                physical(|| Some(context_is(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))),
+                Some(true)
+            );
+            assert!(context_is(DPI_AWARENESS_CONTEXT_UNAWARE));
+            assert_eq!(physical::<()>(|| None), None);
+            assert!(context_is(DPI_AWARENESS_CONTEXT_UNAWARE));
+            let unwound = std::panic::catch_unwind(|| {
+                physical::<()>(|| std::panic::resume_unwind(Box::new(())))
+            });
+            assert!(unwound.is_err());
+            assert!(context_is(DPI_AWARENESS_CONTEXT_UNAWARE));
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn foreground_excludes_only_reverie_processes_and_requested_pids() {
         assert!(excluded_foreground("ReVeRiE-Cli", 123, &[]));

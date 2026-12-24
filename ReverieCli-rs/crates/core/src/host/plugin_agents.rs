@@ -74,15 +74,27 @@ impl CapturedAgents {
         config: &Value,
         leases: &[Arc<PluginLease>],
     ) -> Result<Self> {
-        let mode = config["mode"].as_str().unwrap_or("reverie");
-        let mut result = Self {
-            project: project.canonicalize()?,
-            data: data.canonicalize()?,
+        let project = project.canonicalize()?;
+        let data = data.canonicalize()?;
+        let agents = Self::capture_definitions(app, &project, config, leases)?;
+        Ok(Self {
+            project,
+            data,
             assistant,
-            agents: BTreeMap::new(),
-        };
+            agents,
+        })
+    }
+
+    fn capture_definitions(
+        app: &Path,
+        project: &Path,
+        config: &Value,
+        leases: &[Arc<PluginLease>],
+    ) -> Result<BTreeMap<String, Arc<CapturedAgent>>> {
+        let mode = config["mode"].as_str().unwrap_or("reverie");
+        let mut agents = BTreeMap::new();
         if !subagents::mode_available(mode) {
-            return Ok(result);
+            return Ok(agents);
         }
         let scope = plugin_commands::scope(mode, config, false);
         for definition in components::agent_definitions(leases, mode)? {
@@ -120,16 +132,26 @@ impl CapturedAgents {
                 plan,
                 definition,
                 app: app.canonicalize()?,
-                project: result.project.clone(),
+                project: project.to_path_buf(),
             });
             captured.verify(&|| false)?;
-            if result.agents.insert(id, captured).is_some() {
+            if agents.insert(id, captured).is_some() {
                 return Err(
                     "Plugin agent portable identity conflicts with another definition.".into(),
                 );
             }
         }
-        Ok(result)
+        Ok(agents)
+    }
+
+    pub(super) fn inspection_roster(
+        app: &Path,
+        project: &Path,
+        config: &Value,
+        leases: &[Arc<PluginLease>],
+    ) -> Result<subagents::Roster> {
+        let agents = Self::capture_definitions(app, project, config, leases)?;
+        Self::merge_roster(config, &agents)
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<CapturedAgent>> {
@@ -137,9 +159,16 @@ impl CapturedAgents {
     }
 
     pub fn roster(&self, config: &Value) -> Result<subagents::Roster> {
+        Self::merge_roster(config, &self.agents)
+    }
+
+    fn merge_roster(
+        config: &Value,
+        agents: &BTreeMap<String, Arc<CapturedAgent>>,
+    ) -> Result<subagents::Roster> {
         let mut roster = subagents::Roster::from_config(config)?;
         roster.add_captured_definitions(
-            self.agents
+            agents
                 .values()
                 .map(|agent| agent.definition.clone())
                 .collect(),

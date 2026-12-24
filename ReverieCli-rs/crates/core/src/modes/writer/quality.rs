@@ -40,11 +40,56 @@ pub(super) fn validate_control(card: &Value) -> Result<()> {
     }
 }
 
+// Duplicate paragraphs are identified by equality of complete trimmed
+// lines. A longer line containing the same words is not another duplicate
+// and must not be reported as an exact duplicate location.
+fn duplicate_paragraph_locations(content: &str, paragraph: &str) -> Vec<usize> {
+    content
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| (line.trim() == paragraph).then_some(index + 1))
+        .collect()
+}
+
+// The placeholder matcher uses boundary/anchor rules. A substring search
+// after matching can claim unrelated lines (for example TODO in TODOS).
+// Retain exact start-line evidence for the existing displayed terms only.
+fn matched_placeholder_locations<'a>(
+    content: &str,
+    terms: &[String],
+    matches: impl IntoIterator<Item = (usize, &'a str)>,
+) -> std::collections::BTreeMap<String, Vec<usize>> {
+    let mut locations = terms
+        .iter()
+        .map(|term| (term.clone(), Vec::new()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if locations.is_empty() {
+        return locations;
+    }
+    let mut breaks = content.match_indices('\n').peekable();
+    let mut line = 1;
+    // regex::find_iter supplies ascending, nonoverlapping byte offsets.
+    for (offset, quote) in matches {
+        let Some(rows) = locations.get_mut(quote) else {
+            continue;
+        };
+        while breaks.peek().is_some_and(|(at, _)| *at < offset) {
+            breaks.next();
+            line += 1;
+        }
+        if rows.last().copied() != Some(line) {
+            rows.push(line);
+        }
+    }
+    locations
+}
+
 pub(super) fn report(
     content: &str,
     target: u64,
     minimum: u64,
     chapter_minimum: u64,
+    chapter_maximum: Option<u64>,
     prior: &str,
 ) -> Result<Value> {
     let chars = length(content);
@@ -115,10 +160,8 @@ pub(super) fn report(
     .max(350);
     let required = control_minimum.max(minimum);
     let mut issues = vec![];
-    if (chars as u64) < required {
-        issues.push(format!(
-            "Only {chars} non-whitespace characters; planned-delivery minimum is {required}."
-        ));
+    if let Some(issue) = chapter_length_issue(chars as u64, required, chapter_maximum) {
+        issues.push(issue);
     }
     if ratio > 0.12 {
         issues.push(format!(
@@ -164,14 +207,21 @@ pub(super) fn report(
         if seen.insert(*paragraph)
             && paragraphs.iter().filter(|item| *item == paragraph).count() > 1
         {
-            findings.push(json!({"kind":"duplicate_paragraph","severity":if ratio>0.12{"blocking"}else{"review"},"quote":paragraph,"locations":locations(paragraph),"evidence_type":"deterministic_text_match","impact":"相同段落重复出现。","suggestion":"核对有意回声；保留有效叙事作用并补写新的行动或后果。"}));
+            findings.push(json!({"kind":"duplicate_paragraph","severity":if ratio>0.12{"blocking"}else{"review"},"quote":paragraph,"locations":duplicate_paragraph_locations(content,paragraph),"evidence_type":"deterministic_text_match","impact":"相同段落重复出现。","suggestion":"核对有意回声；保留有效叙事作用并补写新的行动或后果。"}));
             if findings.len() >= 8 {
                 break;
             }
         }
     }
+    let placeholder_locations = matched_placeholder_locations(
+        content,
+        &placeholders[..placeholders.len().min(5)],
+        marker
+            .find_iter(content)
+            .map(|item| (item.start(), item.as_str())),
+    );
     for term in placeholders.iter().take(5) {
-        findings.push(json!({"kind":"placeholder","severity":"blocking","quote":term,"locations":locations(term),"evidence_type":"deterministic_text_match","impact":"原生门禁识别到待写标记。","suggestion":"完成缺失的正文后重新提交。"}));
+        findings.push(json!({"kind":"placeholder","severity":"blocking","quote":term,"locations":placeholder_locations[term],"evidence_type":"deterministic_text_match","impact":"原生门禁识别到待写标记。","suggestion":"完成缺失的正文后重新提交。"}));
     }
     for term in overused.keys() {
         findings.push(json!({"kind":"style_tic","severity":"blocking","quote":term,"locations":locations(term),"evidence_type":"deterministic_text_match","impact":"固定表达超过重复阈值；计数不评判文笔。","suggestion":"核对每处是否增加新的信息或反应。"}));
@@ -179,47 +229,212 @@ pub(super) fn report(
     if !duplicate.is_empty() {
         findings.push(json!({"kind":"cross_chapter_copy","severity":"blocking","quote":duplicate,"locations":[],"evidence_type":"deterministic_non_whitespace_match","impact":"前章有相同的64个非空白字符。","suggestion":"核对是否误复制；从尚未发生的事件继续。"}));
     }
-    Ok(
-        json!({"chars":chars,"han_chars":han,"target_chars":target,"minimum_chars":required,"control_card_minimum_chars":control_minimum,
+    let mut output = json!({"chars":chars,"han_chars":han,"target_chars":target,"minimum_chars":required,"control_card_minimum_chars":control_minimum,
         "delivery_minimum_chars":minimum,"duplicate_paragraphs":duplicates,"duplicate_ratio":(ratio*10000.0).round()/10000.0,"placeholders":placeholders,
         "style_tic_counts":tics,"style_tic_density_per_1000":(density*100.0).round()/100.0,"overused_style_tics":overused,"cross_chapter_duplicate_passage":duplicate,
         "blocking_issues":issues,"passed":issues.is_empty(),"assessment":"deterministic_checks_only",
-        "limitations":"Text matches and length gates do not rate prose, character depth, emotional credibility or commercial appeal.","findings":findings}),
-    )
+        "limitations":"Text matches and length gates do not rate prose, character depth, emotional credibility or commercial appeal.","findings":findings});
+    if let Some(maximum) = chapter_maximum {
+        output["maximum_chars"] = json!(maximum);
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn quality_reports_the_new_inclusive_bounds() {
+        for (count, passed) in [
+            (2999, false),
+            (3000, true),
+            (6000, true),
+            (20000, true),
+            (20001, false),
+        ] {
+            let body = "\u{96e8} ".repeat(count);
+            let result = report(&body, 6000, 3000, 3000, Some(20000), "").unwrap();
+            assert_eq!(result["chars"], count);
+            assert_eq!(result["minimum_chars"], 3000);
+            assert_eq!(result["maximum_chars"], 20000);
+            assert_eq!(result["passed"], passed);
+        }
+        let legacy = report(&"\u{96e8}".repeat(20001), 10000, 5000, 5000, None, "").unwrap();
+        assert_eq!(legacy["passed"], true);
+        assert!(legacy.get("maximum_chars").is_none());
+    }
+
+    #[test]
     fn quality_keeps_the_python_mechanical_gate_contract() {
         let repeated =
             "This paragraph repeats without any new information or changed outcome.\n".repeat(30);
         assert!(
-            report(&repeated, 500, 350, 0, "").unwrap()["blocking_issues"]
+            report(&repeated, 500, 350, 0, None, "").unwrap()["blocking_issues"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|issue| issue.as_str().unwrap().contains("Duplicate"))
         );
         assert!(
-            !report("正文[待补关键场景]", 500, 350, 0, "").unwrap()["placeholders"]
+            !report("正文[待补关键场景]", 500, 350, 0, None, "").unwrap()["placeholders"]
                 .as_array()
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            !report(&"仿佛".repeat(10), 500, 350, 0, "").unwrap()["overused_style_tics"]
+            !report(&"仿佛".repeat(10), 500, 350, 0, None, "").unwrap()["overused_style_tics"]
                 .as_object()
                 .unwrap()
                 .is_empty()
         );
         let prior="A deliberately identical sixty-four-character passage that must fail cross-chapter reuse. ".repeat(10);
         assert!(
-            !report(&prior, 500, 350, 0, &prior).unwrap()["cross_chapter_duplicate_passage"]
+            !report(&prior, 500, 350, 0, None, &prior).unwrap()["cross_chapter_duplicate_passage"]
                 .as_str()
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod duplicate_paragraph_location_tests {
+    use super::duplicate_paragraph_locations;
+
+    #[test]
+    fn duplicate_evidence_excludes_longer_lines_containing_the_same_text() {
+        let repeated = "The lighthouse watched the silent harbor.";
+        let content = format!("{repeated}\nShe wrote: {repeated} Then left.\n  {repeated}\n");
+        assert_eq!(
+            duplicate_paragraph_locations(&content, repeated),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn duplicate_evidence_uses_original_line_numbers_for_mixed_unicode_crlf() {
+        let repeated = "\u{7532}\u{4e59} quietly watches the evening harbor.";
+        let content = format!("\r\n\t{repeated}\r\n{repeated} \u{4e19}\r\n\u{3000}{repeated}\r\n");
+        assert_eq!(
+            duplicate_paragraph_locations(&content, repeated),
+            vec![2, 4]
+        );
+        assert_eq!(
+            duplicate_paragraph_locations(&content, "not there"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn duplicate_evidence_retains_distinct_case_and_internal_whitespace() {
+        let repeated = "The moon  rises above the silent shore.";
+        let content = format!(
+            "{repeated}\nThe moon rises above the silent shore.\nTHE MOON  RISES ABOVE THE SILENT SHORE.\n{repeated}"
+        );
+        assert_eq!(
+            duplicate_paragraph_locations(&content, repeated),
+            vec![1, 4]
+        );
+    }
+}
+
+#[cfg(test)]
+mod duplicate_paragraph_receipt_test {
+    use super::*;
+
+    #[test]
+    fn quality_duplicate_receipt_points_only_to_equal_trimmed_lines() {
+        let repeated = "The lighthouse watched the silent harbor.";
+        let content = format!("{repeated}\nShe wrote: {repeated} Then left.\n  {repeated}\n");
+        let quality = report(&content, 6000, 3000, 3000, Some(20000), "").unwrap();
+        assert_eq!(quality["duplicate_paragraphs"], 1);
+        assert_eq!(quality["duplicate_ratio"], json!(0.3333));
+        assert_eq!(quality["passed"], false);
+        let finding = quality["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["kind"] == "duplicate_paragraph")
+            .unwrap();
+        assert_eq!(finding["quote"], repeated);
+        assert_eq!(finding["locations"], json!([1, 3]));
+        assert_eq!(finding["severity"], "blocking");
+    }
+}
+
+#[cfg(test)]
+mod placeholder_location_tests {
+    use super::matched_placeholder_locations;
+
+    #[test]
+    fn placeholder_lines_use_matched_offsets_not_substring_aliases() {
+        let content = "TODO\nTODOS\nA TODO and TODO\nNo placeholder here";
+        let third = content.find("A TODO").unwrap() + 2;
+        let second_hit = content.find("and TODO").unwrap() + 4;
+        let terms = vec!["TODO".into()];
+        // Synthetic matches equivalent to the existing whole-word marker rule;
+        // no regex is linked into this pure helper test.
+        let locations = matched_placeholder_locations(
+            content,
+            &terms,
+            [(0, "TODO"), (third, "TODO"), (second_hit, "TODO")],
+        );
+        assert_eq!(locations["TODO"], vec![1, 3]);
+    }
+
+    #[test]
+    fn placeholder_lines_preserve_utf8_crlf_and_exact_original_match_text() {
+        let content = "\u{7532}\r\n\u{4e59} TODO\r\n\u{4e19} todo\nTODOX";
+        let upper = content.find(" TODO").unwrap() + 1;
+        let lower = content.find(" todo").unwrap() + 1;
+        let terms = vec!["TODO".into(), "todo".into()];
+        let locations =
+            matched_placeholder_locations(content, &terms, [(upper, "TODO"), (lower, "todo")]);
+        assert_eq!(locations["TODO"], vec![2]);
+        assert_eq!(locations["todo"], vec![3]);
+    }
+
+    #[test]
+    fn omitted_placeholder_terms_do_not_invent_or_duplicate_location_rows() {
+        let content = "TBD\nTODO TODO\nTBD\nTODO";
+        let terms = vec!["TODO".into()];
+        let locations = matched_placeholder_locations(
+            content,
+            &terms,
+            [
+                (0, "TBD"),
+                (4, "TODO"),
+                (9, "TODO"),
+                (14, "TBD"),
+                (18, "TODO"),
+            ],
+        );
+        assert_eq!(locations["TODO"], vec![2, 4]);
+        assert!(!locations.contains_key("TBD"));
+    }
+}
+
+#[cfg(test)]
+mod placeholder_location_receipt_test {
+    use super::*;
+
+    #[test]
+    fn quality_placeholder_receipt_points_only_to_real_regex_matches() {
+        let content = "TODO\nTODOS\nA TODO and TODO\n\u{7532}todo\u{4e59}\ntodo";
+        let quality = report(content, 6000, 3000, 3000, Some(20000), "").unwrap();
+        assert_eq!(quality["placeholders"], json!(["TODO", "todo"]));
+        let findings = quality["findings"].as_array().unwrap();
+        let upper = findings
+            .iter()
+            .find(|f| f["kind"] == "placeholder" && f["quote"] == "TODO")
+            .unwrap();
+        let lower = findings
+            .iter()
+            .find(|f| f["kind"] == "placeholder" && f["quote"] == "todo")
+            .unwrap();
+        assert_eq!(upper["locations"], json!([1, 3]));
+        assert_eq!(lower["locations"], json!([5]));
+        assert_eq!(upper["severity"], "blocking");
+        assert_eq!(quality["passed"], false);
     }
 }

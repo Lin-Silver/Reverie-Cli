@@ -17,6 +17,7 @@ describe("browser host input policy", () => {
     expect(browserActions(undefined)).toEqual(["open","list","observe","navigate","click","type","key","scroll","close"]);
     expect(browserActions(["open","forward","unknown"])).toEqual(["open","forward"]);
     expect(browserActions([])).toEqual([]);
+    expect(browserActions(["open","download_post"])).toEqual(["open","download_post"]);
   });
   it("requires explicit profile and only accepts the finite generated actions", () => {
     for (const action of [
@@ -69,6 +70,18 @@ describe("browser observation policy", () => {
     expect(parsed.elements[0].element).toEqual({ ...element(), frame_id: "real-main-frame", point: undefined });
     expect(Object.keys(parsed.elements[0].element)).not.toContain("point");
     expect(parsed.elements[0].point).toEqual({ x: 60, y: 40 });
+  });
+
+  it("only carries a clean exact-origin POST export URL from a browser observation", () => {
+    const root = "https://fixture.test";
+    const build = (post_download_url: string) => {
+      const original = page();
+      return { ...original, elements: [{ ...original.elements[0], editable:false, post_download_url }] };
+    };
+    expect(observedPage(build(root + "/export"), "main-frame", root).elements[0].element.post_download_url).toBe(root + "/export");
+    for (const url of ["https://outside.test/export", root + "/export?secret=fixture", root + "/export#fragment"]) {
+      expect(() => observedPage(build(url), "main-frame", root)).toThrow();
+    }
   });
 
   it("rejects invisible, out-of-viewport, repeated, oversized and malformed elements", () => {

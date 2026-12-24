@@ -82,3 +82,35 @@ fn invalid_ini_reports_failure_without_publishing_partial_structures() {
         assert!(!result["evidence"].as_array().unwrap().is_empty());
     }
 }
+
+#[test]
+fn ini_closing_brackets_inside_section_names_preserve_frozen_configparser_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let text = "[Alpha]Beta]\nLabel=first\n[Alpha]Gamma]\nLabel=second\n[[Nested]]\nLabel=third\n";
+    fs::write(root.join("brackets.ini"), text).unwrap();
+    let db = dir.path().join("context.sqlite3");
+    let mut engine = ContextEngine::open(&root, &db).unwrap();
+    engine.index(false).unwrap();
+    let file = engine
+        .lookup(&json!({"query_type":"file","query":"brackets.ini"}))
+        .unwrap();
+    assert_eq!(file["structural_parse"]["status"], "ready");
+    for (i, name) in ["Alpha]Beta", "Alpha]Gamma", "[Nested]"]
+        .into_iter()
+        .enumerate()
+    {
+        let symbol = format!("brackets.{name}.label");
+        let result = engine
+            .lookup(&json!({"query_type":"symbol","query":symbol}))
+            .unwrap();
+        assert_eq!(result["symbol"]["qualified_name"], symbol);
+        assert_eq!(result["symbol"]["parent"], format!("brackets.{name}"));
+        assert_eq!(result["evidence"][0]["start_line"], i * 2 + 2);
+        assert_eq!(
+            result["evidence"][0]["content"],
+            format!("Label={}", ["first", "second", "third"][i])
+        );
+    }
+}

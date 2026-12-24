@@ -8,7 +8,7 @@ import { gitOutput } from "./workbench";
 import { atomicJson, readJson } from "./session-workspace";
 
 const exec=promisify(execFile);
-export interface ManagedWorkspace { id:string;name:string;path:string;parentRoot:string;base:string;head:string;state:"active"|"archived";createdAt:string;snapshotRef?:string;archivePath?:string;ignoredFiles?:string[];copiedFiles?:string[] }
+export interface ManagedWorkspace { id:string;name:string;path:string;parentRoot:string;base:string;head:string;state:"active"|"archived";createdAt:string;snapshotRef?:string;archivePath?:string;ignoredFiles?:string[];ignoredVersions?:Record<string,string>;copiedFiles?:string[] }
 export interface ArchivePlan { workspace:ManagedWorkspace;version:string;head:string;changes:string;ignored:string[];files:string[] }
 const hash=(value:string|Buffer)=>createHash("sha256").update(value).digest("hex");
 const manifest=(root:string)=>path.join(root,".reverie","desktop","worktrees.json");
@@ -22,7 +22,7 @@ const recentSnapshots = new Map<string, { head: string; tree: string; commit: st
 export async function workingSnapshot(root:string,ref:string):Promise<string>{
   if(!/^refs\/reverie\/(runs|archives)\/[\w/-]+$/.test(ref))throw new Error("Invalid private snapshot ref.");
   await exclude(root);const directory=path.join(root,".reverie","desktop","snapshots");await mkdir(directory,{recursive:true});const index=path.join(directory,`${randomUUID()}.index`);const env={...process.env,GIT_INDEX_FILE:index,GIT_AUTHOR_NAME:"Reverie local snapshot",GIT_AUTHOR_EMAIL:"snapshot@local.invalid",GIT_COMMITTER_NAME:"Reverie local snapshot",GIT_COMMITTER_EMAIL:"snapshot@local.invalid"};
-  const git=async(args:string[])=>{const result=await exec("git",args,{cwd:root,env,windowsHide:true,maxBuffer:128*1024*1024,timeout:120000});return result.stdout.trim();};
+  const git=async(args:string[])=>{const result=await exec("git",process.platform==="win32"?["-c","core.longpaths=true",...args]:args,{cwd:root,env,windowsHide:true,maxBuffer:128*1024*1024,timeout:120000});return result.stdout.trim();};
   let head="";try{head=await git(["rev-parse","--verify","HEAD"]);}catch{/* unborn repository */}
   try{await git(head?["read-tree","HEAD"]:["read-tree","--empty"]);await git(["add","-A","--","."]);const tree=await git(["write-tree"]);
     // Each run still scans current bytes and retains its own recovery ref. When
@@ -53,19 +53,24 @@ export async function archiveManaged(root:string,id:string,expectedVersion:strin
   const contents:Array<{file:string;version:string}>=[];
   for(const file of plan.files.filter(file=>!plan.ignored.includes(file))){const source=path.resolve(item.path,file);const destination=path.resolve(archivePath,"bytes",file);if(!within(archivePath,destination))throw new Error("Archive file escaped managed storage.");let bytes:Buffer;try{bytes=await readFile(source);}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")continue;throw error;}await mkdir(path.dirname(destination),{recursive:true});await writeFile(destination,bytes);const version=hash(bytes);if(hash(await readFile(destination))!==version)throw new Error(`Archive byte verification failed: ${file}`);contents.push({file,version});}
   await atomicJson(path.join(archivePath,"contents.json"),contents);
-  for(const file of preserveIgnored){const source=path.resolve(item.path,file);const destination=path.resolve(archivePath,"ignored",file);if(!within(archivePath,destination) || !within(item.path,await realpath(source)))throw new Error("Ignored file escaped archive scope.");await mkdir(path.dirname(destination),{recursive:true});await copyFile(source,destination);if(hash(await readFile(source))!==hash(await readFile(destination)))throw new Error(`Archive copy verification failed: ${file}`);}
+  const ignoredVersions:Record<string,string>={};
+  for(const file of preserveIgnored){const source=path.resolve(item.path,file);const destination=path.resolve(archivePath,"ignored",file);if(!within(archivePath,destination) || !within(item.path,await realpath(source)))throw new Error("Ignored file escaped archive scope.");await mkdir(path.dirname(destination),{recursive:true});const version=hash(await readFile(source));await copyFile(source,destination);if(hash(await readFile(destination))!==version)throw new Error(`Archive copy verification failed: ${file}`);ignoredVersions[file]=version;}
   if(await fingerprint(item.path,plan.files)!==plan.version)throw new Error("Files changed during archival. The worktree and snapshot were retained.");
   // The private ref now retains the original commit ancestry and working bytes.
   // Detach only this worktree's HEAD, then make its index match that same tree.
   await gitOutput(item.path,["update-ref","--no-deref","HEAD",snapshot]);await gitOutput(item.path,["read-tree",snapshot]);
   if((await gitOutput(item.path,["status","--porcelain=v1","--untracked-files=all"])).trim())throw new Error("Worktree is still dirty; refusing removal. Recovery snapshot is retained.");
   await gitOutput(root,["worktree","remove","--",item.path]);
-  const archived:ManagedWorkspace={...item,state:"archived",snapshotRef:ref,archivePath,ignoredFiles:preserveIgnored,head:snapshot};await atomicJson(manifest(root),(await listManaged(root)).map(entry=>entry.id===id?archived:entry));return archived;
+  const archived:ManagedWorkspace={...item,state:"archived",snapshotRef:ref,archivePath,ignoredFiles:preserveIgnored,ignoredVersions,head:snapshot};await atomicJson(manifest(root),(await listManaged(root)).map(entry=>entry.id===id?archived:entry));return archived;
 }
-export async function restoreManaged(root:string,id:string):Promise<ManagedWorkspace>{root=await rootPath(root);const item=await ensureManaged(root,id);if(item.state!=="archived" || !item.snapshotRef || !item.archivePath)throw new Error("No archived snapshot is available.");const expected=path.join(root,".reverie","worktree-archives",id);if(path.resolve(item.archivePath).toLowerCase()!==expected.toLowerCase())throw new Error("Archive path is outside managed storage.");const commit=(await gitOutput(root,["rev-parse","--verify",`${item.snapshotRef}^{commit}`])).trim();await gitOutput(root,["worktree","add","--detach",item.path,commit]);
-  const restored:ManagedWorkspace={...item,state:"active",head:commit};await atomicJson(manifest(root),(await listManaged(root)).map(entry=>entry.id===id?restored:entry));
+export async function restoreManaged(root:string,id:string):Promise<ManagedWorkspace>{root=await rootPath(root);const item=await ensureManaged(root,id);if(item.state!=="archived" || !item.snapshotRef || !item.archivePath)throw new Error("No archived snapshot is available.");const expected=path.join(root,".reverie","worktree-archives",id);if(path.resolve(item.archivePath).toLowerCase()!==expected.toLowerCase())throw new Error("Archive path is outside managed storage.");const commit=(await gitOutput(root,["rev-parse","--verify",`${item.snapshotRef}^{commit}`])).trim();
   const contents=await readJson<Array<{file:string;version:string}>>(path.join(expected,"contents.json"),[]);
-  for(const entry of contents){const source=path.resolve(expected,"bytes",entry.file);const target=path.resolve(item.path,entry.file);if(!within(expected,await realpath(source)) || !within(item.path,target))throw new Error("Restored bytes escaped managed storage.");const bytes=await readFile(source);if(hash(bytes)!==entry.version)throw new Error(`Archived file changed: ${entry.file}`);await mkdir(path.dirname(target),{recursive:true});await writeFile(target,bytes);if(hash(await readFile(target))!==entry.version)throw new Error(`Restore byte verification failed: ${entry.file}`);}
-  for(const file of item.ignoredFiles || []){const source=path.resolve(expected,"ignored",file);const target=path.resolve(item.path,file);if(!within(expected,await realpath(source)) || !within(item.path,target))throw new Error("Restored file escaped managed storage.");await mkdir(path.dirname(target),{recursive:true});await copyFile(source,target);if(hash(await readFile(source))!==hash(await readFile(target)))throw new Error(`Restore verification failed: ${file}`);}
+  const files=contents.map(entry=>({...entry,source:path.resolve(expected,"bytes",entry.file)}));
+  for(const file of item.ignoredFiles || []){const source=path.resolve(expected,"ignored",file);if(!within(expected,await realpath(source)))throw new Error("Restored bytes escaped managed storage.");files.push({file,version:item.ignoredVersions?.[file] || hash(await readFile(source)),source});}
+  // Validate all saved bytes before Git creates a destination or changes its registration.
+  for(const entry of files){if(!within(expected,await realpath(entry.source)) || !within(item.path,path.resolve(item.path,entry.file)))throw new Error("Restored bytes escaped managed storage.");if(hash(await readFile(entry.source))!==entry.version)throw new Error(`Archived file changed: ${entry.file}`);}
+  await gitOutput(root,["worktree","add","--detach",item.path,commit]);
+  const restored:ManagedWorkspace={...item,state:"active",head:commit};await atomicJson(manifest(root),(await listManaged(root)).map(entry=>entry.id===id?restored:entry));
+  for(const entry of files){const target=path.resolve(item.path,entry.file);const bytes=await readFile(entry.source);if(hash(bytes)!==entry.version)throw new Error(`Archived file changed: ${entry.file}`);await mkdir(path.dirname(target),{recursive:true});await writeFile(target,bytes);if(hash(await readFile(target))!==entry.version)throw new Error(`Restore byte verification failed: ${entry.file}`);}
   return restored;
 }

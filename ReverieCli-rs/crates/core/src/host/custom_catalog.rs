@@ -65,7 +65,19 @@ impl PendingCustomOperation {
                 let record=custom::find(&selected["custom_providers"],provider)?;
                 let mut fields=json!({"workspace":self.kernel.workspace(&selected)});
                 if self.payload["compact"]==true {
-                    fields["selection"]=json!({"active_source":"custom","provider_id":record["id"],"model":models::active_summary(&selected)});
+                    let picked = record["models"]
+                        .as_array()
+                        .and_then(|items| items.iter().find(|item| item["id"] == record["selected_model_id"]))
+                        .ok_or("Selected custom model is missing from its catalog.")?;
+                    // Compact replies still need the selected record, not just the workspace summary.
+                    // Keep provider credentials, headers and the rest of the catalog out of this reply.
+                    let provider = serde_json::Map::from_iter([
+                        "id", "enabled", "selected_model_id", "selected_model_display_name",
+                        "max_context_tokens", "max_tokens", "supports_vision", "thinking",
+                        "reasoning_effort",
+                    ].into_iter().filter_map(|key| record.get(key).map(|value| (key.to_owned(), value.clone()))));
+                    fields["selection"] = json!({"active_source":"custom","provider_id":record["id"],
+                        "provider":provider,"model":custom::views::model(&record, picked)});
                 } else {
                     fields["models"]=models::sources(&selected);
                     fields["provider"]=custom::views::provider(&selected,&record);

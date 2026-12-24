@@ -18,6 +18,8 @@ use std::{
 mod files;
 #[path = "recovery/journal.rs"]
 mod journal;
+#[path = "recovery/legacy.rs"]
+pub(crate) mod legacy;
 #[path = "recovery/store.rs"]
 mod store;
 

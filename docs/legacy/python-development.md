@@ -131,7 +131,7 @@ Provider cancellation tests use real loopback HTTP sockets, SDK clients and curl
 
 ## Writer And WStyle Verification
 
-WStyle request construction is tested through real loopback HTTP and the existing OpenAI Chat, Responses, Anthropic, requests and curl transports. Do not replace those checks with renderer state or composer snapshots alone. The native tests cover novel overrides, preserved drafts, style segments, revision archives and the new 5000/10000-character default, while explicit short settings keep their previous gates.
+WStyle request construction is tested through real loopback HTTP and the existing OpenAI Chat, Responses, Anthropic, requests and curl transports. Do not replace those checks with renderer state or composer snapshots alone. The native tests cover novel overrides, preserved drafts, style segments, revision archives and the native 3000/6000/20000-character chapter policy, while explicit short settings keep their previous gates.
 
 ```bash
 python -m pytest -q -c ReverieCli-py/pytest.ini ReverieCli-py/tests/test_wstyles.py ReverieCli-py/tests/test_wstyle_requests.py ReverieCli-py/tests/test_wstyle_novel.py ReverieCli-py/tests/test_writer_chapter_lengths.py ReverieCli-py/tests/test_wstyle_model_transport.py

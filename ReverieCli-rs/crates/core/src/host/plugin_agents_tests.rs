@@ -71,6 +71,34 @@ async fn install_agent_source(
 }
 
 #[tokio::test]
+async fn ordinary_subagent_catalog_lists_trusted_plugin_for_unopened_project_without_allocation() {
+    let (project, app, host) = fixture();
+    let other = tempfile::tempdir().unwrap();
+    let storage = app.path().join(".reverie/projects");
+    let project_directories = || {
+        std::fs::read_dir(&storage)
+            .unwrap()
+            .filter(|item| item.as_ref().unwrap().file_type().unwrap().is_dir())
+            .count()
+    };
+    let (_, id) = install_agent(other.path(), app.path()).await;
+    let before = project_directories();
+    let (kind, value) = host
+        .subagent_query("getSubagents", &json!({"projectRoot":other.path()}))
+        .unwrap();
+    assert_eq!(kind, "subagents");
+    assert_eq!(value["subagents"]["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(value["subagents"]["agents"][0]["id"], id);
+    assert_eq!(project_directories(), before);
+    assert_eq!(
+        lock(&host.kernel).unwrap().project_root,
+        crate::config::canonical_project(project.path()).unwrap()
+    );
+    let (_, active) = host.subagent_query("getSubagents", &json!({})).unwrap();
+    assert_eq!(active["subagents"]["agents"], json!([]));
+}
+
+#[tokio::test]
 async fn native_plugin_agent_roster_uses_real_project_lease_and_canonical_host_model() {
     let (project, app, host) = fixture();
     let (_, id) = install_agent(project.path(), app.path()).await;

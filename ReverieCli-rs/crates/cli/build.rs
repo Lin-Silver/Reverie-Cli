@@ -44,6 +44,24 @@ fn copy(
         let mut entries = fs::read_dir(source)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
+            if source == base && entry.file_name() == ".gitattributes" {
+                continue;
+            }
+            if source == base
+                && [
+                    "reverse-skill",
+                    "reverse-skill.zip",
+                    "reverse-skill-archive.json",
+                ]
+                .iter()
+                .any(|name| {
+                    entry
+                        .file_name()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new(name))
+                })
+            {
+                continue;
+            }
             if [".git", "__pycache__", "node_modules", ".venv", "venv"]
                 .iter()
                 .any(|skip| entry.file_name() == std::ffi::OsStr::new(skip))

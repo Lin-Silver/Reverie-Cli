@@ -46,7 +46,7 @@ if (ownsProfile) void app.whenReady().then(async () => {
     for await (const line of records) {
       const event = JSON.parse(line);
       if (event.type === "browser.attach" && !host && event.host?.host_id === id) {
-        host = new BrowserHost({parent:window,host:event.host,resolveSession:(_scope,profile)=>browserSession(profile),
+        host = new BrowserHost({parent:window,host:event.host,postDownload:actions.includes("download_post"),resolveSession:(_scope,profile)=>browserSession(profile),
           onInvalidated:invalidation=>send({type:"invalidate",invalidation}),onChanged:()=>{}});
         host.setVisible(true);
       } else if (host && event.type === "browser.request") {

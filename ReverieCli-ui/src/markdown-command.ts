@@ -14,6 +14,15 @@ export interface MarkdownCommandResult extends MarkdownCommandOwner {
   reused: boolean;
   terminal: TerminalRecord & Pick<MarkdownCommandRequest, "requestId" | "language">;
 }
+export interface MarkdownCommandNotStarted extends MarkdownCommandOwner {
+  requestId: string;
+  status: "not-started";
+  language: MarkdownCommandLanguage;
+  error: string;
+}
+export class MarkdownCommandNotStartedError extends Error {
+  constructor(message: string) { super(message); this.name = "MarkdownCommandNotStartedError"; }
+}
 export interface MarkdownTerminalSelection { owner: MarkdownCommandOwner; terminal: TerminalRecord }
 
 const languages: Record<string, MarkdownCommandLanguage> = {
@@ -24,22 +33,33 @@ const languages: Record<string, MarkdownCommandLanguage> = {
 export const commandLanguage = (label: string): MarkdownCommandLanguage | undefined =>
   Object.hasOwn(languages, label.toLowerCase()) ? languages[label.toLowerCase()] : undefined;
 const projectKey = (value: string) => /^(?:[a-z]:[\\/]|\\\\)/i.test(value)
-  ? value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : value;
+  ? value.replace(/\\/g, "/").replace(/^\/\/\?\/(?=[a-z]:\/)/i, "").replace(/\/+$/, "").toLowerCase() : value;
 export const sameCommandProject = (left: string, right: string) => projectKey(left) === projectKey(right);
 export const sameCommandOwner = (left: MarkdownCommandOwner, right: MarkdownCommandOwner) =>
   sameCommandProject(left.projectRoot, right.projectRoot) && left.sessionId === right.sessionId && left.assistantId === right.assistantId;
 
 export function replyCommandOwner(session: { id: string; metadata: Record<string, unknown> } | null, viewed: MarkdownCommandOwner | null): MarkdownCommandOwner | undefined {
   const root = session?.metadata.workspace_path;
+  const assistantId = session?.metadata.assistant_id;
+  if (assistantId != null && assistantId !== "aio") return;
   if (!session?.id || typeof root !== "string" || !root || !viewed) return;
   const owner: MarkdownCommandOwner = { projectRoot: root, sessionId: session.id,
     ...(session.metadata.assistant_id === "aio" ? { assistantId: "aio" as const } : {}),
   };
-  return sameCommandOwner(owner, viewed) ? owner : undefined;
+  // Keep the selected workspace path for IPC even when native metadata uses a drive prefix.
+  return sameCommandOwner(owner, viewed) ? { ...owner, projectRoot: viewed.projectRoot } : undefined;
 }
 
 export async function submitMarkdownCommand(request: MarkdownCommandRequest): Promise<MarkdownCommandResult> {
-  const result = await window.reverie.workbench("terminal-run-block", { ...request }) as unknown as MarkdownCommandResult;
+  const response = await window.reverie.workbench("terminal-run-block", { ...request }) as unknown;
+  if (response && typeof response === "object" && "status" in response && response.status === "not-started") {
+    const failure = response as MarkdownCommandNotStarted;
+    if (failure.requestId === request.requestId && failure.language === request.language
+      && typeof failure.error === "string" && sameCommandOwner(request, failure)) {
+      throw new MarkdownCommandNotStartedError(failure.error);
+    }
+  }
+  const result = response as MarkdownCommandResult;
   if (!result || result.status !== "submitted" || result.requestId !== request.requestId
     || result.language !== request.language || typeof result.reused !== "boolean"
     || !sameCommandOwner(request, result) || !result.terminal?.id

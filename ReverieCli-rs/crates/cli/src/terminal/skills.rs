@@ -1,6 +1,35 @@
 use super::{Result, Tui};
 use serde_json::json;
 
+fn skill_text_page(
+    body: &str,
+    complete: Option<bool>,
+    offset: Option<u64>,
+    total: Option<u64>,
+) -> String {
+    if body.is_empty() {
+        return match (complete, offset, total) {
+            (Some(true), Some(0), Some(0)) => "The selected text is empty.".into(),
+            (Some(true), Some(offset), Some(total)) if offset == total => {
+                format!("End of text at body-offset {offset}.")
+            }
+            (Some(true), Some(offset), Some(total)) if offset > total => {
+                format!("Body-offset {offset} is beyond the end of the text ({total} characters).")
+            }
+            _ => "No text was returned for this page.".into(),
+        };
+    }
+    body.chars()
+        .map(|ch| {
+            if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+                ch.escape_default().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect::<String>()
+}
+
 impl Tui {
     pub(super) async fn skills_command(&mut self, args: &[String]) -> Result<()> {
         let operation = args.first().map(String::as_str).unwrap_or("list");
@@ -139,16 +168,12 @@ impl Tui {
         let response = self.request("lookupSkill", data).await?;
         let result = &response["data"];
         if let Some(body) = result["body"].as_str() {
-            let visible = body
-                .chars()
-                .map(|ch| {
-                    if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
-                        ch.escape_default().to_string()
-                    } else {
-                        ch.to_string()
-                    }
-                })
-                .collect::<String>();
+            let visible = skill_text_page(
+                body,
+                result["complete"].as_bool(),
+                result["body_offset"].as_u64(),
+                result["total_body_chars"].as_u64(),
+            );
             self.screen.print(&visible)?;
             if result["complete"] == false {
                 self.screen.print(&format!(
@@ -160,5 +185,50 @@ impl Tui {
             self.screen.print(&serde_json::to_string_pretty(result)?)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod skill_text_page_tests {
+    use super::skill_text_page;
+
+    #[test]
+    fn empty_text_at_a_known_end_is_distinct_from_an_offset_beyond_it() {
+        assert_eq!(
+            skill_text_page("", Some(true), Some(3), Some(3)),
+            "End of text at body-offset 3."
+        );
+        assert_eq!(
+            skill_text_page("", Some(true), Some(4), Some(3)),
+            "Body-offset 4 is beyond the end of the text (3 characters)."
+        );
+    }
+
+    #[test]
+    fn genuinely_empty_source_is_distinct_from_unknown_receipt_coverage() {
+        assert_eq!(
+            skill_text_page("", Some(true), Some(0), Some(0)),
+            "The selected text is empty."
+        );
+        for (complete, offset, total) in [
+            (None, None, None),
+            (Some(false), Some(0), Some(9)),
+            (Some(true), Some(1), Some(9)),
+        ] {
+            assert_eq!(
+                skill_text_page("", complete, offset, total),
+                "No text was returned for this page."
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_text_and_existing_control_character_escaping_are_unchanged() {
+        assert_eq!(
+            skill_text_page("甲😀z", Some(true), Some(0), Some(3)),
+            "甲😀z"
+        );
+        assert_eq!(skill_text_page(" \t\r\n", None, None, None), " \t\r\n");
+        assert_eq!(skill_text_page("a\u{1}b", None, None, None), "a\\u{1}b");
     }
 }

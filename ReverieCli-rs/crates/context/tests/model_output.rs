@@ -90,3 +90,219 @@ fn model_structured_memory_and_lsp_metadata_are_data_and_remain_bounded() {
     assert!(result.fragments.is_empty());
     assert!(result.estimated_tokens <= 12000);
 }
+
+#[test]
+fn a_covered_overflow_does_not_hide_the_next_distinct_source() {
+    let repeated = "温差阈值配置🌦️".repeat(75);
+    let whole = evidence(
+        "config/校准.yaml",
+        1,
+        &format!("# 萤灯渡口\nstation:\n  label: {repeated}\n  enabled: true"),
+    );
+    let overlap = evidence("config/校准.yaml", 3, &format!("  label: {repeated}"));
+    let markdown = evidence("manual/渡口.md", 2, "## 归航说明 🌙\n核对原始记录。");
+    let pair = render_model_context(&json!({"evidence":[whole, markdown]}), 12000).unwrap();
+    let room = pair.content[..pair.fragments[1].context_end_byte]
+        .chars()
+        .count()
+        / 4;
+    let details = json!({"evidence":[whole, overlap, markdown]});
+
+    let lower = render_model_context(&details, room - 1).unwrap();
+    assert_eq!(lower.fragments.len(), 1);
+    assert!(lower.truncated);
+    for budget in [room, room + 1] {
+        let result = render_model_context(&details, budget).unwrap();
+        assert_eq!(
+            result
+                .fragments
+                .iter()
+                .map(|fragment| fragment.file_path.as_str())
+                .collect::<Vec<_>>(),
+            ["config/校准.yaml", "manual/渡口.md"],
+        );
+        assert_eq!(result.estimated_tokens, result.content.chars().count() / 4);
+        assert!(result.estimated_tokens <= budget);
+        assert!(result.truncated);
+        for fragment in &result.fragments {
+            assert_eq!(
+                &result.content[fragment.context_start_byte..fragment.context_end_byte],
+                fragment.rendered_text,
+            );
+        }
+    }
+
+    // A non-fitting fragment with different file, revision, digest, source
+    // bytes or line range is not covered and must still stop selection.
+    let mut variants = Vec::new();
+    let mut different = overlap.clone();
+    different["file_path"] = json!("config/其他.yaml");
+    variants.push(different);
+    let mut different = overlap.clone();
+    different["revision"] = json!(8);
+    variants.push(different);
+    let mut different = overlap.clone();
+    different["content_hash"] = json!("b".repeat(64));
+    variants.push(different);
+    let mut different = overlap.clone();
+    different["content"] = json!(format!("  label: {}", "潮汐阈值数据🌙".repeat(75)));
+    variants.push(different);
+    let mut different = overlap.clone();
+    different["start_line"] = json!(5);
+    different["end_line"] = json!(5);
+    variants.push(different);
+    for distinct in variants {
+        let ordered = json!({"evidence":[whole, distinct, markdown]});
+        let result = render_model_context(&ordered, room + 1).unwrap();
+        assert_eq!(result.fragments.len(), 1, "{distinct}");
+        assert_eq!(result.fragments[0].file_path, "config/校准.yaml");
+        assert!(result.truncated);
+    }
+}
+
+// name, already rendered text/range, overflow text/range, admit next source
+fn complete_line_coverage_cases() -> Vec<(&'static str, String, usize, String, usize, bool)> {
+    let long = "Station label caf\u{e9} \u{96e8} ".repeat(12);
+    vec![
+        (
+            "prefix ends mid-line",
+            format!("Heading\n{long}still on this line\nTail"),
+            3,
+            long.clone(),
+            1,
+            false,
+        ),
+        (
+            "claimed blank line contains text",
+            format!("Heading\n{long}\nOccupied\nTail"),
+            4,
+            format!("{long}\n"),
+            2,
+            false,
+        ),
+        (
+            "overlap ends halfway through CRLF",
+            format!("Heading\r\n{long}\r\nTail"),
+            3,
+            format!("{long}\r"),
+            1,
+            false,
+        ),
+        (
+            "whole LF line without terminator",
+            format!("Heading\n{long}\nTail"),
+            3,
+            long.clone(),
+            1,
+            true,
+        ),
+        (
+            "whole LF line with terminator",
+            format!("Heading\n{long}\nTail"),
+            3,
+            format!("{long}\n"),
+            1,
+            true,
+        ),
+        (
+            "whole CRLF line without terminator",
+            format!("Heading\r\n{long}\r\nTail"),
+            3,
+            long.clone(),
+            1,
+            true,
+        ),
+        (
+            "whole CRLF line with terminator",
+            format!("Heading\r\n{long}\r\nTail"),
+            3,
+            format!("{long}\r\n"),
+            1,
+            true,
+        ),
+        (
+            "internal newline bytes differ",
+            format!("Heading\r\n{long}\r\nBody\r\nTail"),
+            4,
+            format!("{long}\nBody"),
+            2,
+            false,
+        ),
+        (
+            "genuinely blank intermediate line",
+            format!("Heading\n{long}\n\nTail"),
+            4,
+            format!("{long}\n"),
+            2,
+            true,
+        ),
+        (
+            "genuinely blank final indexed line",
+            format!("Heading\n{long}\n"),
+            3,
+            format!("{long}\n"),
+            2,
+            true,
+        ),
+        (
+            "unterminated last line",
+            format!("Heading\n{long}"),
+            2,
+            long.clone(),
+            1,
+            true,
+        ),
+        (
+            "standalone carriage return is content at EOF",
+            format!("Heading\n{long}\r"),
+            2,
+            format!("{long}\r"),
+            1,
+            true,
+        ),
+    ]
+}
+
+#[test]
+fn overflow_skips_only_complete_source_lines() {
+    for (name, whole, whole_span, overlap, overlap_span, continues) in
+        complete_line_coverage_cases()
+    {
+        let mut selected = evidence("synthetic.txt", 1, &whole);
+        selected["end_line"] = json!(whole_span);
+        let mut middle = evidence("synthetic.txt", 2, &overlap);
+        middle["end_line"] = json!(overlap_span + 1);
+        let later = evidence("later.txt", 1, "Later");
+
+        let pair = render_model_context(&json!({"evidence":[selected, later]}), 12000).unwrap();
+        let budget = pair.content[..pair.fragments[1].context_end_byte]
+            .chars()
+            .count()
+            / 4;
+        let proof = render_model_context(&json!({"evidence":[selected, middle]}), 12000).unwrap();
+        assert!(
+            proof.content[..proof.fragments[1].context_end_byte]
+                .chars()
+                .count()
+                / 4
+                > budget,
+            "{name}: middle must not fit"
+        );
+        let frame =
+            render_model_context(&json!({"evidence":[selected, middle, later]}), budget).unwrap();
+        let paths: Vec<_> = frame
+            .fragments
+            .iter()
+            .map(|fragment| fragment.file_path.as_str())
+            .collect();
+        let expected: &[&str] = if continues {
+            &["synthetic.txt", "later.txt"]
+        } else {
+            &["synthetic.txt"]
+        };
+        assert_eq!(paths, expected, "{name}");
+        assert!(frame.truncated, "{name}");
+        assert!(frame.estimated_tokens <= budget, "{name}");
+        assert_eq!(frame.fragments[0].rendered_text, whole, "{name}");
+    }
+}

@@ -65,6 +65,28 @@ function providerSource(aggregate: ModelSource, provider: CustomProviderRecord):
   };
 }
 
+/** Install only the requested catalog; a changed target object invalidates a late snapshot. */
+export function applyProviderCatalogRefresh(
+  current: DesktopState,
+  startedWith: ModelSource,
+  refreshed: ModelSourcesState,
+): DesktopState {
+  const index = current.models.sources.indexOf(startedWith);
+  const catalog = refreshed.sources.find(source => source.id === startedWith.id);
+  if (index < 0 || !catalog) return current;
+  const sources = current.models.sources.slice();
+  sources[index] = {
+    ...startedWith,
+    models: catalog.models,
+    catalog_live: catalog.catalog_live,
+    catalog_stale: catalog.catalog_stale,
+    catalog_status: catalog.catalog_status,
+    catalog_fetched_at: catalog.catalog_fetched_at,
+    catalog_error: catalog.catalog_error,
+  };
+  return { ...current, models: { ...current.models, sources } };
+}
+
 /** Apply a core selection using the catalogs already held by the renderer. */
 export function applyModelSelection(
   current: DesktopState | null,
@@ -108,6 +130,18 @@ export function isSelectedModel(source: ModelSource, model: ModelRecord): boolea
   return source.selected_model_id === model.id && (!source.selected_profile_id || source.selected_profile_id === model.profile_id);
 }
 
+/** A catalogue badge is evidence of exactly one known row, not a fallback route. */
+export function isUnambiguousCatalogSelection(source: ModelSource, model: ModelRecord): boolean {
+  if (!source.selected_model_id || !isSelectedModel(source, model)) return false;
+  let found = false;
+  for (const candidate of source.models ?? []) {
+    if (!isSelectedModel(source, candidate)) continue;
+    if (found) return false;
+    found = true;
+  }
+  return found;
+}
+
 export function modelReasoningForPicker(source: ModelSource, model: ModelRecord): ModelRecord['reasoning'] {
   if (isSelectedModel(source, model) && source.selected_reasoning?.options.length) return source.selected_reasoning;
   const values = source.config?.values;
@@ -127,6 +161,7 @@ export function modelReasoningForPicker(source: ModelSource, model: ModelRecord)
  */
 export function expandModelSources(sources: ModelSource[]): ModelSource[] {
   const expanded: ModelSource[] = [];
+  const customEntries = new Set<ModelSource>();
   for (const source of visibleModelSources(sources)) {
     if (source.id !== CUSTOM_SOURCE_ID) {
       expanded.push(source);
@@ -134,10 +169,31 @@ export function expandModelSources(sources: ModelSource[]): ModelSource[] {
     }
     for (const provider of source.custom_providers ?? []) {
       if (!provider?.id) continue;
-      expanded.push(providerSource(source, provider));
+      const entry = providerSource(source, provider);
+      customEntries.add(entry);
+      expanded.push(entry);
     }
   }
-  return expanded;
+  if (!customEntries.size || expanded.length < 2) return expanded;
+  // The picker shows these labels as ordinary text; whitespace runs collapse.
+  const labelKey = (value: unknown) => typeof value === "string" ? value.trim().replace(/[ \t\r\n\f]+/g, " ") : "";
+  const occupied = new Set<string>(), repeated = new Set<string>();
+  for (const entry of expanded) {
+    const label = labelKey(entry.display_name);
+    if (occupied.has(label)) repeated.add(label);
+    occupied.add(label);
+  }
+  if (!repeated.size) return expanded;
+  return expanded.map(entry => {
+    if (!customEntries.has(entry) || !repeated.has(labelKey(entry.display_name))) return entry;
+    // Preserve the literal labels (including built-ins) and qualify only a
+    // colliding provider. Its public ID is a label, never a replacement route.
+    const base = entry.display_name + " (" + entry.custom_provider_id + ")";
+    let label = base;
+    for (let n = 2; occupied.has(labelKey(label)); n++) label = base + " #" + n;
+    occupied.add(labelKey(label));
+    return { ...entry, display_name: label };
+  });
 }
 
 /** Sources the settings panel manages: the aggregate `custom`, never a synthetic one. */

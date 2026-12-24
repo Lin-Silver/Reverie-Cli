@@ -60,7 +60,8 @@ env/
 *.log
 *.tmp
 # Scratch output from local desktop-automation probes.
-/.runtime/
+.runtime/
+/.tmp/
 /.tmp-*/
 /.tmp-*.json
 /result_images/
@@ -70,6 +71,12 @@ env/
 # Reverie local state and secrets
 .reverie/
 .env
+/config.json
+/.npm-cache/
+/.superpowers/
+/$dir/
+/Microsoft/
+/ReverieReverie-Cli/
 /API.md
 /CubismSdkForWeb-5-r.5.zip
 plugins/blender/*.zip

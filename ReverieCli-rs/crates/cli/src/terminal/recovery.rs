@@ -18,6 +18,13 @@ impl Tui {
         let mut payload = json!({"projectRoot":self.host.project_root()?,"sessionId":self.session});
         let inspection = self.request("getRecovery", payload.clone()).await?["recovery"].clone();
         if args[0] == "/checkpoints" && args.len() == 1 {
+            if inspection["legacy"]["recoverable"] == false {
+                self.screen.print("Legacy checkpoints are read-only. Their file history cannot be verified for rollback.")?;
+                if inspection["legacy"]["truncated"] == true {
+                    self.screen
+                        .print("Only part of the legacy history was inspected or returned.")?;
+                }
+            }
             self.screen.print(&display_text(&format!(
                 "Native disk checkpoint inspection\n{}\nOnly tracked create_file/str_replace_editor writes are recoverable. Message rewind and untracked external effects are separate. Lists are bounded; summary counts cover the owner-filtered ledger.",
                 serde_json::to_string_pretty(&inspection)?
@@ -29,6 +36,12 @@ impl Tui {
         };
         if command != "/rollback" {
             return Err("Use /checkpoints or /rollback <inspected-checkpoint-id>.".into());
+        }
+        if inspection["legacy"]["checkpoints"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == *checkpoint))
+        {
+            return Err("Legacy checkpoints are read-only and cannot be rolled back.".into());
         }
         if inspection["available"] != true || inspection["session_id"] != self.session {
             return Err(format!(

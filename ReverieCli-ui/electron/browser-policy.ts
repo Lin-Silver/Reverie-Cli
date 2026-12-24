@@ -3,7 +3,7 @@ import type { ActionKind, BrowserElement, BrowserRequest, Rectangle, Viewport } 
 
 export const BROWSER_PROTOCOL = "reverie.browser.v1";
 const originalActions: ActionKind[] = ["open","list","observe","navigate","click","type","key","scroll","close"];
-const supportedActions: ActionKind[] = [...originalActions,"back","forward","reload","upload","download"];
+const supportedActions: ActionKind[] = [...originalActions,"back","forward","reload","upload","download","download_post"];
 
 export function browserActions(offered: unknown): ActionKind[] {
   if (offered == null) return [...originalActions]; // Earlier v1 kernels omit the action list.
@@ -81,6 +81,15 @@ export function browserRequest(value: unknown): BrowserRequest {
       if (!browserId(action.element_id) || typeof action.path !== "string" || !path.isAbsolute(action.path) || action.path.includes("\0")) throw new Error("Invalid browser transfer.");
       if (action.action === "upload" && (!browserUrl(action.origin) || new URL(action.origin).origin !== action.origin)) throw new Error("Invalid upload origin.");
       break;
+    case "download_post": {
+      fields(action, ["action","target","element_id","path","origin","url"]); target(action.target);
+      if (!browserId(action.element_id) || typeof action.path !== "string" || !path.isAbsolute(action.path)
+        || action.path.includes("\0") || !browserUrl(action.url) || action.url === "about:blank"
+        || action.url.includes("?") || action.url.includes("#")) throw new Error("Invalid POST download.");
+      const destination = new URL(action.url);
+      if (destination.href !== action.url || destination.origin !== action.origin) throw new Error("Invalid POST download origin.");
+      break;
+    }
     case "back": case "forward": case "reload": case "close":
       fields(action, ["action", "target"]); target(action.target); break;
     default: throw new Error("Unsupported browser action.");
@@ -104,7 +113,7 @@ function rectangle(value: unknown, viewport: Viewport): Rectangle {
 export interface ObservedElement { element: BrowserElement; point: { x: number; y: number } }
 export interface ObservedPage { viewport: Viewport; elements: ObservedElement[] }
 
-export function observedPage(value: unknown, frameId: string): ObservedPage {
+export function observedPage(value: unknown, frameId: string, documentUrl?: string): ObservedPage {
   const result = fields(value, ["viewport", "elements"]);
   const viewport = fields(result.viewport, ["width", "height", "device_scale_factor"]);
   if (!browserId(frameId) || !dimension(viewport.width, 65536) || !dimension(viewport.height, 65536)
@@ -113,7 +122,18 @@ export function observedPage(value: unknown, frameId: string): ObservedPage {
   const ids = new Set<string>();
   let bytes = 0;
   const elements = result.elements.map(value => {
-    const item = fields(value, ["element_id", "role", "name", "text", "editable", "bounds", "point"]);
+    const hasPost = Object.prototype.hasOwnProperty.call(object(value), "post_download_url");
+    const hasUpload = Object.prototype.hasOwnProperty.call(object(value), "upload_directory");
+    const item = fields(value, ["element_id", "role", "name", "text", "editable", "bounds", "point", ...(hasPost ? ["post_download_url"] : []), ...(hasUpload ? ["upload_directory"] : [])]);
+    if (hasUpload && (typeof item.upload_directory !== "boolean" || item.editable)) throw new Error("Invalid observed file input.");
+    const post = item.post_download_url;
+    if (hasPost) {
+      if (item.editable || !documentUrl || !browserUrl(documentUrl) || documentUrl === "about:blank"
+        || !browserUrl(post) || post === "about:blank" || post.includes("?") || post.includes("#")) throw new Error("Invalid observed export destination.");
+      const url = new URL(post);
+      if (url.href !== post || url.origin !== new URL(documentUrl).origin) throw new Error("Invalid observed export origin.");
+      bytes += Buffer.byteLength(post);
+    }
     if (!browserId(item.element_id) || ids.has(item.element_id) || !text(item.role, 128) || !text(item.name, 2048) || !text(item.text, 16384)
       || typeof item.editable !== "boolean") throw new Error("Invalid browser element.");
     ids.add(item.element_id);
@@ -124,7 +144,9 @@ export function observedPage(value: unknown, frameId: string): ObservedPage {
     if (typeof point.x !== "number" || !Number.isFinite(point.x) || point.x < bounds.x || point.x >= bounds.x + bounds.width
       || typeof point.y !== "number" || !Number.isFinite(point.y) || point.y < bounds.y || point.y >= bounds.y + bounds.height) throw new Error("Invalid browser hit point.");
     return {
-      element: { element_id: item.element_id, frame_id: frameId, role: item.role, name: item.name, text: item.text, editable: item.editable, bounds },
+      element: { element_id: item.element_id, frame_id: frameId, role: item.role, name: item.name, text: item.text, editable: item.editable, bounds,
+        ...(documentUrl && browserUrl(documentUrl) && documentUrl !== "about:blank" ? {origin: new URL(documentUrl).origin} : {}),
+        ...(hasUpload ? {upload_directory: item.upload_directory as boolean} : {}), ...(hasPost ? {post_download_url: post as string} : {}) },
       point: { x: point.x, y: point.y },
     };
   });

@@ -1,3 +1,5 @@
+import { transcriptDisplayFlag } from "./transcript-display-preference";
+import { normalizeDisplayNamePreference } from "./display-name-preference";
 import { normalizeViewDisplayPreferences, type ViewDisplayPreference } from "./view-display-preferences";
 import { normalizeThemePreference, type ThemePreference } from "./appearance";
 import { DEFAULT_PINNED_PAGES, NAVIGATION_PAGES, normalizePageOrder, normalizePinnedPages, type NavigationPage } from "./navigation-preferences";
@@ -123,8 +125,15 @@ function enumValue<T extends string>(value: unknown, values: readonly T[], fallb
   return values.includes(value as T) ? value as T : fallback;
 }
 
+// Missing or malformed legacy preference values are not explicit zero.
+// Retain numeric strings from older configurations, but not JS coercions.
+function numericPreference(value: unknown): number {
+  if (typeof value === "number") return value;
+  return typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+}
+
 function clamp(value: unknown, minimum: number, maximum: number, fallback: number): number {
-  const number = Number(value);
+  const number = numericPreference(value);
   return Number.isFinite(number) ? Math.min(maximum, Math.max(minimum, number)) : fallback;
 }
 
@@ -155,7 +164,7 @@ export function normalizeUiPreferences(value: unknown): StoredUiPreferences {
     uiVariant: normalizeUiVariant(source.uiVariant),
     liquidGlassAppearance: normalizeGlassAppearance(source.liquidGlassAppearance),
     language: enumValue(source.language, ["zh-CN", "en-US"] as const, DEFAULT_UI_PREFERENCES.language),
-    userDisplayName: String(source.userDisplayName ?? "").trim().slice(0, 32),
+    userDisplayName: normalizeDisplayNamePreference(source.userDisplayName),
     userAvatarUrl: typeof source.userAvatarUrl === "string" && source.userAvatarUrl.length <= 512 * 1024 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(source.userAvatarUrl) ? source.userAvatarUrl : "",
     startupMode: enumValue(source.startupMode, ["gui", "tui"] as const, DEFAULT_UI_PREFERENCES.startupMode),
     accent: enumValue(source.accent, ["violet", "blue", "teal", "rose", "amber"] as const, DEFAULT_UI_PREFERENCES.accent),
@@ -170,12 +179,12 @@ export function normalizeUiPreferences(value: unknown): StoredUiPreferences {
     backgroundOpacity: clamp(source.backgroundOpacity, 0, 1, DEFAULT_UI_PREFERENCES.backgroundOpacity),
     backgroundBlur: clamp(source.backgroundBlur, 0, 24, DEFAULT_UI_PREFERENCES.backgroundBlur),
     backgroundDim: clamp(source.backgroundDim, 0, 0.8, DEFAULT_UI_PREFERENCES.backgroundDim),
-    showReasoning: source.showReasoning === undefined ? DEFAULT_UI_PREFERENCES.showReasoning : Boolean(source.showReasoning),
-    expandReasoning: source.expandReasoning === undefined ? DEFAULT_UI_PREFERENCES.expandReasoning : Boolean(source.expandReasoning),
-    showToolCalls: source.showToolCalls === undefined ? DEFAULT_UI_PREFERENCES.showToolCalls : Boolean(source.showToolCalls),
-    showToolResults: source.showToolResults === undefined ? DEFAULT_UI_PREFERENCES.showToolResults : Boolean(source.showToolResults),
-    expandToolResults: source.expandToolResults === undefined ? DEFAULT_UI_PREFERENCES.expandToolResults : Boolean(source.expandToolResults),
-    showLiveActivity: source.showLiveActivity === undefined ? DEFAULT_UI_PREFERENCES.showLiveActivity : Boolean(source.showLiveActivity),
+    showReasoning: transcriptDisplayFlag(source.showReasoning, DEFAULT_UI_PREFERENCES.showReasoning),
+    expandReasoning: transcriptDisplayFlag(source.expandReasoning, DEFAULT_UI_PREFERENCES.expandReasoning),
+    showToolCalls: transcriptDisplayFlag(source.showToolCalls, DEFAULT_UI_PREFERENCES.showToolCalls),
+    showToolResults: transcriptDisplayFlag(source.showToolResults, DEFAULT_UI_PREFERENCES.showToolResults),
+    expandToolResults: transcriptDisplayFlag(source.expandToolResults, DEFAULT_UI_PREFERENCES.expandToolResults),
+    showLiveActivity: transcriptDisplayFlag(source.showLiveActivity, DEFAULT_UI_PREFERENCES.showLiveActivity),
     rtpProviderDetails: source.rtpProviderDetails === undefined ? DEFAULT_UI_PREFERENCES.rtpProviderDetails : Boolean(source.rtpProviderDetails),
     inspectorOpen: source.inspectorOpen === undefined ? DEFAULT_UI_PREFERENCES.inspectorOpen : Boolean(source.inspectorOpen),
     sidebarWidth: paneWidth(source.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, DEFAULT_UI_PREFERENCES.sidebarWidth),

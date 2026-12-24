@@ -123,6 +123,7 @@ async fn approval_decisions_bind_explicit_assistant_and_preserve_id_only_resolut
                 .unwrap()
                 .unwrap();
             approval.present(&pending.control, &|_| {}).unwrap();
+            let no_repeat = |_: Value| panic!("Duplicate approval");
             let before = lock(&pending.run.store)
                 .unwrap()
                 .list_runs(&pending.run.session, 60)
@@ -144,7 +145,7 @@ async fn approval_decisions_bind_explicit_assistant_and_preserve_id_only_resolut
                 );
                 assert!(
                     approval
-                        .answer(&pending.run, &pending.control, false)
+                        .answer(&pending.run, &pending.control, false, &no_repeat)
                         .await
                         .unwrap()
                         .is_none()
@@ -170,7 +171,7 @@ async fn approval_decisions_bind_explicit_assistant_and_preserve_id_only_resolut
                 "An approval is consumed only once"
             );
             let decision = approval
-                .answer(&pending.run, &pending.control, false)
+                .answer(&pending.run, &pending.control, false, &no_repeat)
                 .await
                 .unwrap()
                 .unwrap();

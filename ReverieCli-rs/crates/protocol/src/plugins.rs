@@ -110,6 +110,10 @@ pub struct PluginCandidate {
 pub struct PluginRecord {
     pub id: String,
     pub name: String,
+    // An optional, package-declared description; it is not approval or provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
     pub family: String,
     pub version: String,
     pub status: String,

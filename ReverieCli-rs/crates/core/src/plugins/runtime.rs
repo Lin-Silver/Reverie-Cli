@@ -131,6 +131,36 @@ impl PluginRuntime {
         self.secrets.value(&json!({"plugin_id":self.owner.id,"plugin_name":self.owner.metadata().name,"plugin_sha256":self.owner.sha256(),"protocol_version":"1.0","protocol_status":"supported","display_name":self.handshake.display_name,"version":self.handshake.version,"runtime_family":self.handshake.family,"description":self.handshake.description,"system_prompt":self.handshake.system_prompt,"tool_call_hint":self.handshake.tool_call_hint,"include_modes":self.handshake.modes.include,"exclude_modes":self.handshake.modes.exclude,"command_count":self.handshake.commands.len(),"skill_count":self.handshake.skills.len(),"mcp_count":self.handshake.servers.len()}))
     }
 
+    /// Identify a possible owner from installed metadata only. Never start processes
+    /// to enumerate candidates or dispatch by an unqualified command name.
+    pub(crate) fn names_tool(owner: &PluginLease, tool: &str) -> bool {
+        let prefix = format!("rc_{}_", protocol::identifier(&owner.metadata().name));
+        tool.strip_prefix(&prefix)
+            .is_some_and(|suffix| !suffix.is_empty())
+    }
+
+    /// The public bridge only accepts exposed tool names, unlike the private RC
+    /// executor which may also be used for an explicitly approved hidden command.
+    pub(crate) fn exposed_tool(&self, tool: &str, arguments: &Value, mode: &str) -> Result<&str> {
+        let mode = crate::modes::normalize(mode)?;
+        let prefix = format!("rc_{}_", self.handshake.plugin_id);
+        let command = self
+            .handshake
+            .commands
+            .iter()
+            .find(|command| {
+                command.expose
+                    && self.visible(mode)
+                    && command.modes.allows(mode)
+                    && tool.strip_prefix(&prefix) == Some(command.name.as_str())
+            })
+            .ok_or("Not an exposed runtime plugin tool in the active mode.")?;
+        if !arguments.is_object() || !command.validator.is_valid(arguments) {
+            return Err("Runtime command arguments do not match its approved schema.".into());
+        }
+        Ok(&command.name)
+    }
+
     /// Cached metadata only. Listing never executes a runtime process.
     pub fn tool_definitions(
         &self,

@@ -247,7 +247,10 @@ impl RecoveryStore {
         for index in 0..journal.plan.items.len() {
             let item = &journal.plan.items[index];
             let lease = self.item_lease(leases, &item.execution_root, &item.root_identity)?;
-            let current = capture(lease, &item.relative_path)?;
+            let current = match Self::check_item(item, lease) {
+                Ok(current) => current,
+                Err(error) => return self.require_reconciliation(journal, error.to_string()),
+            };
             if current != item.target {
                 journal.plan.items[index].state = "restoring".into();
                 self.save_journal(&journal)?;
@@ -303,7 +306,11 @@ impl RecoveryStore {
         for index in (0..journal.plan.items.len()).rev() {
             let item = &journal.plan.items[index];
             let lease = self.item_lease(leases, &item.execution_root, &item.root_identity)?;
-            if capture(lease, &item.relative_path)? != item.source {
+            let current = match Self::check_item(item, lease) {
+                Ok(current) => current,
+                Err(error) => return self.require_reconciliation(journal, error.to_string()),
+            };
+            if current != item.source {
                 journal.plan.items[index].state = "compensating".into();
                 self.save_journal(&journal)?;
                 let item = &journal.plan.items[index];
@@ -446,6 +453,7 @@ impl RecoveryStore {
                     &item.parent_identity,
                 );
                 match snapshot {
+                    Ok(snapshot) if !item.accepts(&snapshot) => "conflict".into(),
                     Ok(snapshot) if snapshot == item.source && snapshot == item.target => {
                         "source_and_target".into()
                     }
@@ -495,18 +503,47 @@ impl RecoveryStore {
     fn preflight_journal(&self, journal: &RollbackJournal, leases: &[RootLease]) -> Result<()> {
         for item in &journal.plan.items {
             let lease = self.item_lease(leases, &item.execution_root, &item.root_identity)?;
-            let current = capture(lease, &item.relative_path)?;
-            if files::parent_identity(lease, &item.relative_path)? != item.parent_identity
-                || (current != item.source && current != item.target)
-            {
-                return Err(format!(
-                    "Recovery encountered a third file state: {}",
-                    item.relative_path.display()
-                )
-                .into());
-            }
+            Self::check_item(item, lease)?;
         }
         Ok(())
+    }
+
+    fn check_item(item: &JournalItem, lease: &RootLease) -> Result<FileSnapshot> {
+        let current = capture(lease, &item.relative_path)?;
+        if files::parent_identity(lease, &item.relative_path)? != item.parent_identity
+            || !item.accepts(&current)
+        {
+            return Err(format!(
+                "Recovery file state conflicts with its recorded phase: {}",
+                item.relative_path.display()
+            )
+            .into());
+        }
+        Ok(current)
+    }
+
+    fn require_reconciliation(
+        &self,
+        mut journal: RollbackJournal,
+        error: String,
+    ) -> Result<RollbackJournal> {
+        journal.state = "recovery_required".into();
+        journal.errors.push(error);
+        self.save_journal(&journal)?;
+        Ok(journal)
+    }
+}
+
+impl JournalItem {
+    fn accepts(&self, current: &FileSnapshot) -> bool {
+        match self.state.as_str() {
+            // A journal must durably enter a write phase before it can
+            // attribute a changed snapshot to its own atomic operation.
+            "pending" | "compensated" => *current == self.source,
+            "restored" => *current == self.target,
+            "restoring" | "compensating" => *current == self.source || *current == self.target,
+            _ => false,
+        }
     }
 }
 

@@ -17,7 +17,7 @@
 
 | 主题 | 指南与证据边界 |
 | --- | --- |
-| Context Engine 与 MemoryOS | [检索和记忆](CONTEXT_ENGINE_MEMORY.md) |
+| Context Engine 与 MemoryOS | [长文证据选段](CONTEXT_EVIDENCE.md) / [检索和记忆](CONTEXT_ENGINE_MEMORY.md) |
 | Skills 与 SubAgents | [Skills](SKILLS.md) / [子代理](SUBAGENTS.md) |
 | AiO、对话配置、持久化与历史验收 | [AiO 与独立对话](AIO_CONVERSATIONS.md) |
 | 原生电脑工具与旧 Controller 迁移 | [Computer Use](COMPUTER_USE.md) |

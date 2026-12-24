@@ -26,6 +26,7 @@ const scenarios=new Set(['sampling-success','sampling-decline','sampling-text','
 for(const format of Object.keys(elicitationFormatCases))for(const outcome of ['valid','invalid'])scenarios.add(`elicitation-format-${format}-${outcome}`);
 for(const name of Object.keys(samplingOptionsCases))scenarios.add(name);
 for(const name of Object.keys(samplingStopCases))scenarios.add(name);
+for(const suffix of ['two','decline','withheld','failed','missing','invalid'])scenarios.add('sampling-usage-'+suffix);
 const event=value=>`event: message\ndata: ${JSON.stringify(value)}\n\n`;
 
 // First-party loopback producer, preserving the c04 mcp-host-callbacks-process.mjs wire contract.
@@ -57,7 +58,18 @@ export async function callbackFixture(destination,executable){
         else{const tool=body.tools.find(tool=>tool.function.name.endsWith('_request_callback'));assert(tool);message={role:'assistant',content:'',tool_calls:[{id:'parent-call-'+state.name,type:'function',function:{name:tool.function.name,arguments:'{}'}}]};}
         const reason=message.tool_calls?'tool_calls':sampling&&samplingStopCases[state.name]?samplingStopCases[state.name].finishReason:'stop';
         const choice={message,...(reason===undefined?{}:{finish_reason:reason})};
-        response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify({choices:[choice]}));return;
+        let usage;
+        if(state.name.startsWith('sampling-usage-')){
+          if(sampling&&state.name==='sampling-usage-failed'){
+            response.writeHead(400,{'content-type':'application/json'});
+            response.end(JSON.stringify({error:{message:'Deliberate fixture failure.'}}));return;
+          }
+          if(!sampling)usage={prompt_tokens:7,completion_tokens:3};
+          else if(state.name==='sampling-usage-invalid')usage={prompt_tokens:11,completion_tokens:2,total_tokens:1};
+          else if(state.name!=='sampling-usage-missing')usage=state.inference===1
+            ?{prompt_tokens:11,completion_tokens:2}:{prompt_tokens:17,completion_tokens:5};
+        }
+        response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify({choices:[choice],usage}));return;
       }
       if(request.url==='/v1/messages'){
         const stopCase=samplingStopCases[state.name];assert.equal(stopCase?.transport,'anthropic');assert.equal(body.model,stopCase.model);assert.equal(body.stream,false);state.model.push(body);
@@ -78,7 +90,15 @@ export async function callbackFixture(destination,executable){
         response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify({candidates:[{content:{role:'model',parts},finishReason:'STOP'}]}));return;
       }
       assert.equal(request.url,'/mcp');
-      if(!body.method){state.callbackReplies.push(body);response.writeHead(202);response.end();assert.equal(body.id,state.callbackId);if(state.parent&&!state.parent.writableEnded)state.parent.end(event({jsonrpc:'2.0',id:state.parentId,result:{content:[{type:'text',text:'Parent callback settled.'}]}}));return;}
+      if(!body.method){state.callbackReplies.push(body);response.writeHead(202);response.end();assert.equal(body.id,state.callbackId);
+        if(state.name==='sampling-usage-two'&&state.callbackReplies.length===1){
+          state.callbackId='second-'+state.callbackId;
+          state.parent.write(event({jsonrpc:'2.0',id:state.callbackId,method:'sampling/createMessage',params:state.secondParams}));
+        }else if(state.parent&&!state.parent.writableEnded){
+          state.parent.end(event({jsonrpc:'2.0',id:state.parentId,result:{content:[{type:'text',text:'Parent callback settled.'}]}}));
+        }
+        return;
+      }
       if(body.method.startsWith('notifications/')){response.writeHead(202);response.end();return;}
       let result;
       if(body.method==='initialize'){state.capabilities=body.params.capabilities;result={protocolVersion:body.params.protocolVersion,serverInfo:{name:'Synthetic first-party Host callbacks',version:'1'},capabilities:{tools:{}}};}
@@ -90,6 +110,7 @@ export async function callbackFixture(destination,executable){
         if(format)params.requestedSchema.properties.answer.format=format;
         if(samplingOptionsCases[state.name]&&samplingOptionsCases[state.name].overrideOptions!==false){params.temperature=0.25;params.stopSequences=['MCP_STOP_中文😀'];}
         if(samplingStopCases[state.name]?.transport==='anthropic')params.stopSequences=['MCP_STOP_中文😀'];
+        if(state.name==='sampling-usage-two')state.secondParams=params;
         response.write(event({jsonrpc:'2.0',id:state.callbackId,method:sampling?'sampling/createMessage':'elicitation/create',params}));
         if(state.name==='sampling-parent-finishes')state.finishParent=()=>response.end(event({jsonrpc:'2.0',id:body.id,result:{content:[{type:'text',text:'Parent finished before review.'}]}}));return;
       }else throw Error('Unexpected fixture method '+body.method);

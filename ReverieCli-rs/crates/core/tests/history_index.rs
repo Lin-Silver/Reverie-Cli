@@ -24,6 +24,13 @@ fn contents(result: &Value) -> String {
     serde_json::to_string(result).unwrap()
 }
 
+fn assert_history_unavailable(result: &Value) {
+    assert_eq!(
+        result,
+        &json!({"status":"unavailable","source":"session_history","fragments":[],"auto_memory":[]})
+    );
+}
+
 #[test]
 fn history_revision_and_cached_sources_share_one_read_snapshot_during_wal_rebuild() {
     let (_, project, data, index) = fixture();
@@ -142,8 +149,7 @@ fn history_busy_index_is_explicit_and_the_previous_generation_survives() {
 }
 
 #[test]
-fn history_fallback_excludes_corrected_soft_deleted_and_hard_deleted_original_sources_after_restart()
- {
+fn unavailable_history_keeps_live_memory_and_retained_events_after_restart() {
     let (_, project, data, index) = fixture();
     let memory = MemoryOs::open(&data, &project).unwrap();
     let removed = [
@@ -179,33 +185,24 @@ fn history_fallback_excludes_corrected_soft_deleted_and_hard_deleted_original_so
         .unwrap();
     drop(memory);
     let memory = MemoryOs::open_existing(&data, &project).unwrap().unwrap();
-    let source = index.snapshot(
-        "s1",
-        1,
-        "2026-12-05T00:00:00Z",
-        removed
-            .into_iter()
-            .chain(["Unrelated amber route stays searchable."])
-            .map(|content| json!({"role":"user","content":content}))
-            .collect(),
-    );
     let result = memory
         .query_session_history(
             &json!({"query":"route","limit":20,"max_tokens":3000}),
             "s1",
             &index,
-            &[source],
+            &[],
             &|| false,
         )
         .unwrap();
-    let text = contents(&result);
-    for old in removed {
-        assert!(
-            !text.contains(old),
-            "ineffective memory source reappeared: {old}"
-        );
-    }
-    assert!(text.contains("Unrelated amber route stays searchable."));
+    assert_history_unavailable(&result);
+    let current = memory
+        .retrieve(&json!({"query":"golden rendering route"}), "s1", &|| false)
+        .unwrap();
+    assert_eq!(
+        current["memories"][0]["content"],
+        "Current golden rendering route."
+    );
+    assert!(!index.database_path.exists());
     let db = rusqlite::Connection::open_with_flags(
         &memory.store.database_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -227,17 +224,16 @@ fn history_fallback_excludes_corrected_soft_deleted_and_hard_deleted_original_so
 }
 
 #[test]
-fn history_fallback_rejects_foreign_index_cancel_and_invalid_fields_without_creating_a_cache() {
+fn unavailable_history_skips_index_access_and_honors_cancellation() {
     let (_, project, data, index) = fixture();
     let memory = MemoryOs::open(&data, &project).unwrap();
     let other_project = project.with_file_name("other");
     fs::create_dir(&other_project).unwrap();
     let other = MemoryIndexer::new(&data, &other_project).unwrap();
-    assert!(
-        memory
-            .query_session_history(&json!({"query":"route"}), "s1", &other, &[], &|| false)
-            .is_err()
-    );
+    let unrelated = memory
+        .query_session_history(&json!({"query":"route"}), "s1", &other, &[], &|| false)
+        .unwrap();
+    assert_history_unavailable(&unrelated);
     assert!(
         memory
             .query_session_history(&json!({"query":"route"}), "s1", &index, &[], &|| true)
@@ -248,39 +244,25 @@ fn history_fallback_rejects_foreign_index_cancel_and_invalid_fields_without_crea
         json!({"query":"route","max_tokens":"1000"}),
         json!({"query":null}),
     ] {
-        assert!(
-            memory
-                .query_session_history(&invalid, "s1", &index, &[], &|| false)
-                .is_err()
-        );
+        let result = memory
+            .query_session_history(&invalid, "s1", &index, &[], &|| false)
+            .unwrap();
+        assert_history_unavailable(&result);
     }
     assert!(!index.database_path.exists());
+    assert!(!other.database_path.exists());
 }
 
 #[test]
-fn history_fallback_refuses_unverifiable_preexisting_hard_delete_instead_of_resurrecting_unknown_content()
- {
+fn unavailable_history_leaves_unverifiable_legacy_tombstone_untouched() {
     let (_, project, data, index) = fixture();
     let memory = MemoryOs::open(&data, &project).unwrap();
     let connection = rusqlite::Connection::open(&memory.store.database_path).unwrap();
     connection.execute("INSERT INTO memory_tombstones(id,deleted_at) VALUES('old-erased-memory','2026-12-05T00:00:00Z')",[]).unwrap();
-    let source = index.snapshot(
-        "s1",
-        1,
-        "2026-12-05T00:00:00Z",
-        vec![json!({"role":"user","content":"Unknown original archive content."})],
-    );
-    let result = memory.query_session_history(
-        &json!({"query":"archive"}),
-        "s1",
-        &index,
-        &[source],
-        &|| false,
-    );
-    assert!(
-        result.is_err(),
-        "missing source linkage cannot be treated as permission to re-inject old content"
-    );
+    let result = memory
+        .query_session_history(&json!({"query":"archive"}), "s1", &index, &[], &|| false)
+        .unwrap();
+    assert_history_unavailable(&result);
     assert!(!index.database_path.exists());
     assert_eq!(
         connection
@@ -472,7 +454,7 @@ fn history_rebuild_and_backup_support_windows_sqlite_paths_beyond_max_path() {
     .join(uuid::Uuid::new_v4().to_string());
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
-    let base = root;
+    let base = fs::canonicalize(&root).unwrap_or(root);
     let desired_data_length = 218usize;
     let component_length =
         desired_data_length.saturating_sub(base.to_string_lossy().chars().count() + 1);
@@ -880,7 +862,7 @@ fn history_session_summaries_remain_derived_versioned_and_correctable() {
 }
 
 #[test]
-fn history_fallback_suppresses_long_hard_deleted_sources_after_restart() {
+fn unavailable_history_never_reads_or_replaces_an_existing_manual_index() {
     let (_, project, data, index) = fixture();
     let memory = MemoryOs::open(&data, &project).unwrap();
     let marker = "m08obsolete";
@@ -911,34 +893,13 @@ fn history_fallback_suppresses_long_hard_deleted_sources_after_restart() {
     )];
     index.rebuild(&sources, 0, &|| false).unwrap();
 
-    // A wider index-API budget proves both derivations exist before suppression.
-    // The MemoryOs wrapper has its own 900-token cap and can trim auto_memory.
-    let full_baseline = index
-        .query(&sources, marker, 1, 4096, &[], &|| false)
-        .unwrap();
-    for field in ["fragments", "auto_memory"] {
-        assert!(
-            full_baseline[field].as_array().unwrap().iter().any(|item| {
-                item["content"]
-                    .as_str()
-                    .is_some_and(|content| content.contains(marker))
-            }),
-            "positive baseline must expose the obsolete marker in {field}"
-        );
-    }
-
+    let baseline_bytes = fs::read(&index.database_path).unwrap();
     let arguments = json!({"query":marker,"limit":1,"max_tokens":900});
     let baseline = memory
         .query_session_history(&arguments, "s1", &index, &sources, &|| false)
         .unwrap();
-    assert_eq!(baseline["cache_status"], "ready");
-    assert_eq!(baseline["fragments"][0]["truncated"], true);
-    assert!(
-        baseline["fragments"][0]["content"]
-            .as_str()
-            .is_some_and(|content| content.contains(marker)),
-        "the capped public fallback must expose the marker before hard deletion"
-    );
+    assert_history_unavailable(&baseline);
+    assert_eq!(fs::read(&index.database_path).unwrap(), baseline_bytes);
 
     memory
         .manage(
@@ -970,11 +931,10 @@ fn history_fallback_suppresses_long_hard_deleted_sources_after_restart() {
 
     assert_eq!(index.status().unwrap()["revision"], revision);
     assert_eq!(fs::read(&index.database_path).unwrap(), before);
-    assert_eq!(retained["fragments"][0]["content"], control);
-    assert_eq!(result["cache_status"], "ready");
-    assert_eq!(result["fragments"], json!([]));
-    assert_eq!(result["auto_memory"], json!([]));
-    assert!(!contents(&result).contains(marker));
+    assert_eq!(before, baseline_bytes);
+    assert_history_unavailable(&retained);
+    assert_history_unavailable(&result);
+    assert!(memory.store.get(id, true).unwrap().is_none());
 }
 
 #[test]

@@ -113,6 +113,48 @@ it("shows complete real incompatible migration diagnostics in a dismissible mess
   expect(request).not.toHaveBeenCalledWith("migrateMediaConfig", expect.anything());
 });
 
+it.each(["Escape", "button", "backdrop"])("dismisses migration diagnostics with %s while the initial read-only catalogue is pending", async method => {
+  const request = install(structuredClone(native.incompatible.settings));
+  const original = request.getMockImplementation()!;
+  let finish!: (value: Record<string, unknown>) => void;
+  request.mockImplementation(async (action, payload) => action === "getImageModelSources"
+    ? new Promise(resolve => { finish = resolve; }) : original(action, payload));
+  render(<MediaSettings projectRoot="C:/fixture" />);
+  const dialog = await screen.findByRole("dialog", { name: "媒体配置兼容性" });
+  expect((within(dialog).getByRole("button", { name: "重新检查兼容配置" }) as HTMLButtonElement).disabled).toBe(true);
+  if (method === "Escape") fireEvent.keyDown(dialog, { key: "Escape" });
+  else if (method === "button") fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+  else fireEvent.mouseDown(dialog.parentElement!);
+  try {
+    expect(screen.queryByRole("dialog")).toBeNull();
+  } finally {
+    await act(async () => { finish(await original("getImageModelSources")); });
+  }
+  await imagePanel();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(request).not.toHaveBeenCalledWith("migrateMediaConfig", expect.anything());
+});
+
+it("keeps migration diagnostics open until an explicitly confirmed migration finishes", async () => {
+  const request = install(structuredClone(native.incompatible.settings));
+  const original = request.getMockImplementation()!;
+  let finish!: (value: Record<string, unknown>) => void;
+  request.mockImplementation(async (action, payload) => action === "migrateMediaConfig"
+    ? new Promise(resolve => { finish = resolve; }) : original(action, payload));
+  render(<MediaSettings projectRoot="C:/fixture" />);
+  const dialog = await screen.findByRole("dialog", { name: "媒体配置兼容性" });
+  const retry = within(dialog).getByRole("button", { name: "重新检查兼容配置" });
+  await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(retry);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.mouseDown(dialog.parentElement!);
+  expect((within(dialog).getByRole("button", { name: "关闭" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole("dialog", { name: "媒体配置兼容性" })).toBe(dialog);
+  await act(async () => { finish(await original("migrateMediaConfig")); });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(await screen.findByText("兼容检查已完成，仍有需要处理的诊断。")).toBeTruthy();
+});
+
 it("resets an unsaved secret and connection draft only on explicit reload", async () => {
   install(); render(<MediaSettings projectRoot="C:/fixture" />); const panel = await imagePanel();
   fireEvent.change(panel.getByLabelText("基础 URL"), { target: { value: "https://unsaved.invalid" } });
@@ -214,4 +256,37 @@ it("does not attach an old Stop rejection to a newer directory operation", async
   expect(screen.queryByRole("alert")).toBeNull();
   expect((panel.getByRole("button", { name: "停止刷新" }) as HTMLButtonElement).disabled).toBe(false);
   await act(async () => { finish({ ...native.images, cancelled: false }); });
+});
+
+it("labels saved-disabled image generation even when its model card remains and the draft is checked", async () => {
+  const settings = structuredClone(native.settings.settings);
+  settings.media.text_to_image.enabled = false;
+  const request = install(settings);
+  render(<MediaSettings projectRoot="C:/fixture" />);
+  const panel = await imagePanel();
+  const id = native.images.imageModels.sources[0].models[0].id;
+  expect(await panel.findByRole("button", { name: "选择模型 " + id })).toBeTruthy();
+  const checkbox = panel.getByRole("checkbox", { name: "启用连接" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  expect(panel.getByRole("status")).toHaveProperty("textContent", "图片连接: 已禁用");
+  fireEvent.click(checkbox);
+  expect(checkbox.checked).toBe(true);
+  expect(panel.getByRole("status")).toHaveProperty("textContent", "图片连接: 已禁用");
+  expect(request.mock.calls.map(([action]) => action)).toEqual(["listSettings", "getImageModelSources", "getVideoModelSources"]);
+});
+
+it("does not label a saved-enabled image connection as disabled merely because the catalogue is empty", async () => {
+  const settings = structuredClone(native.settings.settings);
+  settings.media.text_to_image.enabled = true;
+  const request = install(settings);
+  const original = request.getMockImplementation()!;
+  request.mockImplementation(async (action, payload) => action === "getImageModelSources"
+    ? { type: "image-models", imageModels: { active_source: "openai", active_model: null, sources: [] } }
+    : original(action, payload));
+  render(<MediaSettings projectRoot="C:/fixture" />);
+  const panel = await imagePanel();
+  await waitFor(() => expect((panel.getByRole("button", { name: "刷新目录" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(panel.queryByText("图片连接: 已禁用")).toBeNull();
+  expect(panel.getByText(/当前目录未返回模型条目/)).toBeTruthy();
+  expect(request.mock.calls.map(([action]) => action)).toEqual(["listSettings", "getImageModelSources", "getVideoModelSources"]);
 });

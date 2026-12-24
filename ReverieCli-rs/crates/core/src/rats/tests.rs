@@ -396,6 +396,62 @@ fn duplicate_envelope_metadata_is_rejected() {
 }
 
 #[test]
+fn retry_deadlines_share_one_window_without_shortening_first_tool_call() {
+    let start = Instant::now();
+    let mut options = wire::RequestOptions {
+        timeout: Some(Duration::from_secs(12)),
+        ..Default::default()
+    };
+    assert_eq!(
+        options.attempt_deadline(start, start, 1),
+        start + Duration::from_secs(12)
+    );
+    for attempt in [2, 3] {
+        let late = start + Duration::from_millis(4999);
+        assert_eq!(
+            options.attempt_deadline(start, late, attempt),
+            start + Duration::from_secs(5)
+        );
+    }
+    options.deadline_ms = Some(80);
+    for attempt in [1, 2] {
+        let expired = start + Duration::from_millis(81);
+        assert!(options.attempt_deadline(start, expired, attempt) < expired);
+    }
+}
+
+#[test]
+fn expired_attempt_during_setup_never_sends_a_request() {
+    let f = Fixture::new(true, json!(["read"]));
+    let session = f.runtime.session("", "").unwrap();
+    let before = f.data.requests.lock().unwrap().len();
+    let first_check = AtomicBool::new(true);
+    let error = f
+        .runtime
+        .request(
+            &session.descriptor,
+            "status",
+            json!({}),
+            &session.capabilities,
+            wire::RequestOptions {
+                token: &session.token,
+                timeout: Some(Duration::from_millis(40)),
+                one_attempt: true,
+                ..Default::default()
+            },
+            &|| {
+                if first_check.swap(false, Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(60));
+                }
+                false
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "transport_error");
+    assert_eq!(f.data.requests.lock().unwrap().len(), before);
+}
+
+#[test]
 fn retry_budget_caps_later_attempt_time() {
     let f = Fixture::new(false, json!(["read"]));
     let value: Value = serde_json::from_slice(&fs::read(&f.path).unwrap()).unwrap();
@@ -429,6 +485,68 @@ fn retry_budget_caps_later_attempt_time() {
         "retry exceeded wall-clock budget: {:?}",
         t.elapsed()
     );
+}
+
+#[test]
+fn diagnostics_replace_the_bounded_snapshot_before_returning() {
+    let root = temp();
+    let runtime = RatsRuntime::open(root.path()).unwrap();
+    let path = &runtime.diagnostics_path;
+    let original = (0..240)
+        .map(|i| format!("{{\"event\":\"old-{i}\"}}\n"))
+        .collect::<String>();
+    fs::write(path, &original).unwrap();
+    let mut reader = fs::File::open(path).unwrap();
+    let current = RatsRuntime::open(root.path()).unwrap();
+    current.diagnostic(
+        "rtp.request",
+        "fixture.native",
+        "rats-1-fixture",
+        "tool.call",
+        "cancelled",
+        Duration::from_millis(41),
+    );
+    let mut previous = String::new();
+    reader.read_to_string(&mut previous).unwrap();
+    assert_eq!(
+        previous, original,
+        "readers keep the previous complete file"
+    );
+    let entries = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 240);
+    assert_eq!(entries[0]["event"], "old-1");
+    assert_eq!(entries[239]["reason"], "cancelled");
+    assert_eq!(entries[239]["durationMs"], 41);
+    assert_eq!(
+        current.state_cached().unwrap()["diagnostics"],
+        json!(entries)
+    );
+    assert!(!current.settings_path.exists());
+    let reopened = RatsRuntime::open(root.path()).unwrap();
+    assert_eq!(
+        reopened.state_cached().unwrap()["diagnostics"],
+        json!(entries)
+    );
+}
+
+#[test]
+fn restored_diagnostics_keep_only_valid_structural_fields() {
+    let marker = "c".repeat(64);
+    let line = json!({
+        "event":"rtp.request", "level":"warning", "reason":"cancelled",
+        "timestampUtc":marker, "providerId":marker, "serviceId":marker,
+        "operation":marker, "durationMs":-1, "session_token":marker, "arguments":{"body":marker}
+    });
+    let restored = stored_diagnostic(&line.to_string()).unwrap();
+    assert!(!restored.to_string().contains(&marker));
+    assert_eq!(restored["event"], "rtp.request");
+    assert!(restored.get("durationMs").is_none());
+    assert!(stored_diagnostic("[]").is_none());
+    assert!(stored_diagnostic("{").is_none());
 }
 
 #[test]
@@ -897,6 +1015,20 @@ fn real_wire_retries_published_safe_failures_but_never_unknown_mutations() {
 }
 
 #[test]
+fn cancellation_at_the_final_tool_reply_rejects_the_result() {
+    let f = Fixture::new(true, json!(["read"]));
+    let error = f
+        .runtime
+        .call_tool("", "ping", &json!({}), "", CallOptions::default(), &|| {
+            f.data.call_started.load(Ordering::SeqCst)
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "cancelled");
+    assert_eq!(error.attempts, 1);
+    assert!(f.data.call_started.load(Ordering::SeqCst));
+}
+
+#[test]
 fn explicit_deadline_bounds_first_tool_io() {
     let f = Fixture::new(true, json!(["read"]));
     f.data.delay.store(400, Ordering::SeqCst);
@@ -1265,8 +1397,7 @@ fn task_log_schema_is_validated_before_native_call() {
     assert_eq!(
         f.runtime
             .task_logs("", &id, "", None, 10, None, &|| false)
-            .err()
-            .expect("task logs with incompatible schema must not be called")
+            .expect_err("task logs with incompatible schema must not be called")
             .code,
         "invalid_tool_arguments"
     );

@@ -56,6 +56,27 @@ fn plugin_id(value: &Value) -> Result<&str> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "pluginId is required.".into())
 }
+/// Explicit resource/prompt operations only need their named effective source.
+/// Invalidation/lease retention still uses the full raw configuration.
+fn mcp_discovery_servers<'a>(
+    action: &str,
+    payload: &Value,
+    effective: &'a [mcp::ServerConfig],
+) -> Result<&'a [mcp::ServerConfig]> {
+    let item = match action {
+        "readMcpResource" => "uri",
+        "getMcpPrompt" => "name",
+        _ => return Ok(effective),
+    };
+    let id = string(payload, "server_id")?;
+    string(payload, item)?;
+    let server = effective
+        .iter()
+        .find(|server| server.id() == id)
+        .ok_or("MCP server has not passed discovery.")?;
+    Ok(std::slice::from_ref(server))
+}
+
 fn public_servers(servers: &[mcp::ServerConfig]) -> Result<Vec<Value>> {
     servers
         .iter()
@@ -379,6 +400,10 @@ impl KernelHost {
         Ok(created)
     }
     pub async fn close_extensions(&self) {
+        if self.rats_shutdown.is_cancelled() {
+            let rats = self.rats.clone();
+            let _ = tokio::task::spawn_blocking(move || rats.shutdown()).await;
+        }
         self.lsp.close().await;
         self.mcp.close().await;
         let connectors = self
@@ -714,8 +739,8 @@ impl KernelHost {
             pending.configuration["mode"].as_str().unwrap_or("reverie"),
             pending.configuration.get("mcp"),
         );
-        let servers = effective.servers;
-        let auth = self.mcp_authorization(&servers, &pending.cancel).await?;
+        let servers = mcp_discovery_servers(action, payload, &effective.servers)?;
+        let auth = self.mcp_authorization(servers, &pending.cancel).await?;
         if action == "refreshMcp" {
             self.mcp
                 .invalidate(&pending.root, payload["server_id"].as_str())?;
@@ -782,6 +807,23 @@ impl KernelHost {
                 tools.extend(snapshot.tools.iter().map(|tool| {
                     super::catalog::describe(&tool.definition, "mcp", "extensions", mode)
                 }));
+                if mode != "writer" && self.rats.has_connected_services()? {
+                    tools.push(super::catalog::describe(
+                        &super::rats::catalog_tool_definition(),
+                        "rats",
+                        "extensions",
+                        mode,
+                    ));
+                    let (_, definitions) = super::rats::tool_definitions(&self.rats)?;
+                    tools.extend(definitions.iter().map(|tool| {
+                        super::catalog::describe(
+                            &super::rats_function_definition(tool),
+                            "rats",
+                            "extensions",
+                            mode,
+                        )
+                    }));
+                }
                 return Ok((
                     "tools",
                     json!({"mode":mode,"tools":tools,"mcp":snapshot.public(),"mcp_diagnostics":effective.diagnostics,
@@ -822,5 +864,63 @@ impl KernelHost {
             "mcp.result",
             json!({"mcp":result,"mcp_diagnostics":effective.diagnostics,"authorization_diagnostics":auth.diagnostics}),
         ))
+    }
+}
+
+#[cfg(test)]
+mod targeted_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn direct_operations_match_exact_effective_source_without_modifying_trust() -> Result<()> {
+        let servers = [
+            mcp::ServerConfig::parse(
+                "shared",
+                "manual",
+                &json!({"type":"http","url":"http://127.0.0.1:1/mcp","trust":true}),
+            )?,
+            mcp::ServerConfig::parse(
+                "shared",
+                "plugin-fixture",
+                &json!({"type":"http","url":"http://127.0.0.1:2/mcp","trust":false}),
+            )?,
+        ];
+        let selected = mcp_discovery_servers(
+            "getMcpPrompt",
+            &json!({"server_id":"plugin-fixture:shared","name":"review"}),
+            &servers,
+        )?;
+        assert_eq!(selected.len(), 1);
+        assert!(std::ptr::eq(&selected[0], &servers[1]));
+        assert!(!selected[0].trusted);
+        for rejected in ["shared", "manual:Shared", "manual:missing"] {
+            assert!(
+                mcp_discovery_servers(
+                    "readMcpResource",
+                    &json!({"server_id":rejected,"uri":"fixture://note"}),
+                    &servers,
+                )
+                .is_err()
+            );
+        }
+        for (action, item) in [("readMcpResource", "uri"), ("getMcpPrompt", "name")] {
+            let mut missing = json!({"server_id":"manual:shared"});
+            missing[item] = json!("");
+            assert_eq!(
+                mcp_discovery_servers(action, &missing, &servers)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                format!("{item} is required.")
+            );
+        }
+        for action in ["listTools", "refreshMcp"] {
+            assert_eq!(
+                mcp_discovery_servers(action, &json!({"server_id":"manual:shared"}), &servers)?
+                    .len(),
+                2
+            );
+        }
+        Ok(())
     }
 }

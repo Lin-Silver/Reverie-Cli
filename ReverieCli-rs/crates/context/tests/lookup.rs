@@ -228,3 +228,39 @@ fn identical_qualified_names_in_different_files_remain_ambiguous() {
                 && edge["to_symbol"].is_null())
     );
 }
+
+#[test]
+fn cancellable_basic_query_stops_before_publishing_partial_evidence_and_can_retry() {
+    use std::cell::Cell;
+
+    let dir = directory();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        fs::write(
+            project.join(name),
+            format!("# Marker\nUnique marker evidence in {name}.\n"),
+        )
+        .unwrap();
+    }
+    let mut engine = ContextEngine::open(&project, &dir.path().join("context.sqlite3")).unwrap();
+    engine.index(false).unwrap();
+
+    let checks = Cell::new(0);
+    let error = engine
+        .query_with_cancel("marker", 10, 12000, &|| {
+            let check = checks.get() + 1;
+            checks.set(check);
+            check >= 6
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Context query cancelled"),
+        "{error}"
+    );
+    assert!(checks.get() >= 6);
+
+    let retry = engine.query("marker", 10, 12000).unwrap();
+    assert!(retry.len() >= 2);
+    assert!(retry.iter().all(|hit| hit.content.contains("marker")));
+}

@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import { samePath } from "./workspace-lifecycle";
+import path from "node:path";
+import { samePath as sameWorkspacePath } from "./workspace-lifecycle";
+
+// SQLite stores native canonical Windows paths; desktop journals use the selected paths.
+const samePath = (left: string, right: string) =>
+  sameWorkspacePath(path.toNamespacedPath(left), path.toNamespacedPath(right));
 
 type JsonRecord = Record<string, unknown>;
 type HostResume = { run: JsonRecord; review?: JsonRecord; abandoned?: JsonRecord[] };

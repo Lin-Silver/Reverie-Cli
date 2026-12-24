@@ -4,6 +4,9 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpStream},
 };
 
+const RETRY_BUDGET: Duration = Duration::from_secs(5);
+const IO_POLL: Duration = Duration::from_millis(40);
+
 fn raw_value<'a>(source: &'a str, wanted: &str) -> RatsResult<&'a str> {
     let bytes = source.as_bytes();
     let skip = |mut i: usize| {
@@ -118,24 +121,25 @@ fn io_error(error: &std::io::Error, cancel: &impl Fn() -> bool) -> RatsError {
         failure("transport_error")
     }
 }
+fn io_remaining(end: Instant, cancel: &impl Fn() -> bool) -> RatsResult<Duration> {
+    check(cancel)?;
+    let remaining = end.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(failure("transport_error"));
+    }
+    Ok(remaining)
+}
 fn tcp_exchange(
     port: u16,
     body: &[u8],
     headers: &[(String, String)],
-    timeout: Duration,
+    end: Instant,
     cancel: &impl Fn() -> bool,
 ) -> RatsResult<(u16, Vec<u8>)> {
-    let end = Instant::now() + timeout;
-    check(cancel)?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout.min(Duration::from_millis(100)))
-        .map_err(|e| io_error(&e, cancel))?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(40)))
-        .map_err(|e| io_error(&e, cancel))?;
-    stream
-        .set_write_timeout(Some(Duration::from_millis(40)))
-        .map_err(|e| io_error(&e, cancel))?;
+    let timeout = io_remaining(end, cancel)?.min(Duration::from_millis(100));
+    let mut stream =
+        TcpStream::connect_timeout(&address, timeout).map_err(|e| io_error(&e, cancel))?;
     let mut request = format!(
         "POST /rtp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -151,10 +155,9 @@ fn tcp_exchange(
     bytes.extend_from_slice(body);
     let mut offset = 0;
     while offset < bytes.len() {
-        check(cancel)?;
-        if Instant::now() >= end {
-            return Err(failure("transport_error"));
-        }
+        stream
+            .set_write_timeout(Some(io_remaining(end, cancel)?.min(IO_POLL)))
+            .map_err(|e| io_error(&e, cancel))?;
         match stream.write(&bytes[offset..]) {
             Ok(0) => return Err(failure("transport_error")),
             Ok(n) => offset += n,
@@ -170,11 +173,13 @@ fn tcp_exchange(
     let mut block = [0u8; 8192];
     let (mut parsed_status, mut header_end, mut length, mut chunked) = (0, None, None, false);
     loop {
-        check(cancel)?;
-        if Instant::now() >= end {
-            return Err(failure("transport_error"));
-        }
-        match stream.read(&mut block) {
+        stream
+            .set_read_timeout(Some(io_remaining(end, cancel)?.min(IO_POLL)))
+            .map_err(|e| io_error(&e, cancel))?;
+        let read = stream.read(&mut block);
+        // Even the last read can return after the deadline or a cancellation.
+        io_remaining(end, cancel)?;
+        match read {
             Ok(0) => break,
             Ok(n) => received.extend_from_slice(&block[..n]),
             Err(e)
@@ -301,6 +306,20 @@ pub(super) struct RequestOptions<'a> {
     pub idempotency_key: &'a str,
     pub one_attempt: bool,
 }
+impl RequestOptions<'_> {
+    pub(super) fn attempt_deadline(&self, start: Instant, now: Instant, attempt: usize) -> Instant {
+        let timeout = self.timeout.unwrap_or(Duration::from_millis(1500));
+        let mut budget = now.duration_since(start) + timeout;
+        // A first tool call may use its full 12 s. Retries share the original 5 s window.
+        if attempt > 1 {
+            budget = budget.min(RETRY_BUDGET);
+        }
+        if let Some(ms) = self.deadline_ms {
+            budget = budget.min(Duration::from_millis(ms));
+        }
+        start + budget
+    }
+}
 impl RatsRuntime {
     pub(super) fn request(
         &self,
@@ -321,13 +340,23 @@ impl RatsRuntime {
             return Err(failure("invalid_request_options"));
         }
         let start = Instant::now();
-        let timeout = options.timeout.unwrap_or(Duration::from_millis(1500));
-        let caller_deadline = options.deadline_ms.map(Duration::from_millis);
+        let caller_budget = options
+            .deadline_ms
+            .map_or(Duration::MAX, Duration::from_millis);
+        let retry_end = start + caller_budget.min(RETRY_BUDGET);
         let mut attempt = 0;
         loop {
-            check(cancel)?;
-            identity::process_matches(descriptor.pid, &descriptor.executable)?;
             attempt += 1;
+            let end = options.attempt_deadline(start, Instant::now(), attempt);
+            check(cancel)?;
+            if Instant::now() >= end {
+                return Err(failure(if start.elapsed() >= caller_budget {
+                    "deadline_exceeded"
+                } else {
+                    "transport_error"
+                }));
+            }
+            identity::process_matches(descriptor.pid, &descriptor.executable)?;
             let request_id = format!("reverie-cli-{}", uuid::Uuid::new_v4().simple());
             let mut envelope =
                 json!({"id":request_id,"protocol":PROTOCOL,"op":operation,"args":args});
@@ -378,27 +407,14 @@ impl RatsRuntime {
                     token.into(),
                 )]
             };
-            let mut attempt_timeout = timeout;
-            if attempt > 1 {
-                attempt_timeout =
-                    attempt_timeout.min(Duration::from_secs(5).saturating_sub(start.elapsed()));
-            }
-            if let Some(deadline) = caller_deadline {
-                attempt_timeout = attempt_timeout.min(deadline.saturating_sub(start.elapsed()));
-            }
-            if attempt_timeout.is_zero() {
-                return Err(failure(if caller_deadline.is_some() {
-                    "deadline_exceeded"
-                } else {
-                    "transport_error"
-                }));
-            }
-            let result = tcp_exchange(descriptor.port, &body, &headers, attempt_timeout, cancel)
-                .and_then(|(status, raw)| verify_response(&raw, status, &request_id))
+            let result = tcp_exchange(descriptor.port, &body, &headers, end, cancel)
+                .and_then(|(status, raw)| {
+                    let value = verify_response(&raw, status, &request_id)?;
+                    io_remaining(end, cancel)?;
+                    Ok(value)
+                })
                 .map_err(|e| {
-                    if e.code != "cancelled"
-                        && caller_deadline.is_some_and(|d| start.elapsed() >= d)
-                    {
+                    if e.code != "cancelled" && start.elapsed() >= caller_budget {
                         failure("deadline_exceeded")
                     } else {
                         e
@@ -427,18 +443,18 @@ impl RatsRuntime {
                     );
                     error.attempts = attempt;
                     let delay = Duration::from_millis(120 * (1u64 << (attempt - 1)));
+                    let resume = Instant::now() + delay;
                     if options.one_attempt
                         || attempt >= 3
                         || !capabilities.may_retry(role, &error)
-                        || start.elapsed() + delay >= Duration::from_secs(5)
-                        || caller_deadline.is_some_and(|d| start.elapsed() + delay >= d)
+                        || resume >= retry_end
                     {
                         return Err(error);
                     }
-                    let end = Instant::now() + delay;
-                    while Instant::now() < end {
+                    while Instant::now() < resume {
                         check(cancel)?;
-                        thread::sleep(Duration::from_millis(5));
+                        let left = resume.saturating_duration_since(Instant::now());
+                        thread::sleep(left.min(Duration::from_millis(5)));
                     }
                 }
             }

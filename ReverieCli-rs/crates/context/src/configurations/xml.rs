@@ -1,5 +1,5 @@
 //! Reverie's source-span XML reader. It never loads a DTD or external entity.
-use super::Chunk;
+use super::{AssetReference, Chunk};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Element {
@@ -18,6 +18,9 @@ struct Reader<'a> {
     chunks: Vec<Chunk>,
     stack: Vec<Element>,
     root_seen: bool,
+    tiled_root: bool,
+    resource_limit: usize,
+    resources: Vec<AssetReference>,
 }
 
 fn name_start(ch: char) -> bool {
@@ -29,6 +32,43 @@ fn name_char(ch: char) -> bool {
 }
 fn xml_char(ch: char) -> bool {
     matches!(ch,'\t'|'\r'|'\n'|'\u{20}'..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}')
+}
+
+pub(super) fn space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
+/// Check just the opening tag tail after an ambiguous Tiled/React name.
+/// Keep all parsing and entity policy in the normal XML reader.
+pub(super) fn has_xml_start_tail(mut remaining: &str) -> bool {
+    loop {
+        let next = remaining.trim_start_matches(space);
+        if next.starts_with('>') || next.starts_with("/>") {
+            return true;
+        }
+        if remaining.len() == next.len() || !next.chars().next().is_some_and(name_start) {
+            return false;
+        }
+        let end = next
+            .char_indices()
+            .skip(1)
+            .find_map(|(i, ch)| (!name_char(ch)).then_some(i))
+            .unwrap_or(next.len());
+        let Some(value) = next[end..].trim_start_matches(space).strip_prefix('=') else {
+            return false;
+        };
+        let value = value.trim_start_matches(space);
+        let Some(quote) = value.chars().next().filter(|ch| matches!(ch, '\'' | '"')) else {
+            return false;
+        };
+        let Some((raw, tail)) = value[quote.len_utf8()..].split_once(quote) else {
+            return false;
+        };
+        if raw.contains('<') {
+            return false;
+        }
+        remaining = tail;
+    }
 }
 
 impl Reader<'_> {
@@ -184,6 +224,11 @@ impl Reader<'_> {
                 return Err(self.error("multiple root elements"));
             }
             self.root_seen = true;
+            self.tiled_root = self.resource_limit != 0
+                && matches!(
+                    (self.language, name.as_str()),
+                    ("tmx", "map") | ("tsx", "tileset")
+                );
             (self.module.to_owned(), name.clone())
         };
         let symbol = if parent.is_empty() {
@@ -253,6 +298,17 @@ impl Reader<'_> {
             }
             let value = self.decode(raw)?;
             self.position = end + 1;
+            if self.tiled_root
+                && attribute == "source"
+                && self.resources.len() < self.resource_limit
+                && let Some(kind) = self.resource_kind(&name)
+            {
+                self.resources.push(AssetReference {
+                    kind,
+                    text: value.clone(),
+                    line: self.line(attr_start),
+                });
+            }
             self.chunks.push(self.chunk(
                 format!("@{attribute}"),
                 format!("{symbol}.@{attribute}"),
@@ -264,6 +320,24 @@ impl Reader<'_> {
                     value.chars().take(80).collect::<String>()
                 ),
             ));
+        }
+    }
+    fn resource_kind(&self, element: &str) -> Option<&'static str> {
+        let parent = self.stack.last()?.name.as_str();
+        match (element, parent) {
+            ("tileset", "map") if self.stack.len() == 1 => Some("tiled_tileset"),
+            ("image", "tileset")
+                if self.stack.len() == if self.language == "tsx" { 1 } else { 2 } =>
+            {
+                Some("tiled_image")
+            }
+            ("image", "tile")
+                if self.stack.iter().rev().nth(1)?.name == "tileset"
+                    && self.stack.len() == if self.language == "tsx" { 2 } else { 3 } =>
+            {
+                Some("tiled_image")
+            }
+            _ => None,
         }
     }
     fn parse(&mut self) -> Result<(), String> {
@@ -352,6 +426,24 @@ impl Reader<'_> {
 }
 
 pub(super) fn parse(module: &str, text: &str, language: &str) -> Result<Vec<Chunk>, String> {
+    Ok(read(module, text, language, 0)?.chunks)
+}
+
+pub(super) fn inspect(
+    text: &str,
+    language: &str,
+    resource_limit: usize,
+) -> Result<Option<Vec<AssetReference>>, String> {
+    let result = read("", text, language, resource_limit)?;
+    Ok(result.tiled_root.then_some(result.resources))
+}
+
+fn read<'a>(
+    module: &'a str,
+    text: &'a str,
+    language: &'a str,
+    resource_limit: usize,
+) -> Result<Reader<'a>, String> {
     if let Some((position, _)) = text.char_indices().find(|(_, ch)| !xml_char(*ch)) {
         return Err(format!(
             "XML invalid character at line {}.",
@@ -373,7 +465,10 @@ pub(super) fn parse(module: &str, text: &str, language: &str) -> Result<Vec<Chun
         chunks: vec![],
         stack: vec![],
         root_seen: false,
+        tiled_root: false,
+        resource_limit,
+        resources: vec![],
     };
     reader.parse()?;
-    Ok(reader.chunks)
+    Ok(reader)
 }

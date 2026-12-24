@@ -65,7 +65,7 @@ pub(super) fn retain_source_links(connection: &Connection, item: &MemoryItem) ->
     event_schema(connection)?;
     for id in &item.source_event_ids {
         connection.execute(
-            "INSERT OR IGNORE INTO memory_event_links(event_id,memory_type,scope,memory_id) SELECT id,?2,?3,?4 FROM memory_events WHERE id=?1",
+            "INSERT OR IGNORE INTO memory_event_links(event_id,memory_type,scope,memory_id) VALUES(?1,?2,?3,?4)",
             params![id,item.memory_type,item.scope,item.id],
         )?;
     }
@@ -198,7 +198,13 @@ impl MemoryStore {
         let mut native = false;
         for id in &item.source_event_ids {
             check(cancelled)?;
-            let Some(event) = self.get_event(id, cancelled)? else {
+            let event = match self.get_event(id, cancelled)? {
+                None if self.event_projector.is_some() && !id.starts_with("native_") => {
+                    self.legacy_model_event(id, cancelled)?
+                }
+                other => other,
+            };
+            let Some(event) = event else {
                 if self.event_projector.is_some() || id.starts_with("native_") {
                     continue;
                 }
@@ -248,6 +254,38 @@ impl MemoryStore {
             json!(hex(&sha2::Sha256::digest(projected.content.as_bytes()))),
         );
         Ok(Some(projected))
+    }
+
+    // A reference may predate the consolidation tail. A legacy source must not
+    // count as a committed native hook or have ambiguous content for one id.
+    fn legacy_model_event(
+        &self,
+        id: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<MemoryEvent>> {
+        use std::io::{BufRead, BufReader};
+        let path = self.data_dir.join("memory/events.jsonl");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let mut found = None;
+        for line in BufReader::new(fs::File::open(path)?).split(b'\n') {
+            check(cancelled)?;
+            let line = line?;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let event: MemoryEvent = serde_json::from_slice(&line)?;
+            if event.id != id {
+                continue;
+            }
+            event.validate(&self.workspace_id)?;
+            if found.as_ref().is_some_and(|old| old != &event) {
+                return Err("Conflicting legacy memory event identity.".into());
+            }
+            found = Some(event);
+        }
+        Ok(found)
     }
 
     /// Read the already committed event before retrying a transcript-derived hook.
@@ -354,13 +392,21 @@ impl MemoryStore {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<MemoryItem>> {
         let events = self.events_tail(limit, cancelled)?;
+        self.consolidate_events(&events, cancelled)
+    }
+
+    pub(super) fn consolidate_events(
+        &self,
+        events: &[MemoryEvent],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<MemoryItem>> {
         let legacy = self.inspect_legacy(cancelled)?;
         self.write(cancelled,|transaction,next| {
             event_schema(transaction)?;
             let mut created = Vec::new();
             for event in events {
                 check(cancelled)?;
-                let Some(projected)=self.project_event(&event)? else {continue;};
+                let Some(projected)=self.project_event(event)? else {continue;};
                 for mut item in extracted(&projected)? {
                     check(cancelled)?;
                     if self.event_projector.is_some() { item.metadata.insert("event_projection".into(),json!("host_verified_model_view")); }
@@ -382,7 +428,7 @@ impl MemoryStore {
                         { duplicate = Some(existing); }
                     }
                     if legacy.ownership == "verified" && legacy.issues.is_empty()
-                        && let Some(old) = legacy.records.iter().find(|old|old.memory_type == item.memory_type && old.scope == item.scope && old.source_event_ids.contains(&event.id))
+                        && let Some(old) = legacy.records.iter().find(|old|models::memory_type(&old.memory_type).is_ok_and(|kind|kind == item.memory_type) && old.scope == item.scope && old.source_event_ids.contains(&event.id))
                     { known = Some(old.id.clone()); }
                     if let Some(id) = known {
                         transaction.execute("INSERT INTO memory_event_links(event_id,memory_type,scope,memory_id) VALUES(?1,?2,?3,?4)",params![event.id,item.memory_type,item.scope,id])?;
@@ -406,8 +452,22 @@ impl MemoryStore {
     }
 
     pub fn conflicts(&self, cancelled: &impl Fn() -> bool) -> Result<Vec<Value>> {
+        self.conflicts_for_session("", cancelled)
+    }
+
+    pub(super) fn conflicts_for_session(
+        &self,
+        session: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<Value>> {
         Ok(self
-            .load_items(&MemoryFilter::default(), cancelled)?
+            .load_items(
+                &MemoryFilter {
+                    session_id: session.into(),
+                    ..MemoryFilter::default()
+                },
+                cancelled,
+            )?
             .into_iter()
             .filter_map(|item| {
                 item.metadata

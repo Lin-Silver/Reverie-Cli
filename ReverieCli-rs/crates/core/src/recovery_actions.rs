@@ -34,6 +34,7 @@ impl Kernel {
                 recovery::DEFERRED_KEY,
                 recovery::CHECKPOINT_KEY,
                 "_native_started",
+                crate::session::NATIVE_STARTED_ROOT,
                 "_native_recovery_invalidated",
             ]
             .iter()
@@ -163,11 +164,20 @@ impl Kernel {
             Some(id) => Some(id),
             None => self.session_store()?.selected()?,
         };
-        if let Some(id) = &selected {
-            self.session_store()?.page(id, None, 1)?;
-        }
         let app = self.app_root.clone();
-        let snapshot = observe(&app, self.session_store()?, selected.as_deref());
+        let sessions = self.session_store()?;
+        if let Some(id) = &selected {
+            sessions.page(id, None, 1)?;
+        }
+        let mut snapshot = observe(&app, sessions, selected.as_deref());
+        // Legacy records are diagnostic only. Keep the scan off startup and
+        // prompt paths, and never include them in native recovery eligibility.
+        if let Some(id) = &selected
+            && let Some(legacy) =
+                crate::recovery::legacy::inspect(&app, &sessions.database_path, id)
+        {
+            snapshot["legacy"] = legacy;
+        }
         Ok(("recovery", json!({"recovery":snapshot})))
     }
 }

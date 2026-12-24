@@ -8,6 +8,8 @@
 .answer-markdown a > svg { display: inline-block; vertical-align: -.12em; margin-left: 3px; flex-shrink: 0; }
 .answer-markdown a:focus-visible, .answer-table-scroll:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; border-radius: 4px; }
 .answer-markdown img { max-width: 100%; height: auto; border-radius: 16px; }
+/* Preserve literal spacing in inline code, but never change code-block scrolling. */
+.answer-markdown code:not(pre code) { white-space: break-spaces; overflow-wrap: anywhere; }
 .answer-code-block { min-width: 0; margin: 16px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .answer-code-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; padding: 6px 8px; background: var(--surface); }
 .answer-code-language { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--font-small); }
@@ -28,6 +30,7 @@
 .answer-metric small { order: 2; margin-top: 5px; color: var(--muted); font-size: var(--font-small); }
 .answer-table-section { min-width: 0; margin: 24px 0; }
 .answer-table-section > h3 { margin: 0 0 14px; font-size: var(--font-heading-md); }
+.answer-markdown .answer-table-scroll-hint { margin: 0 0 8px; color: var(--muted); font-size: var(--font-small); }
 .answer-table-scroll { width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
 .answer-markdown .answer-table-scroll table { width: 100%; margin: 0; border-collapse: collapse; font-size: inherit; line-height: 1.6; }
 .answer-markdown .answer-table-scroll th, .answer-markdown .answer-table-scroll td { border: 0; border-bottom: 1px solid var(--border); padding: 15px 16px; text-align: left; vertical-align: top; min-width: 90px; }

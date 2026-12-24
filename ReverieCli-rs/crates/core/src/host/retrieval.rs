@@ -1,8 +1,5 @@
 //! Context-specific adapters. The host owns approval, configuration and lifetime.
-use crate::{
-    Result, lsp,
-    memory::{HistorySnapshot, MemoryIndexer, MemoryOs},
-};
+use crate::{Result, lsp, memory::MemoryOs};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -49,43 +46,15 @@ pub(super) fn merge_project_memory(
         details["query_type"] = json!(kind);
         details["query"] = json!(query);
         details["backend"] = json!("memory_os");
+        if details["memory"]["status"] == "empty" {
+            details["memory"]["fallback"] = json!("unavailable");
+        }
     } else {
         details["components"]["memory"] = json!(true);
         if let Some(unavailable) = details["unavailable_components"].as_array_mut() {
             unavailable.retain(|component| component != "memory");
         }
     }
-    Ok(())
-}
-
-/// A separate fallback lane: include_history continues to mean Git history.
-pub(super) fn merge_session_memory(
-    details: &mut Value,
-    arguments: &Value,
-    memory: &MemoryOs,
-    index: &MemoryIndexer,
-    snapshots: &[HistorySnapshot],
-    session: &str,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    if cancel.is_cancelled() {
-        return Err("Session memory lookup cancelled before execution.".into());
-    }
-    if arguments["query_type"] != "memory" {
-        return Ok(());
-    }
-    let memories = details["memories"]
-        .as_array()
-        .ok_or("Project MemoryOS must be queried before the session fallback.")?;
-    if !memories.is_empty() {
-        return Ok(());
-    }
-    let result = memory.query_session_history(arguments, session, index, snapshots, &|| {
-        cancel.is_cancelled()
-    })?;
-    details["session_history"] = result;
-    details["backend"] = json!("session_memory_indexer");
-    details["memory"]["fallback"] = json!("session_history");
     Ok(())
 }
 
@@ -156,75 +125,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_fallback_preserves_the_memory_lane_and_never_uses_the_git_history_flag() {
+    fn unavailable_history_preserves_the_project_memory_response() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let data = root.path().join("data");
         let memory = MemoryOs::open(&data, &project).unwrap();
-        let index = MemoryIndexer::new(&data, &project).unwrap();
-        let sources = vec![index.snapshot(
-            "old-session",
-            1,
-            "2026-12-05T00:00:00Z",
-            vec![json!({"role":"user","content":"An amber ferry reached the archive."})],
-        )];
         let cancel = CancellationToken::new();
-        let arguments = json!({"query_type":"memory","query":"amber ferry","include_history":false,"max_tokens":3000});
-        let mut details = json!({});
-        merge_project_memory(&mut details, &arguments, &memory, "current", &cancel).unwrap();
-        merge_session_memory(
-            &mut details,
-            &arguments,
-            &memory,
-            &index,
-            &sources,
-            "current",
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(details["backend"], "session_memory_indexer");
-        assert_eq!(details["memories"], json!([]));
-        assert_eq!(
-            details["session_history"]["fragments"][0]["source_kind"],
-            "session_history"
-        );
-        assert!(details["history"].is_null());
-        assert!(!index.database_path.exists());
-        memory
+        for git in [false, true] {
+            let arguments =
+                json!({"query_type":"memory","query":"fixture_anchor","include_history":git});
+            let mut details = json!({});
+            merge_project_memory(&mut details, &arguments, &memory, "current", &cancel).unwrap();
+            assert_eq!(details["backend"], "memory_os");
+            assert_eq!(details["memories"], json!([]));
+            assert_eq!(details["memory"]["status"], "empty");
+            assert_eq!(details["memory"]["fallback"], "unavailable");
+            assert!(details.get("session_history").is_none());
+            assert!(details.get("history").is_none());
+        }
+        let expected = memory
             .manage(
-                &json!({"action":"remember","content":"An amber ferry durable decision."}),
+                &json!({"action":"remember","content":"fixture_anchor reserve is active."}),
                 "current",
                 &|| false,
             )
             .unwrap();
+        let arguments = json!({"query_type":"memory","query":"fixture_anchor"});
         let mut details = json!({});
         merge_project_memory(&mut details, &arguments, &memory, "current", &cancel).unwrap();
-        merge_session_memory(
-            &mut details,
-            &arguments,
-            &memory,
-            &index,
-            &sources,
-            "current",
-            &cancel,
-        )
-        .unwrap();
         assert_eq!(details["backend"], "memory_os");
-        assert!(details["session_history"].is_null());
-        cancel.cancel();
-        assert!(
-            merge_session_memory(
-                &mut details,
-                &arguments,
-                &memory,
-                &index,
-                &sources,
-                "current",
-                &cancel
-            )
-            .is_err()
-        );
+        assert_eq!(details["memory"]["status"], "ready");
+        assert_eq!(details["memories"][0]["id"], expected["memory"]["id"]);
+        assert!(details["memory"].get("fallback").is_none());
+        assert!(details.get("session_history").is_none());
+        assert!(!data.join("indexes/rust-history-3.0.sqlite3").exists());
     }
 
     #[test]
@@ -309,6 +244,7 @@ mod tests {
             "workspace_symbols",
             "document_symbols",
             "definitions",
+            "references",
             "diagnostics",
             "status",
         ] {
@@ -341,7 +277,8 @@ mod tests {
         for limit in [json!(0), json!(201), json!(-1), json!("20")] {
             assert!(lsp_request(&json!({"query":"Ship","limit":limit})).is_err());
         }
-        assert!(lsp_request(&json!({"query":"Ship","lsp_action":"references"})).is_err());
+        // References is read-only and intentionally supported; rename must stay unavailable.
+        assert!(lsp_request(&json!({"query":"Ship","lsp_action":"rename"})).is_err());
         assert!(lsp_request(&json!({"query":"Ship","server_id":""})).is_err());
         assert!(lsp_request(&json!({"query":null})).is_err());
     }

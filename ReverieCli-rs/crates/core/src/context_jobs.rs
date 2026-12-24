@@ -8,11 +8,13 @@ use reverie_protocol::Reply;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, TryLockError, Weak,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -59,7 +61,10 @@ struct ContextPayload {
     estimated_tokens: Option<usize>,
     rebuild_history: Option<bool>,
 }
+type JobRegistry = Mutex<HashMap<String, Arc<ContextControl>>>;
+
 pub struct PendingContextJob {
+    registry: Weak<JobRegistry>,
     id: String,
     control: Arc<ContextControl>,
     payload: ContextPayload,
@@ -73,11 +78,92 @@ pub struct PendingContextJob {
     monitor_configuration: PathBuf,
     history_rebuild: Option<HistoryRebuild>,
 }
+// The blocking worker may outlive the awaiting request. Only the worker (or
+// an abandoned pending job) can release its registration.
+impl Drop for PendingContextJob {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade()
+            && let Ok(mut jobs) = registry.lock()
+            && jobs
+                .get(&self.id)
+                .is_some_and(|job| Arc::ptr_eq(job, &self.control))
+        {
+            jobs.remove(&self.id);
+        }
+    }
+}
+
 struct HistoryRebuild {
+    source: crate::session::SessionStore,
     index: crate::memory::MemoryIndexer,
     snapshots: Vec<crate::memory::HistorySnapshot>,
     expected_revision: u64,
 }
+impl HistoryRebuild {
+    fn publish(&self, cancelled: &impl Fn() -> bool) -> Result<Value> {
+        // history_sources opens its own read transaction. Reserve a writer on
+        // another connection to the same, already initialized store.
+        let writer = self.source.reopen_existing()?;
+        writer.db.busy_timeout(Duration::from_millis(25))?;
+        self.index
+            .rebuild_checked(&self.snapshots, self.expected_revision, cancelled, || {
+                let start = Instant::now();
+                let guard = loop {
+                    if cancelled() {
+                        return Err("History rebuild cancelled before publication.".into());
+                    }
+                    match rusqlite::Transaction::new_unchecked(
+                        &writer.db,
+                        rusqlite::TransactionBehavior::Immediate,
+                    ) {
+                        Ok(tx) => break tx,
+                        Err(error)
+                            if error.sqlite_error_code()
+                                == Some(rusqlite::ErrorCode::DatabaseBusy)
+                                && start.elapsed() < Duration::from_secs(10) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                let live = crate::host::history::snapshots(&self.source, &self.index)?;
+                if live.len() != self.snapshots.len()
+                    || live.iter().zip(&self.snapshots).any(|(a, b)| {
+                        a.session_id != b.session_id
+                            || a.workspace_id != b.workspace_id
+                            || a.revision != b.revision
+                            || a.updated_at != b.updated_at
+                            || a.record_identities != b.record_identities
+                            || a.messages != b.messages
+                            || a.summary != b.summary
+                    })
+                {
+                    return Err("History sources changed; retry the explicit rebuild.".into());
+                }
+                Ok(guard)
+            })
+    }
+}
+
+pub(crate) fn lock_engine<'a>(
+    engine: &'a Mutex<ContextEngine>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<std::sync::MutexGuard<'a, ContextEngine>> {
+    loop {
+        if cancelled() {
+            return Err("Context operation cancelled while waiting for the engine.".into());
+        }
+        match engine.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err("Context Engine lock was poisoned.".into());
+            }
+        }
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     mutex
         .lock()
@@ -99,7 +185,9 @@ pub fn retrieve(
     if cancelled() {
         return Err("Context retrieval cancelled.".into());
     }
-    if strategy != "basic" {
+    let reason = if strategy == "basic" {
+        "disabled_for_query".to_owned()
+    } else {
         let attempt = (|| -> Result<Option<Vec<Evidence>>> {
             let Some(version) = version else {
                 return Ok(None);
@@ -116,16 +204,16 @@ pub fn retrieve(
             ))
         })();
         match attempt {
-            Ok(Some(hits))=>return Ok((hits,json!({"strategy":"hybrid","manifest_sha256":version.map(|version|&version.selection.manifest_sha256),"rerank_candidates":limit.clamp(1,200).max(16)}))),
-            Err(error) if strategy=="hybrid"||cancelled()=>return Err(error),
-            Ok(None) if strategy=="hybrid"=>return Err("Install local semantic resources and build their semantic index before requesting hybrid retrieval.".into()),
-            Err(error)=>return Ok((engine.query(query,limit,budget)?,json!({"strategy":"basic","semantic_unavailable":error.to_string()}))),
-            Ok(None)=>{},
+            Ok(Some(hits)) => return Ok((hits,json!({"strategy":"hybrid","manifest_sha256":version.map(|version|&version.selection.manifest_sha256),"rerank_candidates":limit.clamp(1,200).max(16)}))),
+            Err(error) if strategy == "hybrid" || cancelled() => return Err(error),
+            Ok(None) if strategy == "hybrid" => return Err("Install local semantic resources and build their semantic index before requesting hybrid retrieval.".into()),
+            Err(error) => error.to_string(),
+            Ok(None) => "resource_or_index_missing".to_owned(),
         }
-    }
+    };
     Ok((
-        engine.query(query, limit, budget)?,
-        json!({"strategy":"basic","semantic_unavailable":if strategy=="basic"{"disabled_for_query"}else{"resource_or_index_missing"}}),
+        engine.query_with_cancel(query, limit, budget, cancelled)?,
+        json!({"strategy":"basic","semantic_unavailable":reason}),
     ))
 }
 
@@ -221,11 +309,13 @@ impl KernelHost {
                 return Err("Project history rebuild cannot use assistant conversations.".into());
             }
             let index = crate::memory::MemoryIndexer::new(&monitor_key, &root)?;
-            let snapshots = crate::host::history::snapshots(kernel.session_store()?, &index)?;
+            let source = kernel.session_store()?.reopen_existing()?;
+            let snapshots = crate::host::history::snapshots(&source, &index)?;
             let expected_revision = index.status()?["revision"]
                 .as_u64()
                 .ok_or("History index revision is unavailable.")?;
             Some(HistoryRebuild {
+                source,
                 index,
                 snapshots,
                 expected_revision,
@@ -241,20 +331,18 @@ impl KernelHost {
         if id.trim().is_empty() {
             return Err("Context operation identity must not be empty.".into());
         }
-        let control = Arc::new(ContextControl {
-            cancel: CancellationToken::new(),
-            action: action.into(),
+        let control = Arc::new(ContextControl::new(
+            action,
             root,
-            phase: Mutex::new("queued".into()),
-            completed: AtomicUsize::new(0),
-            total: AtomicUsize::new(0),
-        });
+            self.context_cancel.child_token(),
+        ));
         let mut jobs = lock(&self.context_jobs)?;
         if jobs.contains_key(&id) {
             return Err("A Context Engine operation already uses this identity.".into());
         }
         jobs.insert(id.clone(), control.clone());
         Ok(PendingContextJob {
+            registry: Arc::downgrade(&self.context_jobs),
             id,
             control,
             payload,
@@ -294,10 +382,9 @@ impl KernelHost {
         ]
         .contains(&control.action.as_str());
         let job_sink = sink.clone();
+        let on_abort = control.cancel.clone().drop_guard();
         let result = tokio::task::spawn_blocking(move || job.execute(&job_sink)).await;
-        if let Ok(mut jobs) = self.context_jobs.lock() {
-            jobs.remove(&operation);
-        }
+        on_abort.disarm();
         match result {
             Ok(Ok((kind, mut value))) => {
                 if let Ok(mut kernel) = self.kernel.lock() {
@@ -425,7 +512,7 @@ impl PendingContextJob {
                 let engine = self.engine.as_ref().ok_or("Missing Context Engine.")?;
                 self.progress(sink, "structure", 0, 0);
                 let (result, fork) = {
-                    let mut engine = lock(engine)?;
+                    let mut engine = lock_engine(engine, &cancelled)?;
                     let result = engine
                         .index_with_cancel(self.payload.force.unwrap_or(false), &cancelled)?;
                     (result, engine.fork()?)
@@ -451,17 +538,17 @@ impl PendingContextJob {
                     let mut reply = json!({"result":result,"workspace":self.workspace});
                     if let Some(history) = self.history_rebuild.take() {
                         self.progress(sink, "history", 0, history.snapshots.len());
-                        reply["history"] = history.index.rebuild(
-                            &history.snapshots,
-                            history.expected_revision,
-                            &cancelled,
-                        )?;
+                        reply["history"] = history.publish(&cancelled)?;
                     }
                     ("workspace.indexed", reply)
                 }
             }
             "queryContext" => {
-                let fork = lock(self.engine.as_ref().ok_or("Missing Context Engine.")?)?.fork()?;
+                let fork = lock_engine(
+                    self.engine.as_ref().ok_or("Missing Context Engine.")?,
+                    &cancelled,
+                )?
+                .fork()?;
                 let query = self
                     .payload
                     .query
@@ -533,5 +620,194 @@ impl PendingContextJob {
         };
         self.progress(sink, "finished", 1, 1);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::{cell::Cell, fs};
+
+    fn fixture() -> (tempfile::TempDir, KernelHost) {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a.md"), "# Beacon\n").unwrap();
+        let kernel = crate::Kernel::with_app_root(project, root.path().join("app")).unwrap();
+        (root, KernelHost::new(kernel))
+    }
+
+    #[tokio::test]
+    async fn aborted_wait_cancels_worker_before_releasing_id() {
+        let (_root, host) = fixture();
+        let host = Arc::new(host);
+        let payload = json!({"operationId":"aborted"});
+        let job = host.begin_context_job("indexWorkspace", &payload).unwrap();
+        let control = job.control.clone();
+        let running = host.clone();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let sink: EventSink = Arc::new(move |event| {
+            if event["phase"] == "structure" {
+                send.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let task =
+            tokio::spawn(async move { running.complete_context_job(json!(1), job, sink).await });
+        tokio::time::timeout(Duration::from_secs(5), receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(control.cancel.is_cancelled());
+        assert!(host.begin_context_job("indexWorkspace", &payload).is_err());
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.context_jobs.lock().unwrap().contains_key("aborted") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.begin_context_job("indexWorkspace", &payload).is_ok());
+    }
+
+    #[test]
+    fn abandoned_job_releases_only_its_operation_id() {
+        let (_root, host) = fixture();
+        let payload = json!({"operationId":"retired"});
+        let job = host.begin_context_job("indexWorkspace", &payload).unwrap();
+        assert!(host.begin_context_job("indexWorkspace", &payload).is_err());
+        drop(job);
+        assert!(host.begin_context_job("indexWorkspace", &payload).is_ok());
+    }
+
+    #[test]
+    fn shutdown_also_stops_late_registration() {
+        let (_root, host) = fixture();
+        host.context_cancel.cancel();
+        if let Ok(job) = host.begin_context_job("indexWorkspace", &json!({})) {
+            assert!(job.control.cancel.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn cancelled_job_does_not_wait_for_engine_owner() {
+        let (_root, host) = fixture();
+        let job = host
+            .begin_context_job("indexWorkspace", &json!({"operationId":"waiting"}))
+            .unwrap();
+        let engine = job.engine.clone().unwrap();
+        let guard = engine.lock().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let (ready, arrived) = std::sync::mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            if event["phase"] == "structure" {
+                ready.send(()).unwrap();
+            }
+        });
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(job.execute(&sink).unwrap_err().to_string());
+        });
+        arrived
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        host.stop_context_job(&json!({"operationId":"waiting"}))
+            .unwrap();
+        let result = recv.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+        assert!(result.unwrap().contains("cancelled"));
+    }
+
+    #[test]
+    fn explicit_rebuild_rejects_deleted_or_rewound_sources() {
+        for change in ["delete", "rewind", "unchanged"] {
+            let (_root, host) = fixture();
+            let id = {
+                let mut kernel = host.kernel.lock().unwrap();
+                let store = kernel.session_store().unwrap();
+                let page = store.create(None, Default::default()).unwrap();
+                store
+                    .append(
+                        &page.id,
+                        "seed",
+                        &[
+                            json!({"role":"user","content":"保留"}),
+                            json!({"role":"assistant","content":"Retracted answer"}),
+                        ],
+                    )
+                    .unwrap();
+                page.id
+            };
+            let job = host
+                .begin_context_job("indexWorkspace", &json!({"rebuildHistory":true}))
+                .unwrap();
+            let path = job
+                .history_rebuild
+                .as_ref()
+                .unwrap()
+                .index
+                .database_path
+                .clone();
+            {
+                let mut kernel = host.kernel.lock().unwrap();
+                let store = kernel.session_store().unwrap();
+                if change == "delete" {
+                    store.delete(&id).unwrap();
+                }
+                if change == "rewind" {
+                    let revision = store.context_snapshot(&id).unwrap().source.revision;
+                    store.rewind_transcript(&id, revision, 1, true).unwrap();
+                }
+            }
+            let sink: EventSink = Arc::new(|_| {});
+            let result = job.execute(&sink);
+            if change == "unchanged" {
+                result.unwrap();
+                assert!(path.exists());
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("History sources changed")
+                );
+                assert!(!path.exists(), "{change} published revoked history");
+            }
+        }
+    }
+
+    #[test]
+    fn basic_and_auto_fallback_retrieval_propagate_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("notes.md"),
+            "# Beacon\nSynthetic beacon entry.\n",
+        )
+        .unwrap();
+        let mut engine =
+            ContextEngine::open(&project, &directory.path().join("context.sqlite3")).unwrap();
+        engine.index(false).unwrap();
+
+        for strategy in ["basic", "auto"] {
+            let checks = Cell::new(0);
+            let error = retrieve(&engine, None, "beacon", 10, 12000, strategy, &|| {
+                let check = checks.get() + 1;
+                checks.set(check);
+                check >= 2
+            })
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("Context query cancelled"),
+                "{strategy}: {error}"
+            );
+            assert_eq!(checks.get(), 2, "{strategy}");
+        }
     }
 }

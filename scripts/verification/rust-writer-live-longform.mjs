@@ -27,7 +27,9 @@ const baseline = prior ? JSON.parse(fs.readFileSync(statePath)) : null;
 const preserved = [];
 if (prior) {
   assert.equal(baseline.novel_id, id); assert.equal(baseline.target_chars, 100000);
-  assert.equal(baseline.chapter_target_chars, 10000); assert.equal(baseline.chapter_minimum_chars, 5000);
+  assert.equal(baseline.chapter_target_chars, 10000);
+  if (baseline.chapter_maximum_chars === undefined) assert.equal(baseline.chapter_minimum_chars, 5000);
+  else { assert.equal(baseline.chapter_minimum_chars, 3000); assert.equal(baseline.chapter_maximum_chars, 20000); }
   for (const relativeRoot of [`novels/${id}`, `novel/${id}`]) {
     for (const name of fs.readdirSync(path.join(project, relativeRoot), {recursive: true})) {
       const relative = path.join(relativeRoot, name), source = path.join(project, relative);
@@ -89,10 +91,13 @@ function readback(label) {
     'return {chapter:x.chapter,sha256:h(b),prose,chars:[...prose].filter(c=>!/[\\p{White_Space}\\u001c-\\u001f]/u.test(c)).length};});console.log(JSON.stringify({state:s,chapters:c}));';
   const actual = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script, path.join(project, 'novels', id)], {encoding: 'utf8', maxBuffer: 16 * 1024 * 1024}));
   assert.equal(actual.state.novel_id, id); assert(actual.state.target_chars >= 100000);
-  assert.equal(actual.state.chapter_target_chars, 10000); assert.equal(actual.state.chapter_minimum_chars, 5000);
+  assert.equal(actual.state.chapter_target_chars, 10000);
+  assert.equal(actual.state.chapter_minimum_chars, baseline ? baseline.chapter_minimum_chars : 3000);
+  assert.equal(actual.state.chapter_maximum_chars, baseline ? baseline.chapter_maximum_chars : 20000);
   let total = 0;
   for (const [index, chapter] of actual.chapters.entries()) {
-    assert.equal(chapter.chapter, index + 1); assert(chapter.chars >= 5000);
+    assert.equal(chapter.chapter, index + 1); assert(chapter.chars >= 5000); // Literary sample contract.
+    if (actual.state.chapter_maximum_chars !== undefined) assert(chapter.chars <= actual.state.chapter_maximum_chars);
     const record = actual.state.chapters[String(chapter.chapter)];
     assert.equal(record.sha256, chapter.sha256); assert.equal(record.chars, chapter.chars);
     if (hashes[index]) assert.equal(chapter.sha256, hashes[index], 'Later chapters and Card changes must preserve earlier prose');
@@ -131,11 +136,11 @@ try {
     assert.equal((await request('wstyleCommand', {sessionId: session, args: `use ${cards.join(' ')} --global`})).success, true);
     for (let attempt = 1; attempt <= 3; attempt++) {
       const setup = chapter === 1 && attempt === 1
-        ? `创建原生长篇项目novel_id=${id}，标题“复课之前：水线”，总交付至少100000非空白字符，chapter_target_chars=10000，原生硬下限5000。完整保存brief并配置五份设定文档。`
+        ? `创建原生长篇项目novel_id=${id}，标题“复课之前：水线”，总交付至少100000非空白字符，chapter_target_chars=10000，原生硬下限3000、上限20000；本次文学验收每章至少5000字。完整保存brief并配置五份设定文档。`
         : `从磁盘status/context恢复原生项目${id}，保留全部已提交正文、失败稿与恢复记录，不重建项目。`;
       const prompt = setup + `\n原创设定：${setting.premise}\n不可变事实：${setting.facts.join('\n')}\n全书方向：${arc.join('\n')}` +
         `\n本轮仅完成第${chapter}章，章节方向：${beat}。上次独立读回总字数${previous?.total_chars || 0}，全书尚缺${remaining}个非空白字符。` +
-        `本章目标10000字${ending ? `，结局正文也必须使全书达到100000，当前至少需要${Math.max(5000, remaining)}个非空白字符` : ''}。` +
+        `本章目标10000字${ending ? `，结局正文也必须使全书达到100000，当前至少需要${baseline && baseline.chapter_maximum_chars === undefined ? Math.max(5000, remaining) : Math.min(20000, Math.max(5000, remaining))}个非空白字符` : ''}。` +
         '\n先读取已提交章节记录与五份设定，准备合法控制卡，具体场景、人物选择和行动后果支撑篇幅，禁止重复填充、抄前章或提前消费后续高潮。' +
         '用serial_novel原生prepare/commit，保留summary、key_events、character_updates、relationship_updates、timeline_updates和伏笔回收。长度不足仅append_content，其他失败完整重写，三次失败必须实质重整控制卡，不能重置计数或重复同一卡。' +
         (prior ? '这是已知上下文容量失败后的明确续接，不删除旧session。先读pending_draft实际recovery_mode；第14章已因跨章64字符重复与长度不足要求full_rewrite，不能append。每次提交data.summary必须概括完整章，data.key_events和data.timeline_updates必须非空，记录实际事件而非计划，正文和标题不能带章节大纲或“第N章”创作指代。改变已经证明重复的结尾段落，不复制任何前章的承诺或主题总结。' : '') +

@@ -7,6 +7,7 @@ import { MarkdownTerminalSelectionContext } from "./markdown-terminal-selection"
 
 import { FileBrowser } from "./FileBrowser";
 import { BrowserPanel } from "./BrowserPanel";
+import { DiffStatBadge } from "./DiffStatBadge";
 import { useViewPresentation } from "./ViewPresentation";
 export { parseFileLink } from "./file-links";
 
@@ -69,7 +70,25 @@ export function Workbench({root,sessionId,assistantId,running,onDraft,onReview,c
   const [rounds,setRounds]=useState<Array<{id:string;createdAt:string;beforeRef:string;afterRef:string}>>([]);const [roundId,setRoundId]=useState("");const round=rounds.find(item=>item.id===roundId);
   const [reviewFile,setReviewFile]=useState("");const [reviews,setReviews]=useState<ReviewRecord[]>([]);const [reviewBusy,setReviewBusy]=useState(false);const [reviewStopped,setReviewStopped]=useState(false);
   const ownerKey=`${root}\0${sessionId}\0${assistantId || ""}`;const owner=useRef({key:ownerKey});if(owner.current.key!==ownerKey)owner.current={key:ownerKey};const requestId=useRef(0);const patchRequest=useRef(0);const [refreshing,setRefreshing]=useState(false);const actionLock=useRef(false);
+  const browserSelection=useRef({ownerKey,tabId:""});
+  if(browserSelection.current.ownerKey!==ownerKey)browserSelection.current={ownerKey,tabId:""};
+  const browserOwner=browserSelection.current;
+  const rememberBrowserTab=useCallback((tabId:string)=>{browserOwner.tabId=tabId;},[browserOwner]);
   const call=useCallback(async<T,>(operation:string,payload:Record<string,unknown>={})=>{const expected=owner.current;if(expected.key!==ownerKey)throw new StaleRequest();const result=await window.reverie.workbench(operation,{...payload,projectRoot:root,sessionId}) as T;if(owner.current!==expected)throw new StaleRequest();return result;},[root,sessionId,ownerKey]);
+  const workbenchPanel=useRef<HTMLElement>(null);
+  const fullscreenFocus=useRef<{element:HTMLElement;owner:object}|null>(null);
+  useLayoutEffect(()=>{
+    const slot=presentation.fullscreenSlot;
+    if(!slot)return;
+    const recordFocus=(event:FocusEvent)=>{
+      const element=event.target;
+      fullscreenFocus.current=element instanceof HTMLElement && slot.contains(element)
+        ? {element,owner:owner.current}
+        : null;
+    };
+    document.addEventListener("focusin",recordFocus);
+    return()=>document.removeEventListener("focusin",recordFocus);
+  },[presentation.fullscreenSlot]);
   const action=useCallback(async(fn:()=>Promise<void>)=>{if(actionLock.current)return;const expected=owner.current;actionLock.current=true;setBusy(true);setError("");try{await fn();}catch(e){if(owner.current===expected && !(e instanceof StaleRequest))setError(e instanceof Error?e.message:String(e));}finally{if(owner.current===expected){actionLock.current=false;setBusy(false);}}},[]);
   const refresh=useCallback(async()=>{const expected=owner.current;const current=++requestId.current;setRefreshing(true);try{const result=await call<GitSnapshot>("snapshot",{scope,base,before:round?.beforeRef,after:round?.afterRef});if(owner.current===expected && current===requestId.current){setSnapshot(result);setError("");}}catch(e){if(owner.current===expected && current===requestId.current){setSnapshot(null);setError(e instanceof Error?e.message:String(e));}}finally{if(owner.current===expected && current===requestId.current)setRefreshing(false);}},[call,scope,base,round?.beforeRef,round?.afterRef]);
   const loadPatch=useCallback(async(item:GitFile,offset=0)=>{
@@ -98,14 +117,52 @@ export function Workbench({root,sessionId,assistantId,running,onDraft,onReview,c
   useEffect(()=>{const saved=(event:Event)=>{if((event as CustomEvent).detail?.root===root && open && tab==="git")void refresh();};window.addEventListener("reverie:file-saved",saved);return()=>window.removeEventListener("reverie:file-saved",saved);},[root,open,tab,refresh]);
   useEffect(()=>{
     if(presentation.active?.mode==="fullscreen"){beforeView.current ??= {open,tab};setOpen(true);setTab("view");}
-    else if(beforeView.current){const previous=beforeView.current;beforeView.current=null;setOpen(previous.open);setTab(previous.tab);}
+    else if(beforeView.current){
+      const previous=beforeView.current;
+      beforeView.current=null;
+      setOpen(previous.open);
+      setTab(previous.tab);
+      const lost=fullscreenFocus.current;
+      fullscreenFocus.current=null;
+      const slot=presentation.fullscreenSlot;
+      if(lost && !lost.element.isConnected && lost.owner===owner.current && slot){
+        const frame=requestAnimationFrame(()=>{
+          if(lost.owner!==owner.current || !slot.isConnected || document.activeElement!==document.body)return;
+          const fallback=previous.open
+            ? slot.closest(".workbench-panel")?.querySelector<HTMLElement>('nav button[aria-pressed="true"]')
+            : document.querySelector<HTMLElement>(".composer textarea");
+          if(fallback?.isConnected && !fallback.closest("[inert]"))fallback.focus({preventScroll:true});
+        });
+        return()=>cancelAnimationFrame(frame);
+      }
+    }
   },[presentation.active?.key,presentation.active?.mode,setOpen]);
   useEffect(()=>{if(presentation.active?.mode==="fullscreen" && (!open || tab!=="view")){beforeView.current=null;presentation.select(presentation.active.key,presentation.active.title,"inline");}},[open,tab]);
   useLayoutEffect(()=>{if(open && tab==="view" && presentation.active?.mode==="fullscreen")presentation.fullscreenSlot?.querySelector<HTMLButtonElement>("[data-view-mode=inline]")?.focus({preventScroll:true});},[open,tab,presentation.active?.key,presentation.active?.mode,presentation.fullscreenSlot]);
-  const close=()=>{if(presentation.active?.mode==="fullscreen"){const previous=beforeView.current;beforeView.current=null;setTab(previous?.tab || "git");presentation.select(presentation.active.key,presentation.active.title,"inline");}setOpen(false);requestAnimationFrame(()=>document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus());};
+  const close=()=>{
+    const panel=workbenchPanel.current;
+    const displaced=document.activeElement;
+    const expectedOwner=owner.current;
+    if(presentation.active?.mode==="fullscreen"){
+      const previous=beforeView.current;
+      beforeView.current=null;
+      setTab(previous?.tab || "git");
+      presentation.select(presentation.active.key,presentation.active.title,"inline");
+    }
+    setOpen(false);
+    if(!panel || !displaced || !panel.contains(displaced))return;
+    requestAnimationFrame(()=>{
+      if(owner.current!==expectedOwner || workbenchPanel.current!==panel || !panel.isConnected || panel.getAttribute("aria-hidden")!=="true")return;
+      const active=document.activeElement;
+      // InteractiveView may already have restored its inline opener, or the user moved on.
+      if(active!==document.body && active!==displaced)return;
+      const composer=document.querySelector<HTMLTextAreaElement>(".composer textarea");
+      if(composer?.isConnected && !composer.closest('[inert], [hidden], [aria-hidden="true"]'))composer.focus({preventScroll:true});
+    });
+  };
   return <>
     {controlledOpen===undefined && <button type="button" className="workbench-trigger" aria-label={t("工作面板")} aria-expanded={open} onClick={()=>setOpen(!open)}><GitBranch size={15}/>{t("工作面板")}</button>}
-    <section className={`workbench-panel inspector ${open?"open":""} ${tab==="view" && presentation.active?.mode==="fullscreen"?"with-view":""}`} aria-label={t("工作面板")} aria-hidden={!open || undefined} inert={!open || undefined} onKeyDown={event=>{if(event.key==="Escape" && !confirmation){event.stopPropagation();close();}}}>
+    <section ref={workbenchPanel} className={`workbench-panel inspector ${open?"open":""} ${tab==="view" && presentation.active?.mode==="fullscreen"?"with-view":""}`} aria-label={t("工作面板")} aria-hidden={!open || undefined} inert={!open || undefined} onKeyDown={event=>{if(event.key==="Escape" && !confirmation){event.stopPropagation();close();}}}>
       <header className="workbench-header"><nav aria-label={t("工作面板")} onKeyDown={event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;const buttons=[...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];const current=buttons.indexOf(document.activeElement as HTMLButtonElement);const next=event.key==="Home"?0:event.key==="End"?buttons.length-1:(current+(event.key==="ArrowRight"?1:-1)+buttons.length)%buttons.length;event.preventDefault();buttons[next]?.focus();buttons[next]?.click();}}>
         {[ ["git","Git 改动"],["file","文件"],["browser","浏览器"],["review","只读审查"],["session","运行与终端"],...(changesPanel?[["changes","AI 改动"]]:[]),...(contextPanel?[["context","上下文"]]:[]),...(activityPanel?[["activity","活动"]]:[]),...(presentation.active?.mode==="fullscreen"?[["view","交互式视图"]]:[]) ].map(([value,label])=><button type="button" key={value} className={tab===value?"active":""} aria-pressed={tab===value} onClick={()=>{setTab(value);if(value==="file")setFileVisited(true);}}>{t(label)}</button>)}
       </nav><button type="button" className="icon-button" aria-label={t("收起右侧栏")} onClick={close}><PanelRightClose size={16}/></button></header>
@@ -117,12 +174,16 @@ export function Workbench({root,sessionId,assistantId,running,onDraft,onReview,c
         <div className="workbench-toolbar"><select aria-label={t("差异范围")} value={scope} onChange={e=>{setScope(e.target.value as DiffScope);setPatch(null);setSelected(null);}}>{Object.entries(labels).map(([value,label])=><option key={value} value={value}>{t(label)}</option>)}</select>
           {scope==="round" && <select aria-label={t("AI 轮次")} value={roundId} onChange={e=>{setRoundId(e.target.value);setPatch(null);}}>{rounds.map(item=><option key={item.id} value={item.id}>{item.createdAt} · {item.id.slice(0,8)}</option>)}</select>}
           {["branch","commit"].includes(scope) && <input aria-label={t("比较基准")} value={base} onChange={e=>setBase(e.target.value)}/>}
+          {snapshot && snapshot.files.length > 0 && (() => {
+            const totals = snapshot.files.reduce((acc, item) => item.directory || item.binary ? acc : { additions: acc.additions + item.additions, deletions: acc.deletions + item.deletions }, { additions: 0, deletions: 0 });
+            return <DiffStatBadge compact additions={totals.additions} deletions={totals.deletions} title={`${snapshot.files.length} · +${totals.additions} −${totals.deletions}`} />;
+          })()}
           <button type="button" disabled={busy} onClick={()=>void refresh()} aria-label={t("刷新")}><RefreshCw size={14}/></button>
           <details className="diff-options"><summary>{t("显示选项")}</summary><div><label><input type="checkbox" checked={split} onChange={e=>setSplit(e.target.checked)}/>{t("并排")}</label><label><input type="checkbox" checked={wrap} onChange={e=>setWrap(e.target.checked)}/>{t("换行")}</label><label><input type="checkbox" checked={ignore} onChange={e=>{setIgnore(e.target.checked);setPatch(null);}}/>{t("忽略空白")}</label></div></details>
         </div>
         {snapshot?.conflicts.length ? <div role="alert" className="persistent-error">{t("存在冲突")}: {snapshot.conflicts.join(" · ")}</div>:null}
         <div className="workbench-diff-layout"><aside className="workbench-tree"><div className="workbench-search"><Search size={14}/><input aria-label={t("搜索文件")} placeholder={t("搜索文件")} value={search} onChange={e=>setSearch(e.target.value)}/></div><select aria-label={t("筛选文件状态")} value={filter} onChange={e=>setFilter(e.target.value)}><option value="">{t("全部状态")}</option>{Object.entries(statusLabels).map(([value,label])=><option key={value} value={value}>{t(label)} · {value}</option>)}</select>
-          {snapshot?.files.filter(item=>item.path.toLowerCase().includes(search.toLowerCase()) && (!filter || item.status.startsWith(filter))).map(item=><button type="button" className={selected?.path===item.path?"active":""} key={item.path} onClick={()=>void loadPatch(item)} title={item.oldPath?`${item.oldPath} → ${item.path}`:item.path}><small title={t(statusLabels[item.status[0]] || item.status)}>{t(statusLabels[item.status[0]] || item.status)}</small><span>{item.path}</span><small>{item.directory?t("目录"):item.binary?t("二进制"):`+${item.additions} −${item.deletions}`}</small></button>)}
+          {snapshot?.files.filter(item=>item.path.toLowerCase().includes(search.toLowerCase()) && (!filter || item.status.startsWith(filter))).map(item=><button type="button" className={selected?.path===item.path?"active":""} key={item.path} onClick={()=>void loadPatch(item)} title={item.oldPath?`${item.oldPath} → ${item.path}`:item.path}><small title={t(statusLabels[item.status[0]] || item.status)}>{t(statusLabels[item.status[0]] || item.status)}</small><span>{item.path}</span><small className={item.directory || item.binary ? undefined : "diff-stat-inline"}>{item.directory?t("目录"):item.binary?t("二进制"):<><b>+{item.additions}</b> <i>−{item.deletions}</i></>}</small></button>)}
           {snapshot && !snapshot.files.length && <p>{t("没有改动")}</p>}
         </aside><div className="workbench-diff" style={{whiteSpace:wrap?"pre-wrap":"pre"}}>
           {selected && patch ? <><div className="workbench-toolbar"><strong>{selected.path}</strong><button type="button" onClick={()=>void loadFile(selected.path)}><FileText size={14}/>{t("预览")}</button>{["working","staged"].includes(scope) && <><button type="button" disabled={busy || running || snapshot?.conflicts.includes(selected.path)} onClick={()=>void mutate(scope==="staged"?"unstage":"stage")}>{t(scope==="staged"?"取消暂存文件":"暂存文件")}</button>{scope==="working" && <button type="button" disabled={busy || running} onClick={()=>void mutate(selected.status==="?"?"delete":"revert")}>{t(selected.status==="?"?"删除未跟踪文件":"撤销文件")}</button>}</>}</div>
@@ -141,7 +202,7 @@ export function Workbench({root,sessionId,assistantId,running,onDraft,onReview,c
         {reviews.map(review=><article className="review-record" key={review.id}><header><strong>{review.scope}</strong><small>{review.createdAt} · {review.version.slice(0,12)}</small>{snapshot && review.version!==snapshot.version && <span>{t("发现已过期")}</span>}</header>{review.formatError && <p role="alert">{t("审查输出格式无效，请查看原文或重新审查")}</p>}{review.findings.length?review.findings.map((finding,index)=><div className="finding" key={index}><strong>{finding.priority} · {finding.title}</strong><button type="button" onClick={()=>void loadFile(finding.path,finding.line)}>{finding.path}:{finding.line}</button><p>{finding.trigger}</p><p>{t("预期")}: {finding.expected}</p><p>{t("实际")}: {finding.actual}</p><p>{t("依据")}: {finding.evidence}</p><button type="button" disabled={busy} onClick={()=>void updateFinding(review,index,"viewed")}>{t(finding.viewed?"已查看":"标为已查看")}</button><button type="button" disabled={busy} onClick={()=>void updateFinding(review,index,"resolved")}>{t(finding.resolved?"已解决":"标为已解决")}</button><button type="button" onClick={()=>onDraft(`${t("修复这个审查发现")}: ${finding.priority} ${finding.title}\n${finding.path}:${finding.line}\n${finding.trigger}\nExpected: ${finding.expected}\nActual: ${finding.actual}\nEvidence: ${finding.evidence}\nReview version: ${review.version}`)}>{t("修复加入下一轮")}</button></div>):<pre>{review.output}</pre>}{review.formatError && review.findings.length>0 && <details><summary>{t("审查原始输出")}</summary><pre>{review.output}</pre></details>}</article>)}
       </div>}
       {tab==="session" && <MarkdownTerminalSelectionContext.Provider value={commandTerminal && sameCommandOwner(commandTerminal.owner,{projectRoot:root,sessionId,assistantId})?{...commandTerminal,onSelected:()=>setCommandTerminal(current=>current===commandTerminal?null:current)}:null}>{children}</MarkdownTerminalSelectionContext.Provider>}
-      {open && tab==="browser" && <BrowserPanel key={ownerKey} root={root} sessionId={sessionId}/>}
+      {open && tab==="browser" && <BrowserPanel key={ownerKey} root={root} sessionId={sessionId} initialTabId={browserOwner.tabId} onSelectedTabChange={rememberBrowserTab}/>}
       {tab==="changes" && changesPanel}
       {tab==="context" && contextPanel}
       {tab==="activity" && activityPanel}

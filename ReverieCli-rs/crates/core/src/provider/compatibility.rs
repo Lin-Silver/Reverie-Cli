@@ -244,27 +244,6 @@ fn parse(text: &str, tools: &[Value]) -> Result<(String, BTreeMap<usize, ToolCal
     Ok((String::new(), calls))
 }
 
-async fn read_body(
-    response: &mut reqwest::Response,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = tokio::select! { biased;
-        _=cancel.cancelled()=>return Err("Run cancelled.".into()),
-        result=response.chunk()=>result.map_err(|error|format!("Provider response failed: {}",error.without_url()))?
-    } {
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err("Provider compatibility response exceeds the supported size.".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if cancel.is_cancelled() {
-        return Err("Run cancelled.".into());
-    }
-    Ok(bytes)
-}
-
 impl ProviderClient {
     pub(super) async fn compatibility_chat(
         &self,
@@ -281,7 +260,7 @@ impl ProviderClient {
         let transport = transport(model)?;
         let (body, _) = request_body(model, messages, tools)?;
         let request = self
-            .compatibility_client
+            .client
             .post(transport.address(model, false)?)
             .timeout(Duration::from_secs(
                 model["request_timeout"]
@@ -334,8 +313,7 @@ impl ProviderClient {
                         })
                 })
                 .unwrap_or(0.0);
-            // Headers alone do not prove a definite rejection: drain to framed EOF.
-            read_body(&mut response, 64 * 1024, cancel).await?;
+            read_rejection(&mut response, cancel).await?;
             if attempt == retries {
                 return Err("Provider returned HTTP 429 Too Many Requests.".into());
             }

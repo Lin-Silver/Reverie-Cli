@@ -92,6 +92,15 @@ pub(crate) fn source(config: &Value) -> Value {
     let active = records
         .iter()
         .find(|row| row["id"] == section["active_provider_id"]);
+    let selected_reasoning = active
+        .and_then(|row| {
+            row["models"]
+                .as_array()?
+                .iter()
+                .find(|model| model["id"] == row["selected_model_id"])
+        })
+        .map(|model| model["reasoning"].clone())
+        .unwrap_or_else(|| json!({"control":"none","options":[],"value":""}));
     let formats: Vec<_> = ["openai-chat", "openai-responses", "anthropic", "gemini"]
         .into_iter()
         .map(|id| json!({"id":id,"label":format_label(id),"description":""}))
@@ -99,6 +108,7 @@ pub(crate) fn source(config: &Value) -> Value {
     json!({"id":"custom","display_name":"Custom Provider","active":config["active_model_source"]=="custom",
         "selected_model_id":active.map(|row|&row["selected_model_id"]),"selected_provider_id":section["active_provider_id"],
         "models":active.map(|row|&row["models"]).cloned().unwrap_or_else(||json!([])),"config_fields":[],"catalog_live":false,
+        "selected_reasoning":selected_reasoning,
         "custom_providers":records,"custom_provider_formats":formats})
 }
 

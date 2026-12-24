@@ -1,8 +1,12 @@
-use crate::{Evidence, Result, ann, inference::LocalModels};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::{Evidence, Result, ann, catalog::begin_immediate, inference::LocalModels};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 const APPLICATION_ID: i64 = 0x52565345;
 const CONTRACT_VERSION: i64 = 1;
@@ -25,6 +29,9 @@ pub struct IndexState {
 
 pub struct Store {
     db: Connection,
+    // A second connection may publish a different workspace while this
+    // handle is open or waiting to acquire a writer. Never trust a prior check.
+    root: PathBuf,
 }
 
 fn state(db: &Connection) -> Result<IndexState> {
@@ -72,8 +79,9 @@ pub fn status(path: &Path, root: &Path) -> Result<Option<IndexState>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     db.busy_timeout(std::time::Duration::from_secs(10))?;
-    check(&db, root)?;
-    Ok(Some(state(&db)?))
+    let snapshot = db.unchecked_transaction()?;
+    check(&snapshot, root)?;
+    Ok(Some(state(&snapshot)?))
 }
 
 pub fn status_for(path: &Path, root: &Path, digest: &str) -> Result<Option<IndexState>> {
@@ -85,10 +93,11 @@ pub fn status_for(path: &Path, root: &Path, digest: &str) -> Result<Option<Index
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     db.busy_timeout(std::time::Duration::from_secs(10))?;
-    check(&db, root)?;
-    let mut state = db.query_row("SELECT id,revision,resource_digest,contract,(SELECT count(*) FROM vectors WHERE generation=g.id) FROM generations g WHERE resource_digest=?1 AND contract=?2 ORDER BY id DESC LIMIT 1",params![digest,CONTRACT_VERSION],|row|Ok(IndexState{generation:row.get(0)?,revision:row.get(1)?,resource_digest:row.get(2)?,contract_version:row.get(3)?,vectors:row.get(4)?,ann:None})).optional()?;
+    let snapshot = db.unchecked_transaction()?;
+    check(&snapshot, root)?;
+    let mut state = snapshot.query_row("SELECT id,revision,resource_digest,contract,(SELECT count(*) FROM vectors WHERE generation=g.id) FROM generations g WHERE resource_digest=?1 AND contract=?2 ORDER BY id DESC LIMIT 1",params![digest,CONTRACT_VERSION],|row|Ok(IndexState{generation:row.get(0)?,revision:row.get(1)?,resource_digest:row.get(2)?,contract_version:row.get(3)?,vectors:row.get(4)?,ann:None})).optional()?;
     if let Some(state) = &mut state {
-        state.ann = ann::state(&db, state.generation)?;
+        state.ann = ann::state(&snapshot, state.generation)?;
     }
     Ok(state)
 }
@@ -105,7 +114,7 @@ impl Store {
     ) -> Result<Self> {
         let parent = path.parent().ok_or("Semantic index has no parent.")?;
         fs::create_dir_all(parent)?;
-        let mut db = Connection::open(
+        let db = Connection::open(
             parent
                 .canonicalize()?
                 .join(path.file_name().ok_or("Semantic index needs a filename.")?),
@@ -114,7 +123,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let application: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
         if application == 0 {
-            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = begin_immediate(&db, cancelled)?;
             let application: i64 =
                 transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
             if application == 0 {
@@ -141,7 +150,8 @@ impl Store {
         }
         check(&db, root)?;
         if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 1 {
-            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = begin_immediate(&db, cancelled)?;
+            check(&transaction, root)?;
             if transaction.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?
                 == 1
             {
@@ -178,7 +188,10 @@ impl Store {
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            root: root.to_path_buf(),
+        })
     }
 
     pub fn open_readonly(path: &Path, root: &Path) -> Result<Self> {
@@ -188,24 +201,26 @@ impl Store {
         )?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         check(&db, root)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            root: root.to_path_buf(),
+        })
     }
 
-    pub fn update(
+    pub fn update<G>(
         &mut self,
         revision: i64,
         evidence: &[Evidence],
         models: &LocalModels,
         cancelled: &impl Fn() -> bool,
         progress: &impl Fn(usize, usize),
-        before_activate: &impl Fn() -> Result<()>,
+        before_activate: &impl Fn() -> Result<G>,
     ) -> Result<IndexState> {
         if cancelled() {
             return Err("Semantic indexing cancelled.".into());
         }
-        let transaction = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = begin_immediate(&self.db, cancelled)?;
+        check(&transaction, &self.root)?;
         let previous = state(&transaction)?;
         if previous.generation > 0
             && previous.revision == revision
@@ -213,7 +228,12 @@ impl Store {
             && previous.contract_version == CONTRACT_VERSION
             && ann::healthy(&transaction, previous.generation)?
         {
-            before_activate()?;
+            let _source_guard = before_activate()?;
+            if cancelled() {
+                return Err(
+                    "Semantic indexing cancelled while validating the cached generation.".into(),
+                );
+            }
             progress(evidence.len(), evidence.len());
             return Ok(previous);
         }
@@ -275,7 +295,7 @@ impl Store {
             );
         }
         ann::build(&transaction, generation, cancelled)?;
-        before_activate()?;
+        let _source_guard = before_activate()?;
         transaction.execute(
             "UPDATE semantic_state SET active=?1 WHERE id=1",
             [generation],
@@ -284,8 +304,17 @@ impl Store {
             "DELETE FROM generations WHERE id!=?1 AND id!=?2 AND id NOT IN (SELECT max(id) FROM generations GROUP BY resource_digest)",
             params![generation, previous.generation],
         )?;
+        // Return our own generation, not a later writer's post-commit state.
+        let published = state(&transaction)?;
+        // Validation and pruning can race a stop request. Keep the cancellation
+        // check inside the transaction: once committed, the new graph is active.
+        if cancelled() {
+            return Err(
+                "Semantic indexing cancelled; the previous generation remains active.".into(),
+            );
+        }
         transaction.commit()?;
-        state(&self.db)
+        Ok(published)
     }
 
     pub fn query(
@@ -317,6 +346,7 @@ impl Store {
         }
         encode(query)?;
         let transaction = self.db.unchecked_transaction()?;
+        check(&transaction, &self.root)?;
         // Old runs retain their model resource. Keep one complete generation per
         // resource digest and read it in the same SQLite snapshot as its vectors.
         let (generation, revision): (i64, i64) = transaction.query_row(
@@ -330,19 +360,21 @@ impl Store {
         if cancelled() {
             return Err("Semantic nearest-neighbor retrieval cancelled.".into());
         }
+        let mut read_evidence =
+            transaction.prepare("SELECT evidence FROM vectors WHERE id=?1 AND generation=?2")?;
         let mut results = nearest
             .keys
             .into_iter()
             .zip(nearest.distances)
             .map(|(id, distance)| {
+                if cancelled() {
+                    return Err("Semantic nearest-neighbor retrieval cancelled.".into());
+                }
                 if !distance.is_finite() {
                     return Err("Invalid semantic neighbor distance.".into());
                 }
-                let text: String = transaction.query_row(
-                    "SELECT evidence FROM vectors WHERE id=?1 AND generation=?2",
-                    params![i64::try_from(id)?, generation],
-                    |row| row.get(0),
-                )?;
+                let text: String = read_evidence
+                    .query_row(params![i64::try_from(id)?, generation], |row| row.get(0))?;
                 let mut evidence: Evidence = serde_json::from_str(&text)?;
                 evidence.revision = revision;
                 evidence.score = 1.0 - distance as f64;
@@ -359,6 +391,9 @@ impl Store {
                 .then_with(|| left.end_line.cmp(&right.end_line))
         });
         results.truncate(limit);
+        if cancelled() {
+            return Err("Semantic nearest-neighbor retrieval cancelled.".into());
+        }
         Ok(results)
     }
 }
@@ -605,6 +640,255 @@ mod tests {
             evidence.content
         );
     }
+
+    #[test]
+    fn semantic_writer_rechecks_workspace_after_lock_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("semantic.sqlite3");
+        let mut store = Store::open(&path, root.path()).unwrap();
+        let models = crate::inference::test_models();
+        let checks = std::cell::Cell::new(0);
+        let owner = Connection::open(&path).unwrap();
+        owner
+            .execute_batch("BEGIN IMMEDIATE; UPDATE semantic_state SET root='other';")
+            .unwrap();
+        let result = store.update(
+            1,
+            &[],
+            &models,
+            &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    owner.execute_batch("COMMIT").unwrap();
+                }
+                false
+            },
+            &|_, _| {},
+            &|| Ok(()),
+        );
+        assert!(owner.is_autocommit());
+        assert_eq!(
+            owner
+                .query_row("SELECT active FROM semantic_state", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("workspace identity")
+        );
+        owner
+            .execute(
+                "UPDATE semantic_state SET root=?1",
+                [root.path().to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .update(1, &[], &models, &|| false, &|_, _| {}, &|| Ok(()))
+                .unwrap()
+                .generation,
+            1
+        );
+    }
+
+    #[test]
+    fn semantic_reader_binds_owner_to_the_vector_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("semantic.sqlite3");
+        let mut writer = Store::open(&path, root.path()).unwrap();
+        let models = crate::inference::test_models();
+        writer
+            .update(1, &[], &models, &|| false, &|_, _| {}, &|| Ok(()))
+            .unwrap();
+        let reader = Store::open_readonly(&path, root.path()).unwrap();
+        let owner = Connection::open(&path).unwrap();
+        owner
+            .execute_batch("UPDATE semantic_state SET root='other';")
+            .unwrap();
+        let mut query = [0.0; 384];
+        query[0] = 1.0;
+        let err = reader
+            .query(&query, &models.bundle.digest, 10, &|| false)
+            .unwrap_err();
+        assert!(err.to_string().contains("workspace identity"), "{err}");
+    }
+
+    #[test]
+    fn migration_does_not_upgrade_a_reassigned_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("semantic.sqlite3");
+        let owner = Connection::open(&path).unwrap();
+        owner.execute_batch(SCHEMA).unwrap();
+        owner
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        owner.pragma_update(None, "user_version", 1).unwrap();
+        owner
+            .execute(
+                "INSERT INTO semantic_state(id,root) VALUES(1,?1)",
+                [root.path().to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        owner
+            .execute_batch("BEGIN IMMEDIATE; UPDATE semantic_state SET root='other';")
+            .unwrap();
+        let result = Store::open_with_cancel(&path, root.path(), &|| {
+            if !owner.is_autocommit() {
+                owner.execute_batch("COMMIT").unwrap();
+            }
+            false
+        });
+        assert!(owner.is_autocommit());
+        assert_eq!(
+            owner
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let err = result.err().expect("should reject changed workspace");
+        assert!(err.to_string().contains("workspace identity"), "{err}");
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|item| {
+            item.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("semantic-v1-before-")
+        }));
+    }
+
+    #[test]
+    fn semantic_cancels_while_waiting_for_writer_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("semantic.sqlite3");
+        let mut store = Store::open(&database, root.path()).unwrap();
+        let models = crate::inference::test_models();
+        let owner = Connection::open(&database).unwrap();
+        owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .db
+            .busy_timeout(std::time::Duration::from_millis(500))
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let error = store
+            .update(
+                1,
+                &[],
+                &models,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= 3
+                },
+                &|_, _| panic!("no progress before a write lock"),
+                &|| -> Result<()> { panic!("no activation") },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(store.db.is_autocommit());
+        assert!(!owner.is_autocommit());
+        assert_eq!(
+            status(&database, root.path()).unwrap().unwrap().generation,
+            0
+        );
+        owner.execute_batch("ROLLBACK").unwrap();
+        let first = store
+            .update(1, &[], &models, &|| false, &|_, _| {}, &|| Ok(()))
+            .unwrap();
+        assert_eq!((first.generation, first.revision), (1, 1));
+    }
+
+    #[test]
+    fn cancellation_during_final_validation_keeps_the_previous_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("semantic.sqlite3");
+        let mut store = Store::open(&database, root.path()).unwrap();
+        let models = crate::inference::test_models();
+        let digest = &models.bundle.digest;
+        // Seed one unchanged chunk: the next revision can use the existing vector
+        // without loading an external model, but must still build and activate its graph.
+        let mut evidence = Evidence {
+            file_path: "sample.md".into(),
+            start_line: 1,
+            end_line: 1,
+            content: "sample".into(),
+            content_hash: "fixed".into(),
+            revision: 1,
+            symbol: None,
+            score: 0.0,
+            sources: vec!["semantic".into()],
+        };
+        let mut vector = vec![0.0; 384];
+        vector[0] = 1.0;
+        store
+            .db
+            .execute(
+                "INSERT INTO generations(revision,resource_digest,contract) VALUES(1,?1,?2)",
+                params![digest, CONTRACT_VERSION],
+            )
+            .unwrap();
+        insert(
+            &store.db,
+            1,
+            &identity(&evidence, digest).unwrap(),
+            &evidence,
+            &encode(&vector).unwrap(),
+        )
+        .unwrap();
+        ann::build(&store.db, 1, &|| false).unwrap();
+        store
+            .db
+            .execute("UPDATE semantic_state SET active=1", [])
+            .unwrap();
+        let original = state(&store.db).unwrap().ann.unwrap().sha256;
+        evidence.revision = 2;
+        let next = [evidence];
+        let cancel = std::cell::Cell::new(false);
+        let result = store.update(2, &next, &models, &|| cancel.get(), &|_, _| {}, &|| {
+            cancel.set(true);
+            Ok(())
+        });
+        assert!(cancel.get(), "last validation was not reached");
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+
+        // Reopen independently: neither the new generation nor a half-built graph
+        // may leak into queries or replace the previous active generation.
+        let reopened = Store::open_readonly(&database, root.path()).unwrap();
+        let persisted = state(&reopened.db).unwrap();
+        assert_eq!(
+            (persisted.generation, persisted.revision, persisted.vectors),
+            (1, 1, 1)
+        );
+        assert_eq!(persisted.ann.unwrap().sha256, original);
+        assert_eq!(
+            reopened.query(&vector, digest, 1, &|| false).unwrap()[0].revision,
+            1
+        );
+        drop(reopened);
+
+        // A complete cached generation must respect the same cancellation boundary.
+        cancel.set(false);
+        let cached = store.update(1, &next, &models, &|| cancel.get(), &|_, _| {}, &|| {
+            cancel.set(true);
+            Ok(())
+        });
+        assert!(cancel.get());
+        assert!(cached.unwrap_err().to_string().contains("cancelled"));
+
+        let updated = store
+            .update(2, &next, &models, &|| false, &|_, _| {}, &|| Ok(()))
+            .unwrap();
+        assert_eq!(
+            (updated.generation, updated.revision, updated.vectors),
+            (2, 2, 1)
+        );
+        assert_eq!(
+            store.query(&vector, digest, 1, &|| false).unwrap()[0].revision,
+            2
+        );
+    }
+
     #[test]
     fn stored_vectors_and_top_k_keep_positive_negative_and_tied_neighbors() {
         let root = tempfile::tempdir().unwrap();
@@ -640,6 +924,16 @@ mod tests {
         ann::build(&store.db, 1, &|| false).unwrap();
         let mut vector = vec![0.0; 384];
         vector[0] = 1.0;
+        // The initial checks pass. Cancellation during hydration must not return a
+        // partial set, and the same snapshot must remain usable on the next call.
+        let polls = std::cell::Cell::new(0);
+        let error = store
+            .query(&vector, "model-v1", 2, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 4
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
         let results = store.query(&vector, "model-v1", 2, &|| false).unwrap();
         assert_eq!(
             results

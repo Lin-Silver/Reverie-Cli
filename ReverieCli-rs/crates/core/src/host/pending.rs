@@ -76,9 +76,8 @@ impl KernelHost {
         mut approval: Approval,
         emit: &impl Fn(Value),
     ) -> Result<()> {
-        approval.present(control, emit)?;
         let answer = approval
-            .answer(run, control, true)
+            .answer(run, control, true, emit)
             .await?
             .ok_or("Missing human decision.")?;
         run.pause_at_tool_boundary(control, emit).await?;
@@ -97,11 +96,13 @@ impl KernelHost {
     ) -> Result<()> {
         while let Some(front) = pending.front_mut() {
             let approval = &mut front.approval;
-            let decision = if !approval.presented() && run.has_grant(&approval.key)? {
+            let decision = if !approval.once_only()
+                && !approval.presented()
+                && run.has_grant(&approval.key)?
+            {
                 Ok(())
             } else {
-                approval.present(control, emit)?;
-                match approval.answer(run, control, wait).await? {
+                match approval.answer(run, control, wait, emit).await? {
                     Some(answer) => {
                         run.pause_at_tool_boundary(control, emit).await?;
                         self.validate_pending(run, &front.call, &front.args, approval)

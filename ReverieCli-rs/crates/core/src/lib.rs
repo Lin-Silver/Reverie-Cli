@@ -16,6 +16,7 @@ mod context_jobs;
 mod context_watch;
 pub mod credentials;
 mod custom_providers;
+mod file_changes;
 pub mod host;
 pub mod lsp;
 mod markets;
@@ -38,6 +39,7 @@ mod project_storage;
 mod project_storage_tests;
 pub mod provider;
 mod provider_catalog;
+mod rats;
 mod recovery;
 mod recovery_actions;
 mod request_identity;
@@ -51,6 +53,7 @@ mod skill_actions;
 mod skills;
 pub mod subagents;
 mod support_actions;
+mod token_usage;
 mod tool_schema;
 pub mod views;
 
@@ -66,6 +69,7 @@ pub struct Kernel {
     monitors: HashMap<PathBuf, context_watch::ContextMonitor>,
     skill_catalogs: HashMap<(PathBuf, String), Arc<skills::SkillCatalog>>,
     semantic: Arc<semantic_resources::SemanticResources>,
+    pub(crate) rats: Arc<rats::RatsRuntime>,
     view_session: Option<String>,
     workspace_mode: bool,
     assistant_mode: bool,
@@ -96,14 +100,36 @@ pub const ACTIONS: &[&str] = &[
     "getContextUsage",
     "getSubagents",
     "getSubagentRunLog",
+    "ratsState",
+    "ratsStateCached",
+    "ratsDefineCustomProvider",
+    "ratsRemoveCustomProvider",
+    "ratsRegisterProvider",
+    "ratsAddEngine",
+    "ratsRemoveRoot",
+    "ratsSetProviderEnabled",
+    "ratsSetEnabled",
+    "ratsDescribe",
+    "ratsTasks",
+    "ratsTaskStatus",
+    "ratsTaskEvents",
+    "ratsTaskCancel",
+    "ratsTaskLogs",
+    "getTokenStatistics",
+    "exportTokenStatistics",
+    "setTokenPrice",
+    "getFileChanges",
     "getRecovery",
     "rollbackCheckpoint",
     "stopPrompt",
+    "steerPrompt",
+    "discardPendingSteering",
     "pausePrompt",
     "continuePrompt",
     "resolveApproval",
     "resolveUserInput",
     "listTools",
+    "callPluginTool",
     "listPlugins",
     "refreshPlugins",
     "inspectPlugin",
@@ -167,6 +193,7 @@ pub const ACTIONS: &[&str] = &[
     "stopMarketRefresh",
     "getModelSources",
     "refreshModelSources",
+    "probeProviders",
     "listApiKeyEnvironmentVariables",
     "revealProviderSecret",
     "selectModel",
@@ -192,8 +219,10 @@ pub const ACTIONS: &[&str] = &[
     "setSetting",
     "listSessions",
     "searchSessions",
+    "previewProjectDataDeletion",
     "listCommands",
     "resolveComputerImage",
+    "resolveGeneratedMedia",
     "createSession",
     "getSession",
     "renameSession",
@@ -227,6 +256,10 @@ impl Kernel {
         let semantic = Arc::new(semantic_resources::SemanticResources::new(
             app_root.join(".reverie/resources/semantic"),
         ));
+        let rats = Arc::new(
+            rats::RatsRuntime::open(&app_root)
+                .map_err(|error| io::Error::other(error.to_string()))?,
+        );
         Ok(Self {
             project_root,
             app_root,
@@ -237,6 +270,7 @@ impl Kernel {
             monitors: HashMap::new(),
             skill_catalogs: HashMap::new(),
             semantic,
+            rats,
             view_session: None,
             workspace_mode: false,
             assistant_mode: false,
@@ -361,6 +395,12 @@ impl Kernel {
     }
 
     pub fn context_status(&self) -> Value {
+        // Sample progress before the indexes: a completed watcher cycle must
+        // not be advertised alongside index metadata from before its commit.
+        let watcher = self
+            .monitors
+            .get(&self.project_data_dir)
+            .map(|monitor| monitor.status());
         let mut status=match self.contexts.get(&self.project_data_dir) {
             Some(context) => match context.try_lock() {
                 Ok(context) => context.status().unwrap_or_else(|error|json!({"ready":false,"available":true,"backend":"rust","error":error.to_string()})),
@@ -377,8 +417,8 @@ impl Kernel {
             None => json!({"ready":false,"indexing":false,"files":0,"symbols":0,"backend":"rust","progress":0.0,"label":"On demand","automatic_retrieval":true,"available":true,"semantic":{"available":false,"status":"resource_not_installed"}}),
         };
         status["semantic"] = self.semantic.status();
-        if let Some(monitor) = self.monitors.get(&self.project_data_dir) {
-            status["watcher"] = monitor.status();
+        if let Some(watcher) = watcher {
+            status["watcher"] = watcher;
         }
         status
     }
@@ -551,6 +591,9 @@ impl Kernel {
     }
 
     fn handle(&mut self, action: &str, payload: &Value) -> Result<(&'static str, Value)> {
+        if ACTIONS.contains(&action) && action.starts_with("rats") {
+            return self.dispatch_rats_action(action, payload);
+        }
         if action == "hello" {
             return Ok((
                 "ready",
@@ -558,6 +601,7 @@ impl Kernel {
             ));
         }
         if action == "shutdown" {
+            self.rats.shutdown()?;
             return Ok(("shutdown", json!({})));
         }
         if !ACTIONS.contains(&action) {
@@ -569,6 +613,32 @@ impl Kernel {
                 json!({"names":models::api_key_environment_names()}),
             ));
         }
+        // A read must never switch the active workspace or assistant on behalf of a link.
+        if action == "resolveGeneratedMedia" {
+            return self.resolve_generated_media(payload);
+        }
+        if matches!(
+            action,
+            "getTokenStatistics" | "exportTokenStatistics" | "setTokenPrice"
+        ) {
+            return self.handle_token_usage(action, payload);
+        }
+        if action == "getFileChanges" {
+            return self.handle_file_changes(payload);
+        }
+        if action == "discardPendingSteering" {
+            return self.handle_discard_pending_steering(payload);
+        }
+        if action == "searchSessions" {
+            return self.handle_session_search(payload);
+        }
+        if action == "exportSession" {
+            return self.handle_session_export(payload);
+        }
+        if action == "previewProjectDataDeletion" {
+            return self.preview_project_data_deletion(payload);
+        }
+        self.preflight_transcript_mutation(action, payload)?;
         self.configure_assistant(payload)?;
         if let Some(root) = payload["projectRoot"].as_str() {
             self.configure_project(root)?;
@@ -583,9 +653,7 @@ impl Kernel {
             "getView" | "setViewState" | "updateViewModelContext" => {
                 self.handle_views(action, payload)
             }
-            "searchSessions" | "listCommands" | "resolveComputerImage" => {
-                self.handle_support(action, payload)
-            }
+            "listCommands" | "resolveComputerImage" => self.handle_support(action, payload),
             "listPlugins" | "refreshPlugins" => Ok((
                 "plugins",
                 json!({"plugins":plugins::PluginStore::new(&self.app_root)?.state(Some(&self.project_root))?}),
@@ -754,14 +822,19 @@ impl Kernel {
                     self.session_store()?.mark_read(&id)?;
                 }
                 let skills = self.skills_state(Some(&id), false)?;
+                let mut page = serde_json::to_value(page)?;
+                if !self.assistant_mode && payload["before"].is_null() {
+                    let pending = self.session_store()?.unsent_steering(&id)?;
+                    if !pending.is_empty() {
+                        page["pending_steering"] = json!(pending);
+                    }
+                }
                 Ok((
                     "session",
                     json!({"session":page,"sessions":self.session_store()?.list()?,"skills":skills}),
                 ))
             }
-            "forkSession" | "rewindSession" | "exportSession" => {
-                self.handle_transcript(action, payload)
-            }
+            "forkSession" | "rewindSession" => self.handle_transcript(action, payload),
             "renameSession" => {
                 let id = string(payload, "sessionId")?;
                 self.session_store()?.rename(id, string(payload, "name")?)?;
@@ -1224,4 +1297,113 @@ fn string<'a>(payload: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("{key} is required.").into())
+}
+
+#[cfg(test)]
+mod rats_dispatch_contract_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, tempfile::TempDir, Kernel) {
+        let project = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let kernel = Kernel::with_app_root(project.path().into(), app.path().into()).unwrap();
+        (project, app, kernel)
+    }
+
+    fn cached_request(id: Value) -> Request {
+        Request {
+            id,
+            action: "ratsStateCached".into(),
+            payload: json!({}),
+        }
+    }
+
+    fn assert_cached_reply(reply: &Reply, id: &Value) {
+        assert_eq!(reply.id.as_ref(), Some(id));
+        assert_eq!(reply.kind, "rats.state");
+        assert!(reply.fields.get("rats").is_some());
+    }
+
+    fn assert_bounded_error(reply: &Reply, id: &Value) {
+        assert_eq!(reply.id.as_ref(), Some(id));
+        assert_eq!(reply.kind, "error");
+        let error = reply.fields["error"].as_str().expect("error text");
+        assert!(!error.is_empty());
+        assert!(
+            error.len() <= 256,
+            "RATS error exceeded the bounded envelope"
+        );
+        assert!(!error.contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn direct_kernel_handle_returns_cached_state_kind_and_fields() {
+        let (_project, _app, mut kernel) = fixture();
+        let (kind, fields) = kernel.handle("ratsStateCached", &json!({})).unwrap();
+        assert_eq!(kind, "rats.state");
+        assert!(fields.get("rats").is_some());
+    }
+
+    #[test]
+    fn direct_kernel_dispatch_preserves_cached_state_request_id_and_kind() {
+        let (_project, _app, mut kernel) = fixture();
+        let id = json!({"sdk":"rats-cached","sequence":7});
+        let reply = kernel.dispatch(cached_request(id.clone()));
+        assert_cached_reply(&reply, &id);
+    }
+
+    #[tokio::test]
+    async fn kernel_host_dispatch_preserves_cached_state_request_id_and_kind() {
+        let (_project, _app, kernel) = fixture();
+        let host = host::KernelHost::new(kernel);
+        let id = json!({"sdk":"rats-host","sequence":8});
+        let reply = host
+            .dispatch(cached_request(id.clone()), Arc::new(|_| {}))
+            .await;
+        assert_cached_reply(&reply, &id);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_keeps_cached_rats_state_available() {
+        let (_project, _app, kernel) = fixture();
+        let host = host::KernelHost::new(kernel);
+        host.cancel_all();
+        let id = json!("after-cancel-all");
+        let reply = host
+            .dispatch(cached_request(id.clone()), Arc::new(|_| {}))
+            .await;
+        assert_cached_reply(&reply, &id);
+    }
+
+    #[tokio::test]
+    async fn malformed_rats_payload_returns_bounded_errors_without_echoing_input() {
+        let (_project, _app, mut kernel) = fixture();
+        let malformed = json!({"root":{"sentinel":"synthetic-secret"}});
+        let direct = kernel.handle("ratsRemoveRoot", &malformed).unwrap_err();
+        assert!(direct.to_string().len() <= 256);
+        assert!(!direct.to_string().contains("synthetic-secret"));
+
+        let id = json!("malformed-direct-dispatch");
+        let reply = kernel.dispatch(Request {
+            id: id.clone(),
+            action: "ratsRemoveRoot".into(),
+            payload: malformed.clone(),
+        });
+        assert_bounded_error(&reply, &id);
+
+        let (_project, _app, kernel) = fixture();
+        let host = host::KernelHost::new(kernel);
+        let id = json!("malformed-host-dispatch");
+        let reply = host
+            .dispatch(
+                Request {
+                    id: id.clone(),
+                    action: "ratsRemoveRoot".into(),
+                    payload: malformed,
+                },
+                Arc::new(|_| {}),
+            )
+            .await;
+        assert_bounded_error(&reply, &id);
+    }
 }

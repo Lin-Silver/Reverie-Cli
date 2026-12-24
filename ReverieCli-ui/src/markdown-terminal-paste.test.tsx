@@ -8,12 +8,13 @@ import type { TerminalRecord } from "../electron/session-workspace";
 
 const device = vi.hoisted(() => ({ key: undefined as ((event: KeyboardEvent) => boolean) | undefined }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
-  cols = 80; rows = 24; options = {}; host?: HTMLElement;
+  cols = 80; rows = 24; options = {}; host?: HTMLElement; input?: (data: string) => void;
   open(host: HTMLElement) { this.host = host; }
   loadAddon() {} focus() {} dispose() { if (this.host) this.host.textContent = ""; } clear() {}
   write(text: string) { if (this.host) this.host.textContent += text; }
   hasSelection() { return false; } getSelection() { return ""; }
-  onData() { return { dispose() {} }; }
+  onData(callback: (data: string) => void) { this.input = callback; return { dispose() {} }; }
+  paste(text: string) { this.input?.(text.replace(/\r?\n/g, "\r")); }
   onSelectionChange() { return { dispose() {} }; }
   attachCustomKeyEventHandler(callback: (event: KeyboardEvent) => boolean) { device.key = callback; }
 } }));
@@ -102,12 +103,12 @@ describe.each([
     expect(writes()).toEqual([]);
     expect(screen.queryByRole("alert")).toBeNull();
   });
-  it("preserves exact text and one manual write while the same terminal is still active", async () => {
+  it("preserves content through terminal newline normalization and one manual write while the same terminal is still active", async () => {
     let finish!: (value: string) => void;
     readText.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     render(pane(owner)); await loaded(); paste();
     await act(async () => finish(pasted));
-    expect(writes()).toEqual([["terminal-write", { ...owner, id: "second", data: pasted }]]);
+    expect(writes()).toEqual([["terminal-write", { ...owner, id: "second", data: "printf '%s' '中文 \\ path'\r" }]]);
     expect(readText).toHaveBeenCalledTimes(1);
     expect(workbench.mock.calls.filter(([operation]) => ["terminal-run-block", "terminal-create", "terminal-close"].includes(operation))).toEqual([]);
   });

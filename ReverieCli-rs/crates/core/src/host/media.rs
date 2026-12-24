@@ -52,6 +52,38 @@ fn public_outcome(outcome: &media::MediaOutcome) -> Value {
     models::public_view(&projected)
 }
 
+impl Kernel {
+    /// Read an original generated file in this restored workspace. The caller
+    /// must consume these bytes directly, without reopening the displayed path.
+    pub(crate) fn read_generated_media(
+        &mut self,
+        session: &str,
+        run: &str,
+        call: &str,
+        relative_path: &str,
+    ) -> Result<(media::MediaArtifact, Vec<u8>)> {
+        let (identity, function, saved) = self.saved_media_call(session, run, call)?;
+        let outcome = media::read_call(&identity)?.ok_or("Original media call is missing.")?;
+        let artifact = media::completed_artifact(&outcome, &function, relative_path)?;
+        if saved != serde_json::to_value(completed_result(&outcome))? {
+            return Err("Saved public result differs from the original media call.".into());
+        }
+        let bytes = media::read_artifact(&identity, artifact)?;
+        Ok((artifact.clone(), bytes))
+    }
+}
+
+fn completed_result(outcome: &media::MediaOutcome) -> ToolResult {
+    let kind = match outcome.kind {
+        MediaKind::Image => "image",
+        MediaKind::Video => "video",
+    };
+    ToolResult::ok(
+        format!("Generated {} {kind} artifact(s).", outcome.artifacts.len()),
+        json!({"delivery":delivery(outcome.delivery),"media":public_outcome(outcome)}),
+    )
+}
+
 impl KernelHost {
     pub(super) async fn media_tool(
         &self,
@@ -118,26 +150,17 @@ impl KernelHost {
                 return Ok(result);
             }
         };
-        let kind = match outcome.kind {
-            MediaKind::Image => "image",
-            MediaKind::Video => "video",
-        };
-        let mut result = if outcome.status == MediaStatus::Completed {
-            ToolResult::ok(
-                format!("Generated {} {kind} artifact(s).", outcome.artifacts.len()),
-                Value::Null,
-            )
-        } else {
-            ToolResult::fail(
-                outcome
-                    .issue
-                    .as_ref()
-                    .map(|issue| issue.code.as_str())
-                    .unwrap_or("Media generation did not complete."),
-            )
-        };
+        if outcome.status == MediaStatus::Completed {
+            return Ok(completed_result(&outcome));
+        }
+        let mut result = ToolResult::fail(
+            outcome
+                .issue
+                .as_ref()
+                .map(|issue| issue.code.as_str())
+                .unwrap_or("Media generation did not complete."),
+        );
         result.status = match outcome.status {
-            MediaStatus::Completed => "success",
             MediaStatus::Cancelled => "cancelled",
             MediaStatus::TimedOut => "timeout",
             MediaStatus::Interrupted => "interrupted",

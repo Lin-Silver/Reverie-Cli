@@ -17,6 +17,16 @@ Adapted from the img2threejs project (Apache-2.0; see [attribution.md](reference
 4. Create `state.json` before any geometry. Its contract is in [render-review.md](references/render-review.md); it is the only record of which passes are locked, so a later pass must never quietly rewrite an earlier pass's numbers.
 5. Stand up the render harness once. A pass that cannot be rendered cannot be reviewed, and a pass that cannot be reviewed cannot be locked.
 
+## Choose and record the reference route
+
+Record the admitted inputs, intended deliverable, selected route and review owner in the pass ledger. Use the procedural route for this factory. A request for generator-based textured GLB delivery needs a separate, approved workflow. A pending route, a 2D substitute or an unreviewed candidate cannot count as delivery. Compare only candidates reviewed against the same views and constraints. If none pass, stop and report the gaps.
+
+A user-provided **GLB reference** may supplement the photos. Use the independent rendering and region checks in [render-review.md](references/render-review.md). Do not import its geometry or materials into the factory.
+
+For a single image of an isolated object and a request for editable code, work locally from that image. Record what is visible and mark unseen features as inferred or unknown. Obtain permission before consulting another reference or using a remote provider. For a measurement-only request, establish the allowed local tools before reading the image. Keep it out of model vision, crops, pixel logs and network requests. Mark unavailable measurements as unmeasured.
+
+Keep dimensions editable per part. Inspect stepped rims in section, model plate openings as actual cutouts, and expose the count and phase of repeated radial details. Check fastener centres and axes against an independent datum. Review both directions of contact at each exported pose. A few static poses cannot establish continuous clearance. Leave an asset in draft if any required review fails.
+
 ## Locked pass order
 
 Run the passes in order and never skip forward. Each has an entry gate, a deliverable, and an exit gate; a pass that fails its exit gate is re-run, not waived. Per-pass gates are in [pass-pipeline.md](references/pass-pipeline.md).
@@ -34,7 +44,7 @@ Run the passes in order and never skip forward. Each has an entry gate, a delive
 
 A pass is finished only once a render exists and has been compared against the reference:
 
-1. Serve the harness, then capture it with `browser_controler` — `browser_session_start(background=true, minimized=true, activate=false)` followed by `devtools_screenshot(full_page=true)` — and read `devtools_console` for shader and runtime errors.
+1. Run the approved harness, capture each review view and collect the console and shader logs as described in [render-review.md](references/render-review.md).
 2. Put the screenshot beside the reference and score this pass's criteria only. Do not grade pass 3 on its materials.
 3. Record the verdict, the numeric scores, and the outstanding fixes in `state.json`.
 4. **Fail closed.** Any unmet criterion, any console error, any blank or black render blocks the lock. Fix, re-render, re-review.
@@ -54,6 +64,4 @@ The camera set and the scoring rubric are in [render-review.md](references/rende
 
 ## Related surfaces
 
-- `blender_modeling_workbench` when the user wants a Blender-authored mesh export instead of Three.js code.
-- `reverie_engine` and `game_modeling_workbench` when the target is a Reverie-Gamer runtime asset rather than a web scene.
-- `browser_controler` for every render, screenshot, and console check this skill performs.
+Use the current `browser` adapter for visible page interaction where available. Verify tool availability separately for Blender or game-runtime exports. Do not claim an unavailable export.

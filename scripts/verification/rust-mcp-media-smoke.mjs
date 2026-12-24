@@ -21,6 +21,9 @@ const imageBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP
 const audioBase64 = Buffer.from('RIFFfixture-audio-WAVEfmt-data').toString('base64');
 const blobBase64 = Buffer.from('embedded-binary-do-not-persist').toString('base64');
 const privateMetadata = 'mcp-private-metadata-must-not-escape';
+// Only the top-level structuredContent is arbitrary business data (including
+// fields named _meta). Use a different canary for private protocol metadata.
+const audioBusiness = {kind: 'audio', nested: {_meta: {business: 'public-audio-field'}, retained: true}};
 const transports = ['openai-chat', 'openai-responses', 'anthropic', 'gemini'];
 const checks = [];
 const requests = [];
@@ -112,7 +115,15 @@ const server = http.createServer(async (request, response) => {
           await delay(30);
           result = {content: [{type: 'text', text: 'Image result text😀'}, {type: 'image', mimeType: 'image/png', data: imageBase64, _meta: {private: privateMetadata}},
             {type: 'resource', resource: {uri: 'fixture://embedded', mimeType: 'application/octet-stream', blob: blobBase64}}], structuredContent: {kind: 'image', retained: true}, _meta: {private: privateMetadata}};
-        } else if (name === 'audio') result = {content: [{type: 'text', text: 'Audio result text😀'}, {type: 'audio', mimeType: 'audio/wav', data: audioBase64}], structuredContent: {kind: 'audio', nested: {_meta: {private: privateMetadata}, retained: true}}};
+        } else if (name === 'audio') result = {
+          content: [
+            {type: 'text', text: 'Audio result text😀', _meta: {private: privateMetadata}},
+            {type: 'audio', mimeType: 'audio/wav', data: audioBase64, _meta: {private: privateMetadata}},
+          ],
+          structuredContent: audioBusiness,
+          _meta: {private: privateMetadata},
+          future: {structuredContent: {_meta: {private: privateMetadata}}},
+        };
         else if (name === 'error') result = {isError: true, content: [{type: 'text', text: 'Fixture tool refused its operation.'}, {type: 'image', mimeType: 'image/png', data: imageBase64}, {type: 'audio', mimeType: 'audio/wav', data: audioBase64}], _meta: {private: privateMetadata}};
         else throw new Error('Unexpected MCP tool ' + name);
       } else throw new Error('Unexpected MCP method ' + body.method);
@@ -179,6 +190,10 @@ const server = http.createServer(async (request, response) => {
       assert.equal(result.success, !phase.error);
       if (!phase.error) {
         assert.equal(result.data.mcp.structuredContent.retained || result.data.mcp.structuredContent.nested?.retained, true);
+        if (delivery.id.endsWith('-audio')) {
+          assert.deepEqual(result.data.mcp.structuredContent, audioBusiness);
+          assert.deepEqual(result.data.mcp.future.structuredContent, {});
+        }
         assert(result.data.mcp.content.every(part => !('data' in part) && !(part.resource && 'blob' in part.resource)));
       }
       deliveredContents.set(delivery.id, delivery.content);

@@ -81,6 +81,50 @@ describe("session cache", () => {
     expect(cache.get("b")).toBeUndefined();
   });
 
+  it("keeps two case-distinct POSIX project transcripts and eviction owners independent", () => {
+    const cache = new SessionCache();
+    const upper = session("shared-id", "Upper project");
+    const lower = session("shared-id", "Lower project");
+    cache.set(upper, "/work/Alpha");
+    cache.set(lower, "/work/alpha");
+
+    expect(cache.get("shared-id", "/work/Alpha")).toBe(upper);
+    expect(cache.get("shared-id", "/work/alpha")).toBe(lower);
+    expect(cache.get("shared-id", "/work/ALPHA")).toBeUndefined();
+    expect(cache.size).toBe(2);
+    expect(cache.get("shared-id")).toBeUndefined();
+
+    // Removing one cached projection must never remove the other owner.
+    cache.delete("shared-id", "/work/Alpha");
+    expect(cache.get("shared-id", "/work/Alpha")).toBeUndefined();
+    expect(cache.get("shared-id", "/work/alpha")).toBe(lower);
+    expect(cache.size).toBe(1);
+  });
+
+  it("preserves case for opaque workspace metadata identifiers", () => {
+    const cache = new SessionCache();
+    const upper = { ...session("same", "First"), metadata: { workspace_id: "ScopeA" } };
+    const lower = { ...session("same", "Second"), metadata: { workspace_id: "scopea" } };
+    cache.set(upper);
+    cache.set(lower);
+    expect(cache.get("same", "ScopeA")).toBe(upper);
+    expect(cache.get("same", "scopea")).toBe(lower);
+    expect(cache.get("same")).toBeUndefined();
+  });
+
+  it("retains existing case-insensitive behavior for explicit Windows path spellings", () => {
+    const cache = new SessionCache();
+    const win = session("win", "Drive path");
+    const unc = session("unc", "Network-path spelling"); // Strings only; no filesystem access.
+    cache.set(win, "C:\\Work\\Alpha");
+    cache.set(unc, "\\\\Server\\Share\\Alpha");
+    expect(cache.get("win", "c:\\work\\alpha")).toBe(win);
+    expect(cache.get("unc", "\\\\server\\share\\alpha")).toBe(unc);
+    cache.delete("win", "c:\\WORK\\ALPHA");
+    expect(cache.get("win", "C:\\Work\\Alpha")).toBeUndefined();
+    expect(cache.get("unc", "\\\\Server\\Share\\Alpha")).toBe(unc);
+  });
+
   it("holds enough transcripts for a realistic switching pattern by default", () => {
     const cache = new SessionCache();
     for (let index = 0; index < SESSION_CACHE_LIMIT; index += 1) cache.set(session(`s${index}`));

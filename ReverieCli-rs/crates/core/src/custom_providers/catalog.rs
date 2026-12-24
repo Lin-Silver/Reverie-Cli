@@ -109,7 +109,7 @@ pub(crate) async fn fetch(
     Ok(models)
 }
 
-async fn fetch_uncached(
+pub(crate) async fn fetch_uncached(
     record: &Value,
     proxy: &str,
     cancel: &CancellationToken,
@@ -180,9 +180,37 @@ async fn fetch_uncached(
         if pages.len() >= 1000 || !pages.insert(next.to_owned()) {
             return Err(invalid("Gemini catalog pagination did not progress").into());
         }
+        let options: Vec<_> = address
+            .query_pairs()
+            .filter(|(key, _)| key != "pageToken")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
         address
             .query_pairs_mut()
             .clear()
+            .extend_pairs(options)
             .append_pair("pageToken", next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_catalog_normalizes_only_documented_pagination_parameters() {
+        let record = json!({"format":"gemini","base_url":
+            "https://fixture.invalid/team/v1alpha2/models/?pageSize=7&pageToken=a%2B%2Fb&pageToken=stale&key=not-a-key#fragment"
+        });
+        assert_eq!(
+            models_url(&record).unwrap(),
+            "https://fixture.invalid/team/v1alpha2/models?pageSize=7&pageToken=a%2B%2Fb"
+        );
+        let default_version =
+            json!({"format":"gemini","base_url":"https://fixture.invalid/team?pageSize=1"});
+        assert_eq!(
+            models_url(&default_version).unwrap(),
+            "https://fixture.invalid/team/v1beta/models?pageSize=1"
+        );
     }
 }

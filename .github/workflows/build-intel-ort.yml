@@ -1,0 +1,99 @@
+name: Build Intel macOS ONNX Runtime 1.31.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_deployment_target:
+        description: "macOS deployment target (e.g. 13.3)"
+        required: false
+        default: "13.3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-intel-ort-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-intel-ort:
+    name: Build and verify Intel macOS ORT 1.31.0 (x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Ensure CMake and Ninja are installed
+        shell: bash
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+      - name: Checkout pinned ONNX Runtime v1.31.0 source tree
+        shell: bash
+        run: |
+          ort_src="${RUNNER_TEMP}/onnxruntime-src"
+          rm -rf "${ort_src}"
+          git clone --branch v1.31.0 --depth 1 https://github.com/microsoft/onnxruntime.git "${ort_src}"
+          git -C "${ort_src}" submodule update --init --depth 1 \
+            cmake/external/emsdk \
+            cmake/external/libprotobuf-mutator \
+            cmake/external/onnx
+      - name: Verify pinned ORT source commit and submodules
+        shell: bash
+        run: node scripts/resources/ort-macos-intel.mjs source "${RUNNER_TEMP}/onnxruntime-src"
+      - name: Build Intel macOS ORT 1.31.0 and verify dylib + CMake archives
+        shell: bash
+        env:
+          MACOS_DEPLOYMENT_TARGET: ${{ inputs.macos_deployment_target }}
+        run: |
+          ort_out="${RUNNER_TEMP}/intel-ort-out"
+          rm -rf "${ort_out}"
+          node scripts/resources/ort-macos-intel.mjs build \
+            "${RUNNER_TEMP}/onnxruntime-src" \
+            "${ort_out}" \
+            "${MACOS_DEPLOYMENT_TARGET}"
+      - name: Verify receipt digest and record checksum summary
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import crypto from "node:crypto";
+            import fs from "node:fs";
+            import path from "node:path";
+            import { verifiedIntelOrtInputs } from "./scripts/resources/ort-macos-intel.mjs";
+
+            const outDir = path.join(process.env.RUNNER_TEMP, "intel-ort-out");
+            const receiptPath = path.join(outDir, "intel-ort.json");
+            const receiptSha256 = crypto.createHash("sha256").update(fs.readFileSync(receiptPath)).digest("hex");
+            const { files, provenance } = verifiedIntelOrtInputs(receiptPath, receiptSha256);
+            fs.writeFileSync(path.join(outDir, "intel-ort.json.sha256"), `${receiptSha256}  intel-ort.json\n`, "utf8");
+            const summary = [
+              "## Intel macOS ORT 1.31.0 Build Verification",
+              `- Deployment target: \`${provenance.deployment_target}\``,
+              `- Receipt SHA-256: \`${receiptSha256}\``,
+              `- Dylib SHA-256: \`${provenance.files["libonnxruntime.dylib"]}\``,
+              `- Verified files: ${files.map(file => `\`${file.name}\``).join(", ")}`,
+            ].join("\n") + "\n";
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
+            }
+            console.log(JSON.stringify({
+              receipt: receiptPath,
+              sha256: receiptSha256,
+              dylib_sha256: provenance.files["libonnxruntime.dylib"],
+            }));
+          '
+      - name: Upload verified Intel ORT receipt and dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-ort-1.31.0-macos-x64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/intel-ort-out/intel-ort.json
+            ${{ runner.temp }}/intel-ort-out/intel-ort.json.sha256
+            ${{ runner.temp }}/intel-ort-out/libonnxruntime.dylib
+            ${{ runner.temp }}/intel-ort-out/LICENSE
+            ${{ runner.temp }}/intel-ort-out/ThirdPartyNotices.txt
+            ${{ runner.temp }}/intel-ort-out/deps.txt
+          if-no-files-found: error

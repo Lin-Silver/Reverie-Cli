@@ -41,11 +41,14 @@ function readback(chapter) {
   const raw = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e',
     'import fs from "node:fs";const s=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(s));', statePath], {encoding: 'utf8'}));
   assert.equal(raw.novel_id, id); assert.equal(raw.completed_chapters, chapter);
+  assert.equal(raw.chapter_target_chars, 10000); assert.equal(raw.chapter_minimum_chars, 3000);
+  assert.equal(raw.chapter_maximum_chars, 20000);
   const reader = path.join(project, `novel/${id}`), managed = path.join(project, `novels/${id}`);
   for (let index = 1; index <= chapter; index++) {
     const suffix = String(index).padStart(4, '0'), md = fs.readFileSync(path.join(managed, `chapters/chapter-${suffix}.md`));
     const record = raw.chapters[String(index)]; assert.equal(record.sha256, sha(md));
-    assert(record.chars >= 5000); assert.equal(typeof record.han_chars, 'number');
+    assert(record.chars >= 5000); assert(record.chars <= 20000); // Literary sample contract.
+    assert.equal(typeof record.han_chars, 'number');
     if (chapterHashes[index - 1]) assert.equal(sha(md), chapterHashes[index - 1], 'A later style change must not rewrite earlier chapters');
     else chapterHashes.push(sha(md));
     const prose = md.toString('utf8').split('\n').slice(2).join('\n').trimEnd();
@@ -63,7 +66,7 @@ try {
   for (let index = 1; index <= item.chapters.length; index++) {
     const chapter = item.chapters[index - 1], cards = index < 3 ? item.multi : ['commercial-serial-engagement'];
     const selection = await request('wstyleCommand', {sessionId: session, args: `use ${cards.join(' ')} --global`}); assert.equal(selection.success, true, JSON.stringify(selection));
-    const prompt = (index === 1 ? `这是获授权的隔离创作验收。创建原生小说项目 novel_id=${id}，标题“复课之前”，明确为30000字中篇练习，共3章，每章目标10000非空白字符，提交硬下限5000。保留原始brief并配置完整五份设定文档。` : `继续原生项目 ${id}，从磁盘context/status恢复，不重建或覆盖先前原文。`) +
+    const prompt = (index === 1 ? `这是获授权的隔离创作验收。创建原生小说项目 novel_id=${id}，标题“复课之前”，明确为30000字中篇练习，共3章，每章目标10000非空白字符，原生提交硬下限3000、上限20000；本次文学验收每章至少5000字。保留原始brief并配置完整五份设定文档。` : `继续原生项目 ${id}，从磁盘context/status恢复，不重建或覆盖先前原文。`) +
       `\n原始设定：${item.premise}\n不可变事实：\n${item.facts.map(fact => '- ' + fact).join('\n')}\n` +
       `全三章规划：${JSON.stringify(item.chapters)}\n本轮仅完成第${index}章“${chapter.title}”。章节大纲：${chapter.outline}\n关系推进：${chapter.relationship}\n` +
       '先通过serial_novel准备合法完整控制卡，再写完整原创正文并通过原生commit_chapter提交；长度不足仅append_content，其他缺陷完整修订，三次失败后实质重整控制卡。不要填充或复制前文，不提前写下一章。不要用自述、Token预算或工具成功代替磁盘正文。当前轮结束于本章实际提交并审计，未满足总目标时不complete。';

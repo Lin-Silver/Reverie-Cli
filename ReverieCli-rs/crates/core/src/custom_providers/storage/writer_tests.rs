@@ -35,10 +35,7 @@ fn provider(id: &str) -> Value {
 
 impl Fixture {
     fn new(layouts: &[&str]) -> Self {
-        let temp = tempfile::Builder::new()
-            .prefix("c1-write-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
+        let temp = crate::custom_providers::test_directory("c1-write-");
         let root = fs::canonicalize(temp.path()).unwrap();
         let store = ConfigStore::at(root.join("workspace/.reverie/config.json"));
         let legacy = root.join("app/.reverie/profiles");
@@ -387,10 +384,7 @@ fn custom_c1_historic_records_above_cap_are_all_migrated_without_truncation() {
 
 #[test]
 fn custom_c1_raw_byte_restoration_requires_preserving_bom_and_format() {
-    let root = tempfile::Builder::new()
-        .prefix("raw-restore-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .unwrap();
+    let root = crate::custom_providers::test_directory("raw-restore-");
     let path = root.path().join("原字节😀.json");
     let original = b"\xef\xbb\xbf{ \"future\" : [ 1, 2 ] }\r\n";
     fs::write(&path, b"{}").unwrap();
@@ -672,10 +666,7 @@ fn custom_c1_cancelled_before_commit_does_not_backup_or_change_originals() {
 fn custom_c1_cancelled_after_profiles_commit_is_pending_and_original_index_stays() {
     use std::{
         os::windows::fs::OpenOptionsExt,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::atomic::{AtomicBool, Ordering},
     };
     let fixture = Fixture::new(&["L1", "L3"]);
     let snapshot = fixture.store.custom_snapshot(&fixture.legacy).unwrap();
@@ -685,32 +676,29 @@ fn custom_c1_cancelled_after_profiles_commit_is_pending_and_original_index_stays
         .share_mode(1 | 2)
         .open(&fixture.store.path)
         .unwrap();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let from_thread = cancel.clone();
+    let observed = AtomicBool::new(false);
     let backups = fixture.store.path.parent().unwrap().join("backups");
-    let notifier = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if let Ok(entries) = fs::read_dir(&backups) {
-                for entry in entries.flatten() {
-                    if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("custom-transaction-")
-                        && fs::read(entry.path())
-                            .ok()
-                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                            .is_some_and(|value| value["phase"] == "profiles_committed")
-                    {
-                        from_thread.store(true, Ordering::Release);
-                        return;
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+    let cancel = || {
+        if observed.load(Ordering::Acquire) {
+            return true;
         }
-        panic!("Did not observe profile commit");
-    });
+        let committed = fs::read_dir(&backups).ok().is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("custom-transaction-")
+                    && fs::read(entry.path())
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|value| value["phase"] == "profiles_committed")
+            })
+        });
+        if committed {
+            observed.store(true, Ordering::Release);
+        }
+        committed
+    };
     let error = fixture
         .store
         .custom_update_cancellable(
@@ -720,10 +708,13 @@ fn custom_c1_cancelled_after_profiles_commit_is_pending_and_original_index_stays
                 row["name"] = json!("Cancelled after profile");
                 Ok(())
             },
-            &|| cancel.load(Ordering::Acquire),
+            &cancel,
         )
         .unwrap_err();
-    notifier.join().unwrap();
+    assert!(
+        observed.load(Ordering::Acquire),
+        "Did not observe profile commit"
+    );
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert!(error.to_string().contains("pending"));
     assert_eq!(fs::read(&fixture.store.path).unwrap(), original);
@@ -741,10 +732,7 @@ fn custom_c1_cancelled_after_profiles_commit_is_pending_and_original_index_stays
 #[cfg(windows)]
 #[test]
 fn custom_c1_long_unicode_path_writes_and_restores_exact_originals() {
-    let root = tempfile::Builder::new()
-        .prefix("long-writer-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .unwrap();
+    let root = crate::custom_providers::test_directory("long-writer-");
     let mut deep = fs::canonicalize(root.path()).unwrap();
     while deep.as_os_str().len() < 310 {
         deep.push("long-custom-provider-segment");

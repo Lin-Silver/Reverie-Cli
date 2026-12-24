@@ -66,6 +66,10 @@
     --font-body: 15px;
   }
 
+  &[data-font-size="large"] {
+    --font-ui: 15px;
+  }
+
   &[data-theme="light"] {
     --bg: #dce4f0;
     --bg-raised: #f5f8fd;
@@ -106,6 +110,13 @@
       --button-primary: #a84494;
       --user-bubble: #f4e6f0cc;
     }
+
+    /* Small accent text must remain readable on the light glass base and its
+       tinted surfaces, not just on white. Keep the chosen hue and focus tint. */
+    &[data-accent="blue"] { --accent: #235b99; }
+    &[data-accent="teal"] { --accent: #155f56; }
+    &[data-accent="rose"] { --accent: #963754; }
+    &[data-accent="amber"] { --accent: #775019; }
   }
 
   .app-shell { background: var(--bg); }
@@ -304,9 +315,15 @@
     .topbar { padding-right: 138px; }
     .workspace-breadcrumb { display: none; }
     .settings-page { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
-    .settings-nav { display: flex; flex-wrap: wrap; gap: 4px; margin: 12px; padding: 6px; }
+    /* The seven full-width sidebar buttons become compact tracks here. Leave
+       the reading area a usable row even when labels wrap at increased zoom. */
+    .settings-nav {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(min(124px, 100%), 1fr));
+      align-content: start; min-width: 0; max-height: min(40vh, 220px); overflow-y: auto;
+      gap: 4px; margin: 12px; padding: 6px;
+    }
     .settings-nav > div { display: none; }
-    .settings-nav button { margin: 0; }
+    .settings-nav button { margin: 0; min-width: 0; height: auto; white-space: normal; overflow-wrap: anywhere; }
     .settings-content { padding: 12px 20px 32px; }
     .workbench-panel { margin: 64px 8px 8px; }
     .ui-variant-picker { gap: 10px; }

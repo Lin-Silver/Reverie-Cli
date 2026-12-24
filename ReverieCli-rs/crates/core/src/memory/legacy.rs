@@ -165,6 +165,10 @@ impl MemoryStore {
                 .filter(|owner| !owner.is_empty())
             {
                 owners.insert(owner.to_string());
+            } else if item.metadata.contains_key("workspace_id") {
+                diagnostic.issues.push(
+                    "Legacy record has an invalid explicit workspace_id; import is blocked.".into(),
+                );
             } else {
                 missing += 1;
             }
@@ -213,6 +217,10 @@ impl MemoryStore {
             diagnostic.issues.push(format!("Legacy schema has no database-level owner; {missing} record(s) lack workspace_id and ownership has not been proven."));
         }
         diagnostic.source_digest = source_digest(&diagnostic, json_sha256.as_deref())?;
+        // A prefix count and digest are diagnostic only, never proof of readable records.
+        if diagnostic.ownership != "verified" || !diagnostic.issues.is_empty() {
+            diagnostic.records.clear();
+        }
         check(cancelled)?;
         Ok(diagnostic)
     }
@@ -284,11 +292,15 @@ impl MemoryStore {
                 if get_record(transaction,&record.id)?.is_some() || tombstoned(transaction,&record.id)? { return Err("Legacy import conflicts with a concurrently written or deleted Rust record; transaction rolled back.".into()); }
                 put(transaction,record,next,"legacy_import")?;
             }
-            if json_source {
-                let current = self.inspect_legacy(cancelled)?;
-                if current.ownership != "verified" || !current.issues.is_empty() || current.source_digest != expected_source_digest {
-                    return Err("Legacy JSON source or owner changed during import; transaction rolled back and backup retained.".into());
-                }
+            let current = self.inspect_legacy(cancelled)?;
+            if current.ownership != "verified"
+                || !current.issues.is_empty()
+                || current.source_digest != expected_source_digest
+            {
+                let source = if json_source { "JSON" } else { "SQLite" };
+                return Err(format!(
+                    "Legacy {source} source or owner changed during import; transaction rolled back and backup retained."
+                ).into());
             }
             let receipt = json!({"source_digest":expected_source_digest,"legacy_revision":snapshot_revision,"backup":backup,"imported":records.len(),"revision":next,
                 "source_format":if json_source {"legacy_json_items"}else{"sqlite_schema2"}});
@@ -414,6 +426,7 @@ fn read_database(
     let mut statement = transaction
         .prepare("SELECT id,scope,memory_type,status,content,payload FROM memories ORDER BY id")?;
     let mut rows = statement.query([])?;
+    let mut ids = BTreeSet::new();
     while let Some(row) = rows.next()? {
         check(cancelled)?;
         let payload: String = row.get(5)?;
@@ -437,6 +450,9 @@ fn read_database(
             }
         }
         let item = decode(&payload)?;
+        if !ids.insert(item.id.clone()) {
+            return Err("Legacy SQLite contains duplicate ids; import is blocked.".into());
+        }
         if item.id != row.get::<_, String>(0)?
             || item.scope != row.get::<_, String>(1)?
             || item.memory_type != row.get::<_, String>(2)?
@@ -460,6 +476,9 @@ fn read_json(
 ) -> Result<String> {
     let bytes = fs::read(path)?;
     let value: Value = serde_json::from_slice(&bytes)?;
+    if !value["schema_version"].is_null() {
+        return Err("Unsupported legacy JSON schema declaration; original preserved.".into());
+    }
     let items = value
         .get("items")
         .and_then(Value::as_array)

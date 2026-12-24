@@ -6,7 +6,7 @@ reverie-motion is MIT licensed (see `LICENSE`).
 
 `runtime/vendor/openmotion.mjs` is a build of 16 unmodified source files from
 [OpenMotion](https://github.com/Yuan-ManX/open-motion) at commit
-`1c93d99b064e8674f244a8f24227358ec6f61618`, Copyright (c) 2026 Yuan-Man,
+`f907c5c71903ea61129de0e2471d391f7d472b89`, Copyright (c) 2026 Yuan-Man,
 MIT License — full text in `LICENSES/OpenMotion-MIT.txt` and in the bundle header.
 `PROVENANCE.json` lists every vendored file with its SHA-256, the bundler version
 and the bundle hash; `reverie-motion doctor` re-checks the bundle hash.

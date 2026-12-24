@@ -32,7 +32,7 @@ export type ActivatePluginRequest = { plugin_id: string, candidate_sha256: strin
 export type PluginControlRequest = { pluginId: string, projectRoot?: string, candidate_sha256?: string, approval_profile_sha256?: string, enabled?: boolean, trusted?: boolean, hooks_enabled?: boolean, auto_update?: boolean, confirmed?: boolean, expected_revision?: number, };
 export type PluginComponent = { kind: string, name: string, path: string, description: string, policy: JsonValue, requires_platform: boolean, };
 export type PluginCandidate = { sha256: string, name: string, version: string, source: JsonValue, bytes: number, signing_key: string | null, verification: string, approval_profile_sha256: string, approval_required: boolean, components: Array<PluginComponent>, license: string, license_files: Array<string>, approval: JsonValue, };
-export type PluginRecord = { id: string, name: string, family: string, version: string, status: string, status_label: string, enabled: boolean, trusted: boolean, protocol_status: string, protocol_label: string, tool_count: number, command_count: number, skill_count: number, entry_path: string, install_dir: string, active_sha256: string, approval_profile_sha256: string, hooks_enabled: boolean, auto_update: boolean, previous_sha256: string, source: JsonValue, candidates: Array<PluginCandidate>, };
+export type PluginRecord = { id: string, name: string, description?: string, family: string, version: string, status: string, status_label: string, enabled: boolean, trusted: boolean, protocol_status: string, protocol_label: string, tool_count: number, command_count: number, skill_count: number, entry_path: string, install_dir: string, active_sha256: string, approval_profile_sha256: string, hooks_enabled: boolean, auto_update: boolean, previous_sha256: string, source: JsonValue, candidates: Array<PluginCandidate>, };
 export type PluginsState = { revision: number, summary: JsonValue, records: Array<PluginRecord>, };
 export type McpServerRecord = { id: string, name: string, origin: string, type: string, enabled: boolean, trust: boolean, command: string, args_count: number, url: string, cwd: string, timeout: number, env_keys: Array<string>, header_keys: Array<string>, credential_configured: boolean, includeTools: Array<string>, excludeTools: Array<string>, includeModes: Array<string>, excludeModes: Array<string>, fingerprint: string, };
 export type McpConfigurationState = { path: string, revision: number | null, servers: Array<JsonValue>, diagnostics: Array<JsonValue>, readable: boolean, };
@@ -61,17 +61,25 @@ export type BrowserScope = { project_root: string, session_id: string, run_id: s
 export type ProfileMode = "ephemeral" | "persistent";
 export type BrowserProfile = { mode: ProfileMode, profile_id: string, };
 export type BrowserHostRef = { host_id: string, generation: string, };
-export type ActionKind = "open" | "list" | "observe" | "click" | "type" | "scroll" | "key" | "navigate" | "back" | "forward" | "reload" | "upload" | "download" | "close";
+export type ActionKind = "open" | "list" | "observe" | "click" | "type" | "scroll" | "key" | "navigate" | "back" | "forward" | "reload" | "upload" | "download" | "close" | "download_post";
 export type AdapterDescriptor = { host_id: string, engine: string, engine_version: string, actions: Array<ActionKind>, profile_modes: Array<ProfileMode>, };
 export type BrowserHost = { reference: BrowserHostRef, descriptor: AdapterDescriptor, };
 export type BrowserTarget = { tab_id: string, observation_id: string, revision: number, };
 export type BrowserKey = "enter" | "tab" | "escape" | "backspace" | "delete" | "space" | "arrow_up" | "arrow_down" | "arrow_left" | "arrow_right" | "home" | "end" | "page_up" | "page_down";
-export type BrowserAction = { "action": "open", url: string, } | { "action": "list" } | { "action": "observe", tab_id: string, } | { "action": "click", target: BrowserTarget, element_id: string, } | { "action": "type", target: BrowserTarget, element_id: string, text: string, replace: boolean, } | { "action": "scroll", target: BrowserTarget, element_id: string | null, delta_x: number, delta_y: number, } | { "action": "key", target: BrowserTarget, key: BrowserKey, shift: boolean, } | { "action": "navigate", target: BrowserTarget, url: string, } | { "action": "back", target: BrowserTarget, } | { "action": "forward", target: BrowserTarget, } | { "action": "reload", target: BrowserTarget, } | { "action": "upload", target: BrowserTarget, element_id: string, origin: string, path: string, } | { "action": "download", target: BrowserTarget, element_id: string, path: string, } | { "action": "close", target: BrowserTarget, };
+export type BrowserAction = { "action": "open", url: string, } | { "action": "list" } | { "action": "observe", tab_id: string, } | { "action": "click", target: BrowserTarget, element_id: string, } | { "action": "type", target: BrowserTarget, element_id: string, text: string, replace: boolean, } | { "action": "scroll", target: BrowserTarget, element_id: string | null, delta_x: number, delta_y: number, } | { "action": "key", target: BrowserTarget, key: BrowserKey, shift: boolean, } | { "action": "navigate", target: BrowserTarget, url: string, } | { "action": "back", target: BrowserTarget, } | { "action": "forward", target: BrowserTarget, } | { "action": "reload", target: BrowserTarget, } | { "action": "upload", target: BrowserTarget, element_id: string, origin: string, path: string, } | { "action": "download", target: BrowserTarget, element_id: string, path: string, } | { "action": "close", target: BrowserTarget, } | { "action": "download_post", target: BrowserTarget, element_id: string, origin: string, url: string, path: string, };
 export type BrowserRequest = { protocol: string, request_id: string, host: BrowserHostRef, scope: BrowserScope, profile: BrowserProfile, action: BrowserAction, };
 export type BrowserTab = { tab_id: string, revision: number, url: string, title: string, };
 export type Rectangle = { x: number, y: number, width: number, height: number, };
 export type Viewport = { width: number, height: number, device_scale_factor: number, };
 export type BrowserElement = { element_id: string, frame_id: string, role: string, name: string, text: string, editable: boolean,
+/**
+ * Document origin, including a cross-origin child frame. Opaque origins are omitted.
+ */
+origin?: string,
+/**
+ * Present only for file inputs; true requires an explicitly approved directory.
+ */
+upload_directory?: boolean, post_download_url?: string,
 /**
  * Visible clipped bounds in viewport CSS pixels.
  */

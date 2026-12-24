@@ -19,15 +19,27 @@ export function ComposerSuggestions({ anchor, id, title, hint, options, selected
 }) {
   const { t } = useI18n();
   const panel = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState({ left: 0, width: 0, bottom: 0, maxHeight: 360 });
+  const [position, setPosition] = useState<{ left: number; width: number; top?: number; bottom?: number; maxHeight: number }>({ left: 0, width: 0, bottom: 0, maxHeight: 360 });
   useLayoutEffect(() => { const element = panel.current; element?.showPopover?.(); return () => element?.hidePopover?.(); }, []);
   useLayoutEffect(() => {
     const update = () => {
       if (!anchor.current) return;
       const rect = anchor.current.getBoundingClientRect();
-      const width = Math.min(rect.width, 640, window.innerWidth - 24);
-      const top = Math.min(rect.top, window.innerHeight - 16);
-      setPosition({ left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)), width, bottom: window.innerHeight - top + 8, maxHeight: Math.max(72, Math.min(392, top - 24)) });
+      const viewportWidth = window.innerWidth, viewportHeight = window.innerHeight;
+      const marginX = Math.min(12, viewportWidth / 2), marginY = Math.min(12, viewportHeight / 2), gap = 8;
+      const width = Math.max(0, Math.min(rect.width, 640, viewportWidth - 2 * marginX));
+      const available = Math.max(0, viewportHeight - 2 * marginY);
+      const above = Math.max(0, Math.min(available, rect.top - gap - marginY));
+      const below = Math.max(0, Math.min(available, viewportHeight - rect.bottom - gap - marginY));
+      const readable = Math.min(180, available);
+      // Prefer the usual position above the composer, but use the larger side when
+      // needed. If both sides are cramped, overlap the anchor only enough to keep
+      // a useful list on screen instead of clipping rows outside the viewport.
+      const useAbove = above >= readable || above >= below;
+      const maxHeight = Math.min(392, available, Math.max(readable, useAbove ? above : below));
+      const preferredOffset = useAbove ? viewportHeight - rect.top + gap : rect.bottom + gap;
+      const offset = Math.max(marginY, Math.min(preferredOffset, viewportHeight - maxHeight - marginY));
+      setPosition({ left: Math.max(marginX, Math.min(rect.left, viewportWidth - width - marginX)), width, ...(useAbove ? { bottom: offset } : { top: offset }), maxHeight });
     };
     update();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);

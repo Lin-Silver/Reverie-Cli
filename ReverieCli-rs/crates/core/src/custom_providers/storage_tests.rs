@@ -14,10 +14,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("custom-provider-storage-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
+        let root = super::test_directory("custom-provider-storage-");
         let canonical = fs::canonicalize(root.path()).unwrap();
         let index = canonical.join("workspace/.reverie/config.json");
         let legacy = canonical.join("app/.reverie/profiles");

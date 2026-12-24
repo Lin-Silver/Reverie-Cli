@@ -15,6 +15,16 @@ Plugins in Reverie CLI are portable software/runtime bundles, not another user-f
 - `dist/.reverie/plugins/<plugin-id>/runtime/`
   Portable SDK/runtime payloads created by a plugin executable or `/plugins deploy`.
 
+## Installed package descriptions
+
+The description in the Plugins view belongs to the selected inventory row. If a version is active, the native row describes that version; otherwise the row can describe a candidate. Selecting a different version in the candidate picker does not change the row's description. Desktop labels it **Package-declared description (unverified)** and shows it as plain text. It is the package's own wording, not a marketplace review, proof of publisher identity, or permission to run anything. Trust and enablement are separate settings.
+
+For repeated or blank names, compare the full package IDs shown in the list. **Inventory entry N** is a fallback for a row without a usable native ID; it is a position in this inventory, not a permanent ID. **Unknown (code)** means the status code is not recognized. **Result unconfirmed** means the status is missing or the other fields do not support its `ready` claim. Neither label means the package is enabled.
+
+SDK clients can read `plugins.records[].description` from `listPlugins` or `record.description` from `inspectPlugin`. The field is optional: an older response or a package without usable text may omit it. A missing description is not an error; leave it out of the UI rather than showing an empty label. The native projection also omits declarations over 2,048 UTF-8 bytes and those with control characters other than tab or line endings.
+
+Verification for this field is limited to source review and synthetic checks. A same-build native serialization and type-generation run, and a live Electron check, are still pending.
+
 ## Official Plugins
 
 There are three official Reverie runtime plugins: Blender, Game Models, and Ren'Py. The optional glTF Validator catalog entry and retained legacy engine

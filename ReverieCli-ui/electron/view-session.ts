@@ -61,8 +61,7 @@ export function attachViewDownloadGuard(target: Session, log: ViewGuardLog): voi
 
 /**
  * Refuses every permission a view frame or view origin asks for, and narrows the trusted top
- * frame to the host allowlist. This replaces a session's permission behaviour wholesale, so it
- * belongs to sessions that actually host views — not to the application shell in P0.
+ * frame to the host allowlist. The application shell and isolation probe both host views.
  */
 export function attachViewPermissionGuards(target: Session, log: ViewGuardLog): void {
   const record = (permission: string, granted: boolean, kind: PermissionDecisionRecord["kind"], isMainFrame: boolean, origin: string) => {

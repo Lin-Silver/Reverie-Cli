@@ -1,13 +1,17 @@
 {
   "repository": "https://github.com/elayadesign/ai-design-skills",
-  "revision": "a2735a3eaf092eaaffb6dc17df25de33ef3bd048",
-  "imported": "2026-10-26",
+  "revision": "456d9e0d3e2d84c748bb143c6ca3d90c45e16213",
+  "imported": "2026-12-14",
   "license": "MIT",
   "license_file": "ELAYA_LICENSE",
-  "adaptation": "Unmodified upstream skill files and license. Reverie discovers and loads them through skill_lookup.",
+  "adaptation": "Original files from ai-design-skills. See revision_by_skill and elayadesign-UPSTREAM.md for the last public pre-move snapshot of design-to-motion.",
   "files": {
-    "design-to-motion/SKILL.md": "87f62a4fe2396190dfd096d758ee2bf2b294c68650d695f3c8334283f85a57b7",
-    "landing-page-design/SKILL.md": "9bb434133ef964b31d2bf18973e12e8d0ed5e346b09897adc00fafb3fcc3aabf",
+    "design-to-motion/SKILL.md": "7c34ee4ca4c9a0e535217431a5547cc2e2a9bb692de4c81243a302843d3d68b6",
+    "landing-page-design/SKILL.md": "0c0ad9323121c0cc4f52b637f64a3a446016f065ae9ebf012dab210559f03d5f",
     "ELAYA_LICENSE": "720ed124a9c2010417a60d15ff77313b165526f447d51033af3b5daa0f47ffdd"
+  },
+  "revision_by_skill": {
+    "design-to-motion": "5e578402da175cdc539c900e4b09ceecfadcb37c",
+    "landing-page-design": "456d9e0d3e2d84c748bb143c6ca3d90c45e16213"
   }
 }

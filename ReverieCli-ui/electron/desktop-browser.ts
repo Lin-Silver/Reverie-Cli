@@ -45,14 +45,15 @@ export class DesktopBrowser {
 
   private async register() {
     const core = this.core;
-    const reply = await core.request("registerBrowserHost", {descriptor:{host_id:randomUUID(),engine:"Electron Chromium",engine_version:process.versions.chrome,actions:browserActions(core.browserActions),profile_modes:["persistent","ephemeral"]}});
+    const actions = browserActions(core.browserActions);
+    const reply = await core.request("registerBrowserHost", {descriptor:{host_id:randomUUID(),engine:"Electron Chromium",engine_version:process.versions.chrome,actions,profile_modes:["persistent","ephemeral"]}});
     const ref = reply.host as BrowserHostRef, token = reply.token;
     const pid = core.getPid();
     const send = async (action:string, args:RecordData) => {
       if (this.host !== host || !pid || core.getPid() !== pid) return;
       await core.request(action, {...args,host:ref,token});
     };
-    const host:BrowserHost = new BrowserHost({parent:this.parent,host:ref,resolveSession:(_scope,profile)=>browserSession(profile),
+    const host:BrowserHost = new BrowserHost({parent:this.parent,host:ref,postDownload:actions.includes("download_post"),resolveSession:(_scope,profile)=>browserSession(profile),
       onInvalidated: event => send("invalidateBrowserTab", {...event}),
       onChanged: () => { if (!this.parent.isDestroyed()) this.parent.webContents.send("core:event",{type:"browser.tabsChanged"}); },
     });
@@ -90,8 +91,8 @@ export class DesktopBrowser {
       if (command.operation === "show") {
         const {x,y,width,height} = command.bounds;
         const [w,h] = this.parent.getContentSize();
-        if (x + width > w || y + height > h) throw new Error("Browser panel is outside the window.");
-        host.setBounds({x,y,width,height}); host.setVisible(true,command.tab);
+        if (x < 0 || y < 0 || width < 1 || height < 1 || x >= w || y >= h) throw new Error("Browser panel is outside the window.");
+        host.setBounds({x,y,width:Math.min(width,w-x),height:Math.min(height,h-y)}); host.setVisible(true,command.tab);
       } else if (command.operation === "close") {
         host.closeTab(command.tab);
         if (!this.running.has(tab.scope.run_id) && !host.state().tabs.some(item => item.scope.run_id === tab.scope.run_id)) this.owners.delete(tab.scope.run_id);

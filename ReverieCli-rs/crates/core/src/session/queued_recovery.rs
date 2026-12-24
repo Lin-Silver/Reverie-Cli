@@ -3,6 +3,7 @@ use context::ContextCheckpoint;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const FIELD: &str = "_native_recovery_deferred";
+pub(crate) const STARTED_ROOT: &str = "_native_started_root_identity";
 const EVENT: &str = "native-queued-recovery:";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -165,6 +166,35 @@ pub(super) fn validate_start(
 }
 
 impl SessionStore {
+    pub(crate) fn started_root_proof(&self, id: &str, run: &str) -> Result<Option<Value>> {
+        let Some(row) = self.db.query_row(
+            "SELECT t.* FROM task_runs t JOIN conversations c ON c.id=t.session_id WHERE t.id=? AND t.session_id=? AND c.deleted=0",
+            params![run,id], runs::task,
+        ).optional()? else {
+            return Ok(None);
+        };
+        let request = &row["request"];
+        if request["_native_started"] != true
+            || request.get("_native_recovery_invalidated").is_some()
+            || request.get(FIELD).is_some()
+            || request[STARTED_ROOT].as_str().is_none_or(str::is_empty)
+        {
+            return Ok(None);
+        }
+        let event: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT session_id,digest FROM conversation_events WHERE id=?",
+                [format!("{EVENT}{run}")],
+                |record| Ok((record.get(0)?, record.get(1)?)),
+            )
+            .optional()?;
+        if event != Some((id.to_owned(), binding(&row)?)) {
+            return Err("The started root has no matching native source event.".into());
+        }
+        Ok(Some(row))
+    }
+
     pub(crate) fn register_deferred_run(
         &mut self,
         id: &str,
@@ -176,6 +206,7 @@ impl SessionStore {
     ) -> Result<i64> {
         validate_id(id)?;
         validate_id(run)?;
+        self.check_saved_prompt(id, run, request)?;
         let source = self.context_snapshot(id)?;
         let queued = QueuedRecovery {
             schema_version: 1,
@@ -211,6 +242,7 @@ impl SessionStore {
                 .as_i64()
                 .ok_or("Task revision is missing.")?);
         }
+        saved_aio_prompt(&tx, &self.scope, id, run, &request)?;
         let saved =
             runs::saved_configuration_revision(&tx, id, configuration, configuration_revision)?;
         let time = now();

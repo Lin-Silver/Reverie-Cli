@@ -179,6 +179,13 @@ const NATIVE: &[(&str, &str, &str, &str, &str)] = &[
         "Print the current conversation's native settings.",
     ),
     (
+        "statistics",
+        "/statistics",
+        "Project & Rules",
+        "[session] [models [page] | daily [page]] [from YYYY-MM-DD] [to YYYY-MM-DD]",
+        "Show native token usage and local price estimates in the terminal for the current project or active conversation; optional UTC date bounds are inclusive.",
+    ),
+    (
         "permission",
         "/permission",
         "Project & Rules",
@@ -363,6 +370,30 @@ mod tests {
                 .unwrap();
             assert_eq!(item["available"], true);
         }
+    }
+
+    #[test]
+    fn statistics_is_discoverable_as_read_only_terminal_metadata() {
+        let result = catalog(&json!({})).unwrap();
+        let items = result["items"].as_array().unwrap();
+        let rows = items
+            .iter()
+            .filter(|item| item["command"] == "/statistics")
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        let item = rows[0];
+        assert_eq!(item["id"], "statistics");
+        assert_eq!(item["available"], true);
+        assert_eq!(item["status"], "native");
+        assert_eq!(item["surface"], "terminal");
+        assert_eq!(
+            item["overview"],
+            "[session] [models [page] | daily [page]] [from YYYY-MM-DD] [to YYYY-MM-DD]"
+        );
+        assert_eq!(
+            result["legacy_topics"],
+            json!({"total":55,"native":18,"migration_pending":37})
+        );
     }
 
     #[test]

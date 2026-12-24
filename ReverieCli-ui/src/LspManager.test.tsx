@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 import {LspManager} from './LspManager';
 
@@ -60,4 +60,70 @@ it('discards late status from a previous project without offering its trust cont
   await screen.findByText('未配置本地语言服务。');
   finish?.({type:'lsp.status',project_root:'project',servers:[server],runtime:{servers:[]}});
   await waitFor(()=>expect(screen.queryByRole('article',{name:'manual:fixture'})).toBeNull());
+});
+
+it('does not let a pending grant from an earlier A visit block or overwrite A after A → B → A',async()=>{
+  let resolveOld:((value:unknown)=>void)|undefined;
+  let grants=0;
+  const a={...server,project_root:'A',server_id:'manual:old'};
+  const next={...a,server_id:'manual:current',identity_sha256:'b'.repeat(64),authorization_revision:8};
+  const response=(project_root:string,rows:object[])=>({type:'lsp.status',project_root,servers:rows,runtime:{servers:[]}});
+  let visitA=0;
+  const request=vi.fn(async(action:string,payload:Record<string,unknown>)=>{
+    if(action==='getLspStatus'){
+      if(payload.projectRoot==='A')return response('A',[++visitA===1?a:next]);
+      return response('B',[]);
+    }
+    if(action==='setLspTrust'){
+      if(++grants===1)return new Promise(resolve=>{resolveOld=resolve;});
+      return response('A',[{...next,trusted:true,status:'disabled',authorization_revision:9}]);
+    }
+    throw Error(`Unexpected ${action}`);
+  });
+  window.reverie={request,onEvent:()=>()=>{}} as unknown as typeof window.reverie;
+  const startGrant=async(name:string)=>{
+    const row=await screen.findByRole('article',{name});
+    fireEvent.click(within(row).getByRole('button'));
+    const modal=screen.getByRole('alertdialog');
+    fireEvent.click(within(modal).getByRole('checkbox'));
+    fireEvent.submit(modal);
+  };
+  const view=render(<LspManager projectRoot="A"/>);
+  await startGrant('manual:old');
+  expect(grants).toBe(1);
+  view.rerender(<LspManager projectRoot="B"/>);
+  await waitFor(()=>expect(screen.queryByRole('article',{name:'manual:old'})).toBeNull());
+  view.rerender(<LspManager projectRoot="A"/>);
+  await startGrant('manual:current');
+  expect(grants).toBe(2);
+  await waitFor(()=>expect(within(screen.getByRole('article',{name:'manual:current'})).getAllByRole('button')).toHaveLength(2));
+  await act(async()=>{resolveOld?.(response('A',[{...a,trusted:true,status:'disabled'}]));});
+  expect(screen.queryByRole('article',{name:'manual:old'})).toBeNull();
+  expect(screen.getByRole('article',{name:'manual:current'})).toBeTruthy();
+});
+
+it('keeps the granted state when an older runtime refresh resolves after the grant',async()=>{
+  let finishGrant:((value:unknown)=>void)|undefined;
+  let finishRefresh:((value:unknown)=>void)|undefined;
+  let notify:((message:unknown)=>void)|undefined;
+  let reads=0;
+  const response=(review:object)=>({type:'lsp.status',project_root:'project',servers:[review],runtime:{servers:[]}});
+  const request=vi.fn(async(action:string)=>{
+    if(action==='getLspStatus')return ++reads===1?response(server):new Promise(resolve=>{finishRefresh=resolve;});
+    if(action==='setLspTrust')return new Promise(resolve=>{finishGrant=resolve;});
+    throw Error(`Unexpected ${action}`);
+  });
+  window.reverie={request,onEvent:(callback:(message:unknown)=>void)=>{notify=callback;return ()=>{};}} as unknown as typeof window.reverie;
+  render(<LspManager projectRoot="project"/>);
+  const row=await screen.findByRole('article',{name:server.server_id});
+  fireEvent.click(within(row).getByRole('button'));
+  const modal=screen.getByRole('alertdialog');
+  fireEvent.click(within(modal).getByRole('checkbox'));
+  fireEvent.submit(modal);
+  await act(async()=>{notify?.({event:{type:'lsp.notification',project_root:'project'}});});
+  expect(reads).toBe(2);
+  await act(async()=>{finishGrant?.(response({...server,trusted:true,status:'disabled',authorization_revision:8}));});
+  await act(async()=>{finishRefresh?.(response(server));});
+  expect(within(row).getAllByRole('button')).toHaveLength(2);
+  expect(within(row).getAllByRole('button').every(button=>!(button as HTMLButtonElement).disabled)).toBe(true);
 });

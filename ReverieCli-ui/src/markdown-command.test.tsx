@@ -65,12 +65,52 @@ describe("Markdown command blocks", () => {
     ["- ```sh\n  echo '列表'\n  ```", "echo '列表'\n"],
     ["  ~~~python\n    print(1)\n  ~~~~", "  print(1)\n"],
     ["````sh\necho a\n```\n````", "echo a\n```\n"],
-  ])("honours the parser's nested/tilde fence without copying container syntax", async (content, body) => {
-    render(<AnswerMarkdown streaming commandOwner={owner}>{content}</AnswerMarkdown>);
+  ])("honours nested/tilde fences without copying container syntax or enabling a live code block", async (content, body) => {
+    const view = render(<AnswerMarkdown streaming commandOwner={owner}>{content}</AnswerMarkdown>);
     fireEvent.click(screen.getByRole("button", { name: "复制代码" }));
     await waitFor(() => expect(copy).toHaveBeenCalledWith(body));
+    expect((screen.getByRole("button", { name: "运行命令" }) as HTMLButtonElement).disabled).toBe(true);
+    view.rerender(<AnswerMarkdown commandOwner={owner}>{content}</AnswerMarkdown>);
     expect((screen.getByRole("button", { name: "运行命令" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(workbench).not.toHaveBeenCalled();
   });
+
+  it("keeps a closed block disabled until its live answer actually ends", async () => {
+    const body = "Write-Output 'OWNED_STREAM_TEST'";
+    const complete = fence(body, "powershell") + "\n\nTrailing streamed prose.";
+    const reactive = (text: string, streaming: boolean) => <>
+      <AnswerMarkdown commandOwner={owner}>{fence("echo earlier saved answer")}</AnswerMarkdown>
+      <AnswerMarkdown streaming={streaming} commandOwner={owner}>{text}</AnswerMarkdown>
+    </>;
+    const view = render(reactive(fence(body, "powershell").slice(0, -3), true));
+    const runButtons = () => screen.getAllByRole<HTMLButtonElement>("button", { name: "运行命令" });
+    let [previous, live] = runButtons();
+    expect(previous.disabled).toBe(false);
+    expect(live.disabled).toBe(true);
+    expect(live.title).toBe("代码块尚未完成");
+
+    view.rerender(reactive(complete, true));
+    [previous, live] = runButtons();
+    expect(previous.disabled).toBe(false);
+    expect(live.disabled).toBe(true);
+    expect(live.title).toBe("请等回复结束再运行");
+    fireEvent.click(screen.getAllByRole("button", { name: "复制代码" })[1]);
+    await waitFor(() => expect(copy).toHaveBeenCalledWith(body + "\n"));
+    expect(workbench).not.toHaveBeenCalled();
+    expect(nav).toEqual([]);
+
+    view.rerender(reactive(complete, false));
+    [previous, live] = runButtons();
+    expect(previous.disabled).toBe(false);
+    expect(live.disabled).toBe(false);
+    expect(workbench).not.toHaveBeenCalled();
+    expect(nav).toEqual([]);
+    await userEvent.setup().click(live);
+    await screen.findByText("已提交到用户终端");
+    expect(workbench).toHaveBeenCalledExactlyOnceWith("terminal-run-block", { ...owner, code: body + "\n", language: "powershell", requestId: expect.any(String) });
+  });
+
+
   it("never submits during streamed append, completion, copy, rerender, history or a cold remount", async () => {
     const view = render(<AnswerMarkdown streaming commandOwner={owner}>{"```sh\necho"}</AnswerMarkdown>);
     view.rerender(<AnswerMarkdown streaming commandOwner={owner}>{fence("echo completed") + "\ntrailing text"}</AnswerMarkdown>);
@@ -161,4 +201,20 @@ describe("reply owner binding", () => {
     expect(replyCommandOwner({ id: owner.sessionId, metadata: {} }, owner)).toBeUndefined();
     expect(replyCommandOwner(null, owner)).toBeUndefined();
   });
+});
+
+it("keeps a definitely unstarted command available for an explicit retry without replaying automatically", async () => {
+  workbench.mockImplementationOnce(async (_operation: string, request: MarkdownCommandRequest) => ({
+    ...owner, requestId: request.requestId, language: request.language, status: "not-started", error: "No available interpreter for python on PATH.",
+  }));
+  render(<AnswerMarkdown commandOwner={owner}>{fence("print('explicit retry')", "python")}</AnswerMarkdown>);
+  fireEvent.click(screen.getByRole("button", { name: "运行命令" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("No available interpreter for python on PATH.");
+  expect((screen.getByRole("button", { name: "运行命令" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByText("已提交到用户终端")).toBeNull();
+  expect(workbench).toHaveBeenCalledTimes(1);expect(nav).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "运行命令" }));
+  await screen.findByText("已提交到用户终端");
+  expect(workbench).toHaveBeenCalledTimes(2);
+  expect(workbench.mock.calls[0][1].requestId).not.toBe(workbench.mock.calls[1][1].requestId);
 });

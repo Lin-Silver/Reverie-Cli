@@ -85,6 +85,7 @@ impl SessionStore {
         )? {
             return Err("Conversation not found.".into());
         }
+        saved_aio_prompt(&tx, &self.scope, id, run_id, request)?;
         let saved = saved_configuration_revision(&tx, id, configuration, configuration_revision)?;
         let time = now();
         tx.execute(

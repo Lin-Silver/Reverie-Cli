@@ -23,9 +23,9 @@
     "start": "npm run build && electron .",
     "test": "vitest run",
     "pack": "npm run build:kernel && npm run build && cross-env ELECTRON_CACHE=.cache/electron ELECTRON_BUILDER_CACHE=.cache/electron-builder electron-builder --dir",
-    "dist:win": "npm run build:kernel && npm run build && cross-env ELECTRON_CACHE=.cache/electron ELECTRON_BUILDER_CACHE=.cache/electron-builder electron-builder --win nsis --x64 && node scripts/build-portable.mjs",
-    "dist:linux": "npm run build:kernel && npm run build && node scripts/package-validation.mjs --output release --targets AppImage,deb",
-    "dist:mac": "npm run build:kernel && npm run build && cross-env ELECTRON_CACHE=.cache/electron ELECTRON_BUILDER_CACHE=.cache/electron-builder electron-builder --mac dmg",
+    "dist:win": "npm run build:kernel && npm run build && cross-env ELECTRON_CACHE=.cache/electron ELECTRON_BUILDER_CACHE=.cache/electron-builder node scripts/package-validation.mjs --output release --arch x64 --targets nsis && node scripts/build-portable.mjs",
+    "dist:linux": "npm run build:kernel && npm run build && node scripts/package-validation.mjs --output release --arch x64 --targets AppImage,deb",
+    "dist:mac": "npm run build:kernel && npm run build && cross-env ELECTRON_CACHE=.cache/electron ELECTRON_BUILDER_CACHE=.cache/electron-builder node scripts/package-validation.mjs --output release --targets dmg",
     "generate:core-types": "node scripts/generate-core-types.mjs",
     "check:core-types": "node scripts/generate-core-types.mjs --check"
   },

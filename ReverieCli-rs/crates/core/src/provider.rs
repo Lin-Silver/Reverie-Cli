@@ -241,42 +241,94 @@ impl Events {
         Ok(())
     }
 
-    fn end(
-        &mut self,
-        transport: Transport,
-        turn: &mut ModelTurn,
-        emit: &impl Fn(Value),
-    ) -> Result<()> {
-        let pending = std::mem::take(&mut self.pending);
-        if !pending.is_empty() {
-            self.line(&pending, transport, turn, emit)?;
+    fn require_completion(self, transport: Transport, turn: &ModelTurn) -> Result<()> {
+        // SSE dispatches only at a blank line. EOF discards any pending fields
+        // rather than manufacturing a terminal event from an incomplete frame.
+        let completed = if transport == Transport::Chat {
+            self.finished || turn.finish_reason.is_some()
+        } else {
+            turn.finished
+        };
+        if !completed {
+            return Err("Provider stream ended before a completion marker.".into());
         }
-        self.line(&[], transport, turn, emit)
+        Ok(())
+    }
+}
+
+fn is_event_stream(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get_all(reqwest::header::CONTENT_TYPE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
+async fn read_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = tokio::select! { biased;
+        _=cancel.cancelled()=>return Err("Run cancelled.".into()),
+        result=response.chunk()=>result.map_err(|error|format!("Provider response failed: {}",error.without_url()))?
+    } {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err("Provider response exceeds the supported size.".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if cancel.is_cancelled() {
+        return Err("Run cancelled.".into());
+    }
+    Ok(bytes)
+}
+
+// Never replay a generation from status headers alone. An event stream can
+// already contain output, and only framed EOF proves a complete rejection.
+async fn read_rejection(
+    response: &mut reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
+    let status = response.status();
+    if is_event_stream(response) {
+        return Err(format!("Provider returned HTTP {status} with a stream; not retried.").into());
+    }
+    match read_body(response, 64 * 1024, cancel).await {
+        Ok(bytes) => Ok(bytes),
+        Err(_) if cancel.is_cancelled() => Err("Run cancelled.".into()),
+        Err(_) => Err(format!(
+            "Provider returned HTTP {status} without a verifiable rejection; not retried."
+        )
+        .into()),
     }
 }
 
 pub struct ProviderClient {
     client: reqwest::Client,
-    compatibility_client: reqwest::Client,
 }
 
 impl ProviderClient {
     pub fn new(proxy: Option<&str>) -> Result<Self> {
-        let builder = || -> Result<reqwest::ClientBuilder> {
-            let mut builder = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
-                .pool_idle_timeout(Duration::from_secs(90));
-            if let Some(proxy) = proxy.filter(|value| !value.trim().is_empty()) {
-                builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-            }
-            Ok(builder)
-        };
+        // A redirected POST can forward the prompt and custom authentication
+        // headers. Keep every generation attempt inside the explicit retry loop.
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = proxy.filter(|value| !value.trim().is_empty()) {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+        }
         Ok(Self {
-            client: builder()?.build()?,
-            compatibility_client: builder()?
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: builder.build()?,
         })
     }
 
@@ -317,13 +369,7 @@ impl ProviderClient {
             return Err(format!("Provider returned HTTP {}.", response.status()).into());
         }
         let mut turn = ModelTurn::default();
-        if !stream
-            || !response
-                .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.contains("text/event-stream"))
-        {
+        if !stream || !is_event_stream(&response) {
             let value = tokio::select! {_ = cancel.cancelled()=>return Err("Run cancelled.".into()),result=response.json::<Value>()=>result.map_err(|error|format!("Provider response failed: {}",error.without_url()))?};
             turn.full(transport, &value, &emit)?;
             if transport != Transport::Chat && !turn.finished {
@@ -334,7 +380,6 @@ impl ProviderClient {
             loop {
                 let bytes = tokio::select! {_ = cancel.cancelled()=>return Err("Run cancelled.".into()),result=response.chunk()=>result.map_err(|error|format!("Provider stream failed: {}",error.without_url()))?};
                 let Some(bytes) = bytes else {
-                    events.end(transport, &mut turn, &emit)?;
                     break;
                 };
                 events.push(&bytes, transport, &mut turn, &emit)?;
@@ -342,14 +387,7 @@ impl ProviderClient {
                     break;
                 }
             }
-            let completed = if transport == Transport::Chat {
-                events.finished || turn.finish_reason.is_some()
-            } else {
-                turn.finished
-            };
-            if !completed {
-                return Err("Provider stream ended before a completion marker.".into());
-            }
+            events.require_completion(transport, &turn)?;
         }
         if turn.finish_reason.as_deref().is_some_and(|reason| {
             ["length", "content_filter", "max_tokens", "pause_turn"].contains(&reason)
@@ -449,8 +487,11 @@ impl ProviderClient {
                     &config["request_context"],
                 )?);
             }
-            let response = tokio::select! { _ = cancel.cancelled()=>return Err("Run cancelled.".into()), response=next.send()=>response };
-            let response = match response {
+            let response = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err("Run cancelled.".into()),
+                response = next.send() => response,
+            };
+            let mut response = match response {
                 Ok(mut rejected)
                     if rejected.status().is_client_error()
                         && rejected.status().as_u16() != 429
@@ -462,16 +503,7 @@ impl ProviderClient {
                             || attempt == retries) =>
                 {
                     let status = rejected.status();
-                    let mut bytes = Vec::new();
-                    while let Some(chunk) = tokio::select! {
-                        _=cancel.cancelled()=>return Err("Run cancelled.".into()),
-                        value=rejected.chunk()=>value.map_err(|_|format!("Provider returned HTTP {status}."))?
-                    } {
-                        if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
-                            return Err(format!("Provider returned HTTP {status}.").into());
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
+                    let bytes = read_rejection(&mut rejected, cancel).await?;
                     let boundary = if cancel.is_cancelled() {
                         custom_reasoning::RetryBoundary::Blocked
                     } else {
@@ -542,17 +574,22 @@ impl ProviderClient {
                         || response.status().as_u16() == 402
                             && response.headers().contains_key("retry-after")
                 }
-                Err(error) => {
-                    error.is_connect()
-                        || error.is_timeout()
-                        || error.is_body()
-                        || error.is_request()
-                }
+                // A timeout or disconnect after sending the POST does not
+                // establish that the provider rejected it.
+                Err(error) => error.is_connect(),
             };
             if !retry || attempt == retries {
                 return response.map_err(|error| {
-                    format!("Provider request failed: {}", error.without_url()).into()
+                    let detail = if error.is_connect() || error.is_builder() {
+                        "Provider request failed"
+                    } else {
+                        "Provider request failed; delivery uncertain, not retried"
+                    };
+                    format!("{detail}: {}", error.without_url()).into()
                 });
+            }
+            if let Ok(rejected) = &mut response {
+                read_rejection(rejected, cancel).await?;
             }
             drop(response);
             let delays = [1.0, 3.0, 5.0, 7.0, 15.0];
@@ -563,7 +600,10 @@ impl ProviderClient {
             emit(
                 json!({"type":"model.retry","attempt":attempt+1,"delay_seconds":delay.as_secs_f64()}),
             );
-            tokio::select! { _ = cancel.cancelled()=>return Err("Run cancelled.".into()), _ = tokio::time::sleep(delay)=>{} }
+            tokio::select! { biased;
+                _ = cancel.cancelled() => return Err("Run cancelled.".into()),
+                _ = tokio::time::sleep(delay) => {}
+            }
             attempt += 1;
         }
     }
@@ -722,5 +762,44 @@ mod tests {
         }
         assert!(events.finished);
         assert_eq!(turn.content, "CR");
+    }
+
+    #[test]
+    fn sse_eof_never_completes_an_unterminated_frame() {
+        for newline in ["\n", "\r", "\r\n"] {
+            for marker in [
+                r#"{"choices":[{"delta":{"content":"tail"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ] {
+                for line_ends in 0..=2 {
+                    let input = format!(
+                        "data: {}{newline}{newline}data: {marker}{}",
+                        r#"{"choices":[{"delta":{"content":"visible 🌧"}}]}"#,
+                        newline.repeat(line_ends)
+                    );
+                    let mut events = Events::default();
+                    let mut turn = ModelTurn::default();
+                    for byte in input.as_bytes().chunks(1) {
+                        events
+                            .push(byte, Transport::Chat, &mut turn, &|_| {})
+                            .unwrap();
+                    }
+                    let completed = line_ends == 2;
+                    assert_eq!(
+                        events.require_completion(Transport::Chat, &turn).is_ok(),
+                        completed,
+                        "newline={newline:?} marker={marker:?} line_ends={line_ends}"
+                    );
+                    assert_eq!(
+                        turn.content,
+                        if completed && marker != "[DONE]" {
+                            "visible 🌧tail"
+                        } else {
+                            "visible 🌧"
+                        }
+                    );
+                }
+            }
+        }
     }
 }

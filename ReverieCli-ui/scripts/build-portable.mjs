@@ -1,16 +1,16 @@
-import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { portableBuildId } from "./build-portable-hash.mjs";
+import { verifyBundledKernel } from "./package-kernel.mjs";
 
 const scriptRoot = path.dirname(fileURLToPath(import.meta.url));
 const uiRoot = path.resolve(scriptRoot, "..");
@@ -49,14 +49,10 @@ if (!runtimeFiles.every((file) => existsSync(path.join(unpackedRoot, file)))) {
   throw new Error(`The unpacked GUI and CLI kernel must be built first: ${unpackedRoot}`);
 }
 
-const buildHash = createHash("sha256");
-buildHash.update(readFileSync(fileURLToPath(import.meta.url)));
-for (const file of walkFiles(unpackedRoot).sort()) {
-  const stats = statSync(file);
-  buildHash.update(path.relative(unpackedRoot, file).replaceAll(path.sep, "/"));
-  buildHash.update(`${stats.size}:${Math.trunc(stats.mtimeMs)}`);
-}
-const buildId = buildHash.digest("hex").slice(0, 16);
+if (process.platform !== "win32") throw new Error("Build the portable Windows package on Windows.");
+verifyBundledKernel(unpackedRoot, { platform: process.platform, arch: process.arch, version: packageJson.version });
+const payload = walkFiles(unpackedRoot).sort();
+const buildId = await portableBuildId(unpackedRoot, payload, readFileSync(fileURLToPath(import.meta.url)), packageJson.version);
 
 mkdirSync(cacheRoot, { recursive: true });
 mkdirSync(outputRoot, { recursive: true });
@@ -65,7 +61,7 @@ const scriptPath = path.join(cacheRoot, "portable.nsi");
 writeFileSync(markerSource, `${packageJson.version}\n${buildId}\n`, "utf8");
 
 const nsisPath = (value) => path.resolve(value).replaceAll("/", "\\");
-const extraction = walkFiles(unpackedRoot).sort().map((file) => {
+const extraction = payload.map((file) => {
   const directory = path.dirname(path.relative(unpackedRoot, file));
   const suffix = directory === "." ? "" : `\\${directory.replaceAll(path.sep, "\\").replaceAll("$", () => "$$")}`;
   return `  SetOutPath "\\\\?\\$INSTDIR${suffix}"
@@ -157,7 +153,9 @@ const localNsisRoot = path.join(uiRoot, ".cache", "electron-builder");
 const globalNsisRoot = process.env.LOCALAPPDATA
   ? path.join(process.env.LOCALAPPDATA, "electron-builder", "Cache")
   : "";
-const makeNsis = findMakeNsis(localNsisRoot) ?? findMakeNsis(globalNsisRoot);
+const makeNsis = process.env.ELECTRON_BUILDER_CACHE
+  ? findMakeNsis(path.resolve(process.env.ELECTRON_BUILDER_CACHE))
+  : findMakeNsis(localNsisRoot) ?? findMakeNsis(globalNsisRoot);
 if (!makeNsis) throw new Error("makensis.exe was not found. Run the Electron NSIS build once first.");
 
 const result = spawnSync(makeNsis, ["-WX", "-INPUTCHARSET", "UTF8", scriptPath], {

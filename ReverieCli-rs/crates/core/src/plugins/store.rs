@@ -33,6 +33,20 @@ pub(super) struct Version {
     pub profile: String,
 }
 
+fn public_description(value: &str) -> Option<&str> {
+    // Bound the passive inventory field without truncating Unicode or publishing
+    // the raw manifest. Retain the declared bytes of ordinary plain-text prose.
+    if value.len() > 2_048
+        || value.trim().is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+    {
+        return None;
+    }
+    Some(value)
+}
+
 impl Version {
     pub fn public(&self) -> Result<PluginCandidate> {
         Ok(PluginCandidate {
@@ -394,9 +408,24 @@ impl PluginStore {
             {
                 return Err("The same extension content was prepared with different provenance; the existing record was preserved.".into());
             }
+            let registered_descriptor = package::digest(&bytes);
+            if registered_descriptor == descriptor
+                && installed.versions.get(&hash) == Some(&registered_descriptor)
+            {
+                // A real change must invalidate earlier reviews, but a byte-identical
+                // package already recorded by this revision must not. Reverify the
+                // installed package, not just the freshly staged copy, before reuse.
+                let verified = self.verify(id, &hash, installed, cancelled)?;
+                if cancelled() {
+                    return Err("Extension operation cancelled before activation commit.".into());
+                }
+                return Ok(
+                    json!({"plugin_id":id,"candidate":verified.public()?,"plugins":self.state(None)?}),
+                );
+            }
             installed
                 .versions
-                .insert(hash.clone(), package::digest(&bytes));
+                .insert(hash.clone(), registered_descriptor);
         } else {
             fs::rename(staging.path(), &target)?;
             installed.versions.insert(hash.clone(), descriptor);
@@ -418,6 +447,7 @@ impl PluginStore {
         let registry = self.read()?;
         let project = project.map(project_key).transpose()?;
         let mut records = Vec::new();
+        let mut hooks = BTreeMap::new();
         for (id, installed) in &registry.plugins {
             let selected = installed
                 .current
@@ -444,9 +474,15 @@ impl PluginStore {
             } else {
                 "disabled"
             };
+            if installed.current.is_some()
+                && let Some(status) = super::components::hook_summary(&version.metadata.components)
+            {
+                hooks.insert(id, status);
+            }
             records.push(PluginRecord {
                 id: id.clone(),
                 name: version.metadata.display_name.clone(),
+                description: public_description(&version.metadata.description).map(str::to_owned),
                 family: version.metadata.family.clone(),
                 version: version.metadata.version.clone(),
                 status: status.into(),
@@ -499,9 +535,13 @@ impl PluginStore {
                     .collect::<Result<_>>()?,
             });
         }
+        let mut summary = json!({"available":true,"count":records.len(),"status":"ready"});
+        if !hooks.is_empty() {
+            summary["hooks"] = json!(hooks);
+        }
         Ok(PluginsState {
             revision: registry.revision,
-            summary: json!({"available":true,"count":records.len(),"status":"ready"}),
+            summary,
             records,
         })
     }

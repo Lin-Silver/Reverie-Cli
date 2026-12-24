@@ -345,6 +345,39 @@ async fn changed_installed_content_is_refused_and_old_plans_keep_their_version()
 }
 
 #[tokio::test]
+async fn hook_visibility_is_read_only_and_independent_of_saved_opt_in() {
+    let fixture = Fixture::new(command(), agent(), hooks()).await;
+    let id = fixture.candidate["plugin_id"].as_str().unwrap();
+    for enabled in [false, true, false] {
+        fixture.hooks(enabled);
+        let state = fixture.store.state(Some(fixture.app.path())).unwrap();
+        let record = &state.records[0];
+        assert_eq!(record.hooks_enabled, enabled);
+        assert_eq!(
+            state.summary["hooks"][id],
+            json!({
+                "available": false, "reason": "requires_host_event",
+                "events": ["PreToolUse", "SessionStart", "Stop"],
+                "entries": 3, "rules": 3, "unknown_rules": 0
+            })
+        );
+        let snapshot = fixture.store.inspect(id, Some(fixture.app.path())).unwrap();
+        assert_eq!(snapshot["revision"], state.revision);
+        assert_eq!(
+            snapshot["active"]["approval_profile_sha256"],
+            fixture.candidate["candidate"]["approval_profile_sha256"]
+        );
+        let components = snapshot["active"]["components"].as_array().unwrap();
+        for component in components.iter().filter(|item| item["kind"] == "hook") {
+            let status = &component["policy"]["availability"];
+            assert_eq!(status["status"], "unavailable");
+            assert_eq!(status["reason"], "requires_host_event");
+            assert!(!status.to_string().contains("fixture-secret"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn hooks_need_separate_enable_and_preserve_command_prompt_and_unwired_event_plans() {
     let fixture = Fixture::new(command(), agent(), hooks()).await;
     let input = json!({"tool_name":"Write","text":"$ARGUMENTS","session_id":"trusted-session"});

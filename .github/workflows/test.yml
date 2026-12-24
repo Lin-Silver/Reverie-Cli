@@ -41,14 +41,34 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: ReverieCli-ui/package-lock.json
+      - name: Use a physical temporary path for desktop test fixtures
+        run: node ../scripts/verification/ci-rust-test-root.mjs
       - run: npm ci
       - run: npm test
-      - name: Check package validation helpers
-        run: node --test scripts/package-validation.node-test.mjs
+      - name: Check package validation helpers and release guards
+        run: >-
+          node --test scripts/package-validation.node-test.mjs
+          scripts/package-release-guards.node-test.mjs
+          scripts/build-portable-hash.node-test.mjs
+          ../scripts/resources/ort-files.node-test.mjs
+          ../scripts/resources/ort-macos-intel.node-test.mjs
+          ../scripts/verification/rust-packaged-kernel-manifest.node-test.mjs
+          ../scripts/verification/rust-riu-candidate.node-test.mjs
       - name: Check frozen retrieval evaluation contract
         run: node --test ../scripts/verification/context-evaluation.node-test.mjs ../scripts/verification/context-ndcg.node-test.mjs ../scripts/verification/audit-python-baselines.node-test.mjs
       - run: npm run typecheck
       - run: npm run build
+
+  rust-current-windows:
+    name: Rust 1.100.1 compatibility (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the separate compatibility toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Check the locked workspace with Rust 1.100.1
+        run: cargo +1.100.1 check --manifest-path ReverieCli-rs/Cargo.toml --workspace --locked
 
   rust:
     name: Rust on ${{ matrix.os }} (${{ matrix.arch }})
@@ -72,10 +92,18 @@ jobs:
           node-version: "24"
       - name: Install fixed Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
+      - name: Use a canonical temporary root for native fixture paths
+        run: node scripts/verification/ci-rust-test-root.mjs
       - name: Check Rust formatting
         run: cargo fmt --manifest-path ReverieCli-rs/Cargo.toml --all -- --check
       - name: Test Rust workspace
-        run: cargo test --manifest-path ReverieCli-rs/Cargo.toml --workspace --locked
+        id: rust_workspace_test
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p .runtime/rust-3.0/ci
+          cargo test --manifest-path ReverieCli-rs/Cargo.toml --workspace --locked 2>&1 | tee .runtime/rust-3.0/ci/workspace-test.log
       - name: Check Rust lints
         run: cargo clippy --manifest-path ReverieCli-rs/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Build native Rust program
@@ -122,15 +150,46 @@ jobs:
         run: node scripts/verification/rust-approval-smoke.mjs
       - name: Run native context compaction, checkpoints and same-conversation resume checks
         run: node scripts/verification/rust-compaction-smoke.mjs
+      - name: Verify ordinary chat assistant-count compaction on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-ordinary-frequency-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-ordinary-frequency"
       - name: Run manual context tools, checkpoint restoration and cancellation checks
         run: node scripts/verification/rust-context-management-smoke.mjs
       - name: Run native LSP stdio, source revisions and lifecycle checks
         run: node scripts/verification/rust-lsp-smoke.mjs
+      - name: Verify Windows language-service project isolation and explicit authorization
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-lsp-project-scope-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-lsp-scope"
       - name: Run OAuth and actual Windows credential storage checks
         if: runner.os == 'Windows'
         run: node scripts/verification/rust-oauth-smoke.mjs
       - name: Run actual Context Engine checks
         run: node scripts/verification/rust-context-smoke.mjs
+      - name: Verify Context ignore, linked worktrees and Git history on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          executable="ReverieCli-rs/target/release/reverie.exe"
+          for test in ignore-watch linked-worktree git-history; do
+            node "scripts/verification/rust-context-${test}-smoke.mjs" "$executable" "${REVERIE_TEST_TEMP}/rv-ctx/$test"
+          done
+      - name: Verify Context documents and output budgets on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          executable="ReverieCli-rs/target/release/reverie.exe"
+          node scripts/verification/rust-context-cli-output-budget-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-ctx/cli-output-budget"
+          node scripts/verification/rust-context-documents-smoke-analysis-v7.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-ctx/documents"
+          node scripts/verification/rust-context-model-output-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-ctx/model-output"
+          node scripts/verification/rust-context-legacy-index-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-ctx/legacy-index"
       - name: Run actual native parser checks
         run: node scripts/verification/rust-parser-smoke.mjs
       - name: Run actual offline resource validation checks
@@ -139,8 +198,47 @@ jobs:
         run: node scripts/verification/rust-run-smoke.mjs
       - name: Run actual provider protocol and signed-state checks
         run: node scripts/verification/rust-provider-smoke.mjs
+      - name: Verify legacy custom Provider configuration migration and rollback
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-provider-migration-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-provider/migration"
+      - name: Verify tracked file changes remain scoped after cold restart
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-file-changes-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-file-changes"
+      - name: Verify Windows session search does not change the active workspace
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-session-search-scope-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-scoped-search"
       - name: Check Pause closes the live HTTP stream and allows an explicit resume
         run: node scripts/verification/rust-prompt-pause-smoke.mjs
+      - name: Verify Windows guidance delivery and recovery after an abrupt exit
+        if: runner.os == 'Windows'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          executable="ReverieCli-rs/target/release/reverie.exe"
+          node scripts/verification/rust-prompt-steer-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-steer/flow"
+          node scripts/verification/rust-prompt-steer-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-steer/cold" --crash-after-ack --discard-recovered
+          node scripts/verification/rust-prompt-steer-tool-boundary-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-steer/tool-boundary"
+      - name: Verify Windows token statistics after a cold restart
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-token-statistics-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-token-usage"
+      - name: Verify stopping an in-flight image generation leaves no partial artifact
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node scripts/verification/rust-media-generation-stop-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-media/generated"
       - name: Verify ModelScope selection, authenticated requests and inventory recovery
         run: node scripts/verification/rust-modelscope-smoke.mjs
       - name: Run actual workspace commands and process-tree cleanup checks
@@ -154,12 +252,91 @@ jobs:
         run: npm rebuild node-pty --prefix ReverieCli-ui
       - name: Build Electron bridge
         run: npm run build:main --prefix ReverieCli-ui
+      - name: Verify Pause, Continue and hard stop in the actual Windows desktop
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          node ReverieCli-ui/node_modules/electron/install.js
+          npm run build:renderer --prefix ReverieCli-ui
+          node scripts/verification/rust-electron-pause-smoke.cjs
+      - name: Verify actual Chromium file selection and Blob downloads on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 60000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-browser-upload-kind-smoke.cjs ReverieCli-ui/dist-electron "${REVERIE_TEST_TEMP}/rv-browser-upload-kind"
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 40000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-browser-blob-smoke.cjs ReverieCli-ui/dist-electron "${REVERIE_TEST_TEMP}/rv-browser-blob"
+      - name: Verify Windows Rust directory approval and generated file download in Electron
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 85000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-browser-folder-approval-smoke.cjs ReverieCli-ui ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-browser-folder-approval"
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 85000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-browser-blob-native-smoke.cjs ReverieCli-ui ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-browser-blob-native"
+      - name: Verify reviewed Chromium POST export on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 45000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-browser-post-page-smoke.cjs ReverieCli-ui/dist-electron "${REVERIE_TEST_TEMP}/rv-browser-post-page"
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 85000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-browser-post-native-smoke.cjs ReverieCli-ui ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-browser-post-native"
+      - name: Verify Windows Electron guidance acknowledgment and Pause race
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        run: node scripts/verification/rust-electron-steer-smoke.cjs
+      - name: Verify Windows native view state and Electron presentation recovery
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          executable="ReverieCli-rs/target/release/reverie.exe"
+          node scripts/verification/rust-riu-core-smoke.mjs "$executable" "${REVERIE_TEST_TEMP}/rv-riu-native"
+          node scripts/verification/rust-riu-presentation-electron-smoke.mjs "$executable"
+      - name: Verify Windows MCP app callbacks and original receipts after restart
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          REVERIE_VERIFY_MCP_APP_HIDDEN: '1'
+        run: |
+          node ReverieCli-ui/scripts/build-info.mjs
+          node scripts/verification/rust-mcp-apps-electron-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-mcp-app-$RANDOM"
       - name: Run native modes, Writer terminal, WStyle and AiO persistence checks
         run: node scripts/verification/rust-modes-smoke.mjs --terminal
+      - name: Verify cross-project session export in Windows Electron
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), process.argv.slice(1), { stdio: "inherit", timeout: 45000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-electron-export-owner-smoke.cjs ReverieCli-ui ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-export-owner"
+      - name: Verify LSP authorization lifecycle in Windows Electron
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node -e 'const result = require("node:child_process").spawnSync(require("./ReverieCli-ui/node_modules/electron"), [...process.argv.slice(1), process.execPath], { stdio: "inherit", timeout: 155000 }); if (result.error) console.error(result.error); process.exit(result.status ?? 1)' scripts/verification/rust-electron-lsp-authorization-smoke.cjs ReverieCli-ui ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-electron-lsp-authorization"
       - name: Run session fork, rewind, export and recoverable history checks
         run: node scripts/verification/rust-transcript-smoke.mjs
       - name: Run actual desktop bridge and task recovery checks
         run: node scripts/verification/rust-desktop-bridge-smoke.mjs
+      - name: Verify Windows desktop terminal input and lifecycle with ConPTY
+        if: runner.os == 'Windows'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $env:REVERIE_TERMINAL_MODULE = Join-Path $PWD 'ReverieCli-ui/dist-electron/session-workspace.js'
+          $env:REVERIE_TERMINAL_READER = Join-Path $env:REVERIE_TEST_TEMP 'terminal-input-reader.exe'
+          $env:REVERIE_TERMINAL_EVIDENCE = Join-Path $env:REVERIE_TEST_TEMP 'rv-terminal-manager'
+          gcc -municode scripts/verification/fixtures/windows-terminal-input-reader.c -o $env:REVERIE_TERMINAL_READER
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/verification/rust-terminal-manager-conpty.test.cjs
+      - name: Verify Windows core terminal and ConPTY resource cleanup
+        if: runner.os == 'Windows'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          node scripts/verification/rust-tui-smoke.mjs ReverieCli-rs/target/release/reverie.exe "${REVERIE_TEST_TEMP}/rv-tui-core" --core-only
       - name: Run actual scrolling terminal and single-prompt checks
         timeout-minutes: 5
         run: node scripts/verification/rust-tui-smoke.mjs
@@ -175,5 +352,15 @@ jobs:
             !.runtime/rust-3.0/skills-smoke/**/test-user/**
             !.runtime/rust-3.0/skills-smoke/**/browser-profile/**
             !.runtime/rust-3.0/skills-smoke/**/native/**
+          include-hidden-files: true
+          if-no-files-found: ignore
+      # Best effort only while a cancelled test's runner can still execute steps.
+      - name: Preserve cancelled Rust workspace test log
+        if: ${{ cancelled() && steps.rust_workspace_test.outcome == 'cancelled' }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-cancelled-log-${{ matrix.os }}-${{ matrix.arch }}-${{ github.sha }}
+          path: .runtime/rust-3.0/ci/workspace-test.log
           include-hidden-files: true
           if-no-files-found: ignore

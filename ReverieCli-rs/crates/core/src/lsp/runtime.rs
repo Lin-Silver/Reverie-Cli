@@ -138,7 +138,7 @@ impl LanguageServer {
             _ = self.shutdown.cancelled() => return Err(protocol::failed(FailureKind::Unavailable,Delivery::NotStarted,"Language service has been closed.")),
             slot = self.connection.lock() => slot,
         };
-        self.verify_now(&mut slot).await?;
+        self.verify_now(&mut slot, &cancel).await?;
         if slot
             .as_ref()
             .is_some_and(|connection| !connection.shared.alive.load(Ordering::Acquire))
@@ -199,7 +199,7 @@ impl LanguageServer {
                 }
             }
         }
-        self.verify_now(&mut slot).await?;
+        self.verify_now(&mut slot, &cancel).await?;
         let connection = slot.as_mut().unwrap();
         let query_future = self.perform(connection, &query, &cancel);
         let result = tokio::select! {
@@ -221,7 +221,23 @@ impl LanguageServer {
         }
         result
     }
-    async fn verify_now(&self, slot: &mut Option<Connection>) -> Result<()> {
+    async fn verify_now(
+        &self,
+        slot: &mut Option<Connection>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let check_cancel = || {
+            if cancel.is_cancelled() {
+                Err(protocol::failed(
+                    FailureKind::Cancelled,
+                    Delivery::NotStarted,
+                    "Language-service query was cancelled before transmission.",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
         let verify = lock(&self.verify)?.clone();
         if let Some(verify) = verify
             && let Err(error) = verify(&self.config)
@@ -242,7 +258,7 @@ impl LanguageServer {
                 &message,
             ));
         }
-        Ok(())
+        check_cancel()
     }
     async fn perform(
         &self,
@@ -314,12 +330,25 @@ impl LanguageServer {
                     query.limit,
                 )
             }
-            Action::Definitions => {
-                if !connection.supports("definitionProvider") {
+            Action::Definitions | Action::References => {
+                let (capability, method, label) = if query.action == Action::References {
+                    (
+                        "referencesProvider",
+                        "textDocument/references",
+                        "references",
+                    )
+                } else {
+                    (
+                        "definitionProvider",
+                        "textDocument/definition",
+                        "definitions",
+                    )
+                };
+                if !connection.supports(capability) {
                     return Err(protocol::failed(
                         FailureKind::Unavailable,
                         Delivery::NotStarted,
-                        "Language server does not advertise definitions.",
+                        format!("Language server does not advertise {label}."),
                     ));
                 }
                 let document = document.as_ref().unwrap();
@@ -328,8 +357,20 @@ impl LanguageServer {
                     character: query.character,
                 }
                 .utf8_offset(&document.text)?;
-                let raw = connection.request("textDocument/definition",json!({"textDocument":{"uri":document.uri},"position":{"line":query.line,"character":query.character}}),self.config.request_timeout_ms,&self.config,cancel).await?;
-                evidence::definitions(&self.project, &self.config, &raw, query.limit)
+                let mut parameters = json!({"textDocument":{"uri":document.uri},"position":{"line":query.line,"character":query.character}});
+                if query.action == Action::References {
+                    parameters["context"] = json!({"includeDeclaration":true});
+                }
+                let raw = connection
+                    .request(
+                        method,
+                        parameters,
+                        self.config.request_timeout_ms,
+                        &self.config,
+                        cancel,
+                    )
+                    .await?;
+                evidence::locations(&self.project, &self.config, &raw, query.limit)
             }
             Action::Diagnostics => {
                 let document = document.as_ref().unwrap();
@@ -604,7 +645,7 @@ impl LspRuntime {
             None
         } else {
             let path = evidence::checked_path(&project, &query.query, true)?;
-            if query.action == Action::Definitions {
+            if matches!(query.action, Action::Definitions | Action::References) {
                 Position {
                     line: query.line,
                     character: query.character,
@@ -842,6 +883,60 @@ impl LspRuntime {
         for server in servers {
             server.close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod query_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn caller_cancellation_does_not_revoke_a_shared_verified_language_server() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let config = ServerConfig::parse(
+            "local-fixture",
+            "manual",
+            &json!({"command":"unused-fixture","extensions":[".rs"],"language_id":"rust"}),
+        )?;
+        let server = LanguageServer::new(fixture.path(), config, None, 1, Arc::new(|_| {}))?;
+        let mut connection = None;
+        let cancelled = CancellationToken::new();
+        let trigger = cancelled.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observer = count.clone();
+        *lock(&server.verify)? = Some(Arc::new(move |_| {
+            observer.fetch_add(1, Ordering::AcqRel);
+            trigger.cancel();
+            Ok(())
+        }));
+        for expected in [1, 1] {
+            let error = server
+                .verify_now(&mut connection, &cancelled)
+                .await
+                .unwrap_err();
+            let failure = error.downcast_ref::<super::super::Failure>().unwrap();
+            assert_eq!(failure.kind, FailureKind::Cancelled);
+            assert_eq!(failure.delivery, Delivery::NotStarted);
+            assert_eq!(count.load(Ordering::Acquire), expected);
+            assert!(!server.shutdown.is_cancelled());
+            assert!(lock(&server.last_error)?.is_none());
+        }
+        let peer = CancellationToken::new();
+        server.verify_now(&mut connection, &peer).await?;
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        *lock(&server.verify)? = Some(Arc::new(|_| Err("Fixture trust was revoked.".into())));
+        let error = server.verify_now(&mut connection, &peer).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<super::super::Failure>().unwrap().kind,
+            FailureKind::Unavailable
+        );
+        assert!(server.shutdown.is_cancelled());
+        assert_eq!(server.state.load(Ordering::Acquire), 4);
+        assert_eq!(
+            lock(&server.last_error)?.as_deref(),
+            Some("Fixture trust was revoked.")
+        );
+        Ok(())
     }
 }
 

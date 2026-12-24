@@ -13,6 +13,14 @@ import type { SessionState } from "./types";
 /** How many transcripts to keep. Enough for the sessions a user cycles between. */
 export const SESSION_CACHE_LIMIT = 12;
 
+// Case folding is only the existing Windows-path convention. Distinct POSIX
+// paths and opaque workspace IDs can differ by case and must not share history.
+function cacheScope(workspace: string): string {
+  return /^[A-Za-z]:[\\/]/.test(workspace) || workspace.startsWith("\\\\")
+    ? workspace.toLowerCase()
+    : workspace;
+}
+
 export class SessionCache {
   private readonly entries = new Map<string, SessionState>();
 
@@ -20,7 +28,7 @@ export class SessionCache {
 
   /** The cached transcript for a session, or undefined when not cached. */
   get(sessionId: string, workspace = "", assistantId?:'aio'): SessionState | undefined {
-    let key = JSON.stringify([assistantId==='aio'?'assistant:aio':workspace.toLowerCase(), String(sessionId || "")]);
+    let key = JSON.stringify([assistantId==='aio'?'assistant:aio':cacheScope(workspace), String(sessionId || "")]);
     if (!workspace) {
       const matches = [...this.entries.keys()].filter(value => JSON.parse(value)[1] === sessionId);
       if (matches.length !== 1) return undefined;
@@ -39,7 +47,7 @@ export class SessionCache {
     if (!session?.id) return;
     const metadata = session.metadata || {};
     const scope = metadata.assistant_id==='aio'?'assistant:aio':workspace ?? String(metadata.workspace_path || metadata.workspace_id || "");
-    const key = JSON.stringify([scope.toLowerCase(), session.id]);
+    const key = JSON.stringify([cacheScope(scope), session.id]);
     this.entries.delete(key);
     this.entries.set(key, session as SessionState);
     while (this.entries.size > this.limit) {
@@ -51,7 +59,7 @@ export class SessionCache {
 
   /** Forget one session, e.g. after it is deleted or archived. */
   delete(sessionId: string, workspace = "",assistantId?:'aio'): void {
-    const owner=assistantId==='aio'?'assistant:aio':workspace.toLowerCase();
+    const owner=assistantId==='aio'?'assistant:aio':cacheScope(workspace);
     for (const key of this.entries.keys()) {
       const [scope,id] = JSON.parse(key);
       if (id === sessionId && (!owner || scope === owner)) this.entries.delete(key);

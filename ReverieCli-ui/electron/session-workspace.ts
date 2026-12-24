@@ -102,6 +102,10 @@ function scriptInput(block:CommandBlock,shell:string,root:string){
   return {script,args,body};
 }
 
+export class TerminalCommandNotStartedError extends Error {
+  constructor(message:string){super(message);this.name="TerminalCommandNotStartedError";}
+}
+
 export class TerminalManager {
   private entries=new Map<string,TerminalEntry>();
   private history=new Map<string,TerminalRecord>();
@@ -134,13 +138,22 @@ export class TerminalManager {
     if(this.submitted.has(request))throw new Error("This command request has already been submitted. Check the terminal.");
     this.submitted.add(request);
     const {projectRoot,sessionId,assistantId,requestId,language}=block;
-    const {record,reused}=await this.start(projectRoot,sessionId,".",undefined,assistantId,block);
-    return {projectRoot,sessionId,assistantId,requestId,language,status:"submitted" as const,reused,terminal:record};
+    let processStartAttempted=false;
+    try{
+      const {record,reused}=await this.start(projectRoot,sessionId,".",undefined,assistantId,block,()=>{processStartAttempted=true;});
+      return {projectRoot,sessionId,assistantId,requestId,language,status:"submitted" as const,reused,terminal:record};
+    }catch(error){
+      // Once node-pty spawn is called, a thrown error may leave process creation
+      // uncertain. Keep the request reserved so this click cannot replay it.
+      if(processStartAttempted || [...this.entries.values()].some(item=>item.record.requestId===requestId))throw error;
+      this.submitted.delete(request);
+      throw new TerminalCommandNotStartedError(error instanceof Error?error.message:String(error));
+    }
   }
   async create(projectRoot:string,sessionId:string,cwd=".",action?:ProjectAction,assistantId?:"aio"):Promise<TerminalRecord>{
     return (await this.start(projectRoot,sessionId,cwd,action,assistantId)).record;
   }
-  private async start(projectRoot:string,sessionId:string,cwd:string,action?:ProjectAction,assistantId?:"aio",block?:CommandBlock){
+  private async start(projectRoot:string,sessionId:string,cwd:string,action?:ProjectAction,assistantId?:"aio",block?:CommandBlock,onProcessStartAttempted?:()=>void){
     if(!sessionId)throw new Error("Create or select a conversation before opening a terminal.");
     if(this.closing)throw new Error("The desktop is closing.");
     if(this.active().length+this.opening.size>=16)throw new Error("The desktop allows at most 16 active user terminals.");
@@ -181,6 +194,9 @@ export class TerminalManager {
       const logPath=path.join(folder,id+".log");
       if(!reserved)await writeFile(logPath,"",{flag:"wx"});
       if(this.closing)throw new Error("The desktop is closing.");
+      // Crossing into node-pty is an uncertain boundary: a synchronous throw does not prove
+      // that no child process was created. Reserve the request before invoking it.
+      onProcessStartAttempted?.();
       const processInstance=pty.spawn(shell,args,{name:"xterm-256color",cols:100,rows:24,cwd:directory,env,useConptyDll:process.platform==="win32"});
       const record:TerminalRecord={id,projectRoot:root,sessionId,assistantId,cwd:directory,shell,pid:processInstance.pid,state:"running",createdAt:new Date().toISOString(),logPath,...(action?{actionId:action.id,command:action.command}:{}),
         ...(block?{requestId:block.requestId,language:block.language}:{}),...(reserved?.record.logTruncated?{logTruncated:true}:{})};
@@ -292,14 +308,19 @@ export function goalInstructions(goal:Goal|null):string {
 export async function saveGoal(root:string,session:string,value:Goal|null):Promise<void>{if(!session)throw new Error("Select a conversation before saving a goal.");await atomicJson(path.join(store(root),"goals",`${key(session)}.json`),value);}
 export class RunJournal {
   private active=new Map<string,{record:RunRecord;writes:Promise<unknown>;pendingBytes:number;dropped:{events:number;bytes:number}}>();
+  private starting=new Set<string>();
   private file(record:RunRecord){return path.join(store(record.projectRoot),"runs",`${record.id}.json`);}
   async start(root:string,sessionId:string,input:unknown,model:string,restoredId?:string):Promise<RunRecord>{
     if(restoredId && !/^[\w-]+$/.test(restoredId))throw new Error('Invalid restored task identity.');
-    let branch="";try{branch=(await gitOutput(root,["branch","--show-current"])).trim();}catch{/* non-Git workspace */}
-    const prior=restoredId ? await readJson<RunRecord|null>(path.join(store(root),'runs',`${restoredId}.json`),null) : null;
-    if(prior && (prior.projectRoot.toLowerCase()!==root.toLowerCase() || prior.sessionId!==sessionId || !['queued','running','paused','waiting_pause'].includes(prior.state)))throw new Error('Only the original native-queued task may resume.');
-    const record:RunRecord={id:restoredId || randomUUID(),projectRoot:root,sessionId,createdAt:prior?.createdAt || new Date().toISOString(),state:"queued",branch,model,input:redact(input),...(prior?.executionRoot?{executionRoot:prior.executionRoot}:{}),...(prior?.taskWorkspaceId?{taskWorkspaceId:prior.taskWorkspaceId}:{}),...(prior?.beforeRef?{beforeRef:prior.beforeRef}:{})};
-    await atomicJson(this.file(record),record);this.active.set(record.id,{record,writes:Promise.resolve(),pendingBytes:0,dropped:{events:0,bytes:0}});return record;
+    const id=restoredId || randomUUID();if(this.active.has(id) || this.starting.has(id))throw new Error('Task is already active.');
+    this.starting.add(id);
+    try{
+      let branch="";try{branch=(await gitOutput(root,["branch","--show-current"])).trim();}catch{/* non-Git workspace */}
+      const prior=restoredId ? await readJson<RunRecord|null>(path.join(store(root),'runs',`${restoredId}.json`),null) : null;
+      if(prior && (prior.projectRoot.toLowerCase()!==root.toLowerCase() || prior.sessionId!==sessionId || !['queued','running','paused','waiting_pause'].includes(prior.state)))throw new Error('Only the original native-queued task may resume.');
+      const record:RunRecord={id,projectRoot:root,sessionId,createdAt:prior?.createdAt || new Date().toISOString(),state:"queued",branch,model,input:redact(input),...(prior?.executionRoot?{executionRoot:prior.executionRoot}:{}),...(prior?.taskWorkspaceId?{taskWorkspaceId:prior.taskWorkspaceId}:{}),...(prior?.beforeRef?{beforeRef:prior.beforeRef}:{})};
+      await atomicJson(this.file(record),record);this.active.set(record.id,{record,writes:Promise.resolve(),pendingBytes:0,dropped:{events:0,bytes:0}});return record;
+    }finally{this.starting.delete(id);}
   }
   async update(id:string,patch:Partial<RunRecord>){const item=this.active.get(id);if(!item)return;Object.assign(item.record,patch);item.writes=item.writes.then(()=>atomicJson(this.file(item.record),redact(item.record)));await item.writes;}
   event(id:string,event:Record<string,unknown>){

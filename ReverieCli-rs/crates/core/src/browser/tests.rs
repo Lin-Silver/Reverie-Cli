@@ -9,6 +9,54 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn browser_failure_not_started_is_explicit_without_changing_wire_result() {
+    let failure = BrowserFailure {
+        code: FailureCode::AdapterRejected,
+        delivery: Delivery::NotStarted,
+    };
+    assert_eq!(
+        failure.to_string(),
+        "Browser adapter rejected the requested operation. The browser action was not sent."
+    );
+    assert_eq!(
+        serde_json::to_value(&failure).unwrap(),
+        json!({"code":"adapter_rejected","delivery":"not_started"})
+    );
+    let completed = BrowserFailure {
+        delivery: Delivery::Completed,
+        ..failure
+    };
+    assert_eq!(
+        completed.to_string(),
+        "Browser adapter rejected the requested operation."
+    );
+    assert_eq!(
+        serde_json::to_value(completed).unwrap(),
+        json!({"code":"adapter_rejected","delivery":"completed"})
+    );
+}
+
+#[test]
+fn browser_failure_unknown_warns_against_automatic_retry_without_changing_wire_result() {
+    let failure = BrowserFailure {
+        code: FailureCode::AdapterRejected,
+        delivery: Delivery::Unknown,
+    };
+    assert_eq!(
+        failure.to_string(),
+        concat!(
+            "Browser adapter rejected the requested operation. ",
+            "The browser action may already have been sent. ",
+            "Check the page first; do not retry automatically."
+        )
+    );
+    assert_eq!(
+        serde_json::to_value(failure).unwrap(),
+        json!({"code":"adapter_rejected","delivery":"unknown"})
+    );
+}
+
 struct Fixture {
     _directory: tempfile::TempDir,
     runtime: BrowserRuntime,
@@ -111,6 +159,9 @@ fn observation(tab: BrowserTab) -> AdapterResult {
                     name: "Input".into(),
                     text: String::new(),
                     editable: true,
+                    origin: None,
+                    upload_directory: None,
+                    post_download_url: None,
                     bounds: Rectangle {
                         x: 10.0,
                         y: 20.0,
@@ -125,6 +176,9 @@ fn observation(tab: BrowserTab) -> AdapterResult {
                     name: "Submit".into(),
                     text: "Submit".into(),
                     editable: false,
+                    origin: None,
+                    upload_directory: None,
+                    post_download_url: Some("https://example.test/export".into()),
                     bounds: Rectangle {
                         x: 140.0,
                         y: 20.0,
@@ -1023,6 +1077,179 @@ fn adapter_generation_changes_retire_old_credentials() {
     assert_eq!(kinds.len(), ActionKind::ALL.len());
 }
 
+#[tokio::test]
+async fn adapter_replacement_rejects_late_reply_without_resolving_fresh_request() {
+    let mut fixture = fixture();
+    let (old_sink, mut old_events) = tokio::sync::mpsc::unbounded_channel();
+    let old_pending = begin(&fixture, BrowserAction::List).unwrap();
+    let old_waiter = tokio::spawn(async move {
+        old_pending
+            .wait(
+                Arc::new(move |event| {
+                    let _ = old_sink.send(event);
+                }),
+                &CancellationToken::new(),
+                Duration::from_secs(10),
+            )
+            .await
+    });
+    let old_request = request(
+        &tokio::time::timeout(Duration::from_secs(5), old_events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let late = completion(&old_request, AdapterResult::Listed { tabs: vec![tab(1)] });
+    let retired = fixture.key.clone();
+    fixture.runtime.unregister_adapter(&retired).unwrap();
+    let cancel = old_events.try_recv().unwrap();
+    assert_eq!(cancel["type"], "browser.cancel");
+    assert_eq!(cancel["request_id"], old_request.request_id);
+    assert_eq!(cancel["delivery"], "unknown");
+    assert!(old_events.try_recv().is_err());
+    assert_eq!(
+        old_waiter.await.unwrap().unwrap_err(),
+        BrowserFailure {
+            code: FailureCode::AdapterUnavailable,
+            delivery: Delivery::Unknown,
+        }
+    );
+
+    fixture.key = fixture
+        .runtime
+        .register_adapter(descriptor(), true)
+        .unwrap();
+    assert_eq!(retired.host().host_id, fixture.key.host().host_id);
+    assert_ne!(retired.host().generation, fixture.key.host().generation);
+    let (new_sink, mut new_events) = tokio::sync::mpsc::unbounded_channel();
+    let fresh_pending = begin(&fixture, BrowserAction::List).unwrap();
+    let fresh_waiter = tokio::spawn(async move {
+        fresh_pending
+            .wait(
+                Arc::new(move |event| {
+                    let _ = new_sink.send(event);
+                }),
+                &CancellationToken::new(),
+                Duration::from_secs(10),
+            )
+            .await
+    });
+    let fresh_request = request(
+        &tokio::time::timeout(Duration::from_secs(5), new_events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(&fresh_request.host, fixture.key.host());
+    assert_ne!(fresh_request.request_id, old_request.request_id);
+    for key in [&retired, &fixture.key] {
+        assert_eq!(
+            rejected(fixture.runtime.complete(key, late.clone())),
+            BrowserFailure {
+                code: FailureCode::WrongHost,
+                delivery: Delivery::NotStarted,
+            }
+        );
+    }
+    // Even a new-generation envelope cannot settle the retired request ID.
+    let mut late = late;
+    late.host = fresh_request.host.clone();
+    assert_eq!(
+        rejected(fixture.runtime.complete(&fixture.key, late)),
+        BrowserFailure {
+            code: FailureCode::UnknownRequest,
+            delivery: Delivery::NotStarted,
+        }
+    );
+    assert!(!fresh_waiter.is_finished());
+    fixture
+        .runtime
+        .complete(
+            &fixture.key,
+            completion(&fresh_request, AdapterResult::Listed { tabs: vec![] }),
+        )
+        .unwrap();
+    let fresh_reply = fresh_waiter.await.unwrap().unwrap();
+    assert_eq!(fresh_reply.delivery, Delivery::Completed);
+    assert_eq!(fresh_reply.request_id, fresh_request.request_id);
+    assert!(matches!(fresh_reply.result, AdapterResult::Listed { tabs } if tabs.is_empty()));
+    assert!(new_events.try_recv().is_err());
+    assert_eq!(
+        rejected(begin(
+            &fixture,
+            BrowserAction::Observe {
+                tab_id: tab(1).tab_id
+            }
+        ))
+        .code,
+        FailureCode::UnknownTab,
+    );
+}
+
+#[tokio::test]
+async fn adapter_replacement_list_never_restores_old_owner_or_observation() {
+    let mut fixture = fixture();
+    open(&fixture).await;
+    let retired = observe(&fixture, tab(1)).await;
+    let click = |target| BrowserAction::Click {
+        target,
+        element_id: "button-1".into(),
+    };
+    let former_scope = fixture.scope.clone();
+
+    fixture.runtime.unregister_adapter(&fixture.key).unwrap();
+    fixture.key = fixture
+        .runtime
+        .register_adapter(descriptor(), true)
+        .unwrap();
+    fixture.scope.run_id = "new-fixture-run".into();
+    assert_eq!(
+        rejected(begin(&fixture, click(retired.clone()))).code,
+        FailureCode::UnknownTab,
+    );
+    // A fresh list may contain an identical tab ID and revision, but no observation.
+    perform(
+        &fixture,
+        BrowserAction::List,
+        AdapterResult::Listed { tabs: vec![tab(1)] },
+    )
+    .await;
+    assert_eq!(
+        rejected(begin(&fixture, click(retired.clone()))),
+        BrowserFailure {
+            code: FailureCode::StaleObservation,
+            delivery: Delivery::NotStarted,
+        }
+    );
+
+    let current = observe(&fixture, tab(1)).await;
+    assert_eq!(current.tab_id, retired.tab_id);
+    assert_eq!(current.revision, retired.revision);
+    assert_ne!(current.observation_id, retired.observation_id);
+    assert_eq!(
+        rejected(begin(&fixture, click(retired))).code,
+        FailureCode::StaleObservation,
+    );
+    assert_eq!(
+        rejected(fixture.runtime.begin_request(
+            former_scope,
+            fixture.profile.clone(),
+            fixture.key.host().clone(),
+            click(current.clone()),
+        )),
+        BrowserFailure {
+            code: FailureCode::ScopeMismatch,
+            delivery: Delivery::NotStarted,
+        }
+    );
+    perform(
+        &fixture,
+        click(current),
+        AdapterResult::Changed { tab: tab(2) },
+    )
+    .await;
+}
+
 #[test]
 fn generated_types_follow_the_serialized_contract_without_credentials() {
     let definitions = typescript_types();
@@ -1049,4 +1276,160 @@ fn generated_types_follow_the_serialized_contract_without_credentials() {
         serde_json::to_value(ProfileMode::Ephemeral).unwrap(),
         json!("ephemeral")
     );
+}
+
+#[tokio::test]
+async fn post_download_requires_adapter_opt_in_and_a_current_same_origin_target() {
+    let current = fixture();
+    open(&current).await;
+    let target = observe(&current, tab(1)).await;
+    let action = |target: BrowserTarget, element: &str, origin: &str, url: &str| {
+        BrowserAction::DownloadPost {
+            target,
+            element_id: element.into(),
+            origin: origin.into(),
+            url: url.into(),
+            path: "export.bin".into(),
+        }
+    };
+    let origin = "https://example.test";
+    let endpoint = "https://example.test/export";
+    drop(
+        begin(
+            &current,
+            action(target.clone(), "button-1", origin, endpoint),
+        )
+        .unwrap(),
+    );
+    for (element, form_origin, url) in [
+        ("missing", origin, endpoint),
+        ("button-1", origin, "https://example.test/changed"),
+        ("input-1", origin, endpoint),
+        ("button-1", origin, "https://foreign.test/export"),
+        (
+            "button-1",
+            "https://foreign.test",
+            "https://foreign.test/export",
+        ),
+        (
+            "button-1",
+            origin,
+            "https://example.test/export?key=example",
+        ),
+    ] {
+        assert_eq!(
+            rejected(begin(
+                &current,
+                action(target.clone(), element, form_origin, url)
+            ))
+            .code,
+            FailureCode::InvalidRequest
+        );
+    }
+    let mut stale = target.clone();
+    stale.revision += 1;
+    assert_eq!(
+        rejected(begin(&current, action(stale, "button-1", origin, endpoint))).code,
+        FailureCode::StaleObservation
+    );
+
+    let mut legacy = fixture();
+    legacy.runtime.unregister_adapter(&legacy.key).unwrap();
+    let mut actions = descriptor();
+    actions
+        .actions
+        .retain(|action| *action != ActionKind::DownloadPost);
+    legacy.key = legacy.runtime.register_adapter(actions, true).unwrap();
+    open(&legacy).await;
+    let legacy_target = observe(&legacy, tab(1)).await;
+    assert_eq!(
+        rejected(begin(
+            &legacy,
+            action(legacy_target, "button-1", origin, endpoint)
+        ))
+        .code,
+        FailureCode::InvalidRequest
+    );
+}
+
+#[tokio::test]
+async fn staged_upload_dispatch_preserves_approved_directory_kind_and_frame_origin() {
+    for directory in [true, false] {
+        let f = fixture();
+        open(&f).await;
+        let mut result = observation(tab(1));
+        let AdapterResult::Observed { observation } = &mut result else {
+            unreachable!()
+        };
+        let origin = "https://child.test";
+        let input = &mut observation.elements[0];
+        input.editable = false;
+        input.origin = Some(origin.into());
+        input.upload_directory = Some(directory);
+        let target = perform(
+            &f,
+            BrowserAction::Observe {
+                tab_id: tab(1).tab_id,
+            },
+            result,
+        )
+        .await
+        .target()
+        .unwrap();
+        let action = |folder: bool, source: &str| BrowserAction::Upload {
+            target: target.clone(),
+            element_id: "input-1".into(),
+            origin: source.into(),
+            path: if folder { "payload/" } else { "payload" }.into(),
+        };
+        for wrong in [
+            action(!directory, origin),
+            action(directory, "https://example.test"),
+        ] {
+            assert_eq!(rejected(begin(&f, wrong)).code, FailureCode::InvalidRequest);
+        }
+
+        let pending = begin(&f, action(directory, origin)).unwrap();
+        // transfer::prepare returns a private absolute PathBuf without a trailing slash.
+        let staged = f._directory.path().join("payload");
+        if directory {
+            std::fs::create_dir(&staged).unwrap();
+        } else {
+            std::fs::write(&staged, b"fixture").unwrap();
+        }
+        pending
+            .set_transfer_path(staged.to_str().unwrap().to_owned())
+            .unwrap();
+        let key = f.key.clone();
+        let runtime = f.runtime.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            let emitted = request(&event);
+            let BrowserAction::Upload {
+                path,
+                origin: actual,
+                ..
+            } = &emitted.action
+            else {
+                panic!("Expected an upload")
+            };
+            assert_eq!(actual, origin);
+            assert_eq!(path, staged.to_str().unwrap());
+            assert_eq!(staged.is_dir(), directory);
+            runtime
+                .complete(
+                    &key,
+                    completion(&emitted, AdapterResult::Changed { tab: tab(2) }),
+                )
+                .unwrap();
+        });
+        let reply = pending
+            .wait(sink, &CancellationToken::new(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(reply.delivery, Delivery::Completed);
+        assert_eq!(
+            rejected(begin(&f, action(directory, origin))).code,
+            FailureCode::StaleObservation
+        );
+    }
 }

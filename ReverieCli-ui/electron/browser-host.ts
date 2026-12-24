@@ -4,6 +4,7 @@ import type { BrowserWindow, Session } from "electron";
 import type { AdapterResult, BrowserCompletion, BrowserHostRef, BrowserProfile, BrowserRequest, BrowserScope, BrowserTab, Delivery } from "../src/generated/core-types";
 import { BROWSER_PROTOCOL, browserId, browserRequest, browserSummaryUrl, browserTitle, browserUrl } from "./browser-policy";
 import { BrowserPage, navigateHistory, type HistoryAction } from "./browser-page";
+import { configureBrowserDownloads } from "./browser-download";
 
 export interface BrowserInvalidation {
   host: BrowserHostRef;
@@ -17,7 +18,7 @@ export interface BrowserInvalidation {
 export interface BrowserHostState {
   host: BrowserHostRef;
   disposed: boolean;
-  frame_support: "main_frame_and_open_shadow";
+  frame_support: "frames_and_open_shadow";
   busy: number;
   tabs: { tab: BrowserTab; scope: BrowserScope; profile: BrowserProfile; loading: boolean; available: boolean; active: boolean; canGoBack: boolean; canGoForward: boolean; busy: boolean }[];
 }
@@ -27,6 +28,7 @@ export interface BrowserHostOptions {
   host: BrowserHostRef;
   /** Must return a dedicated guest Session; profile sharing policy belongs to the application. */
   resolveSession(scope: BrowserScope, profile: BrowserProfile): Session | Promise<Session>;
+  postDownload?: boolean;
   onInvalidated(invalidation: BrowserInvalidation): void | Promise<void>;
   onChanged(state: BrowserHostState): void;
 }
@@ -44,6 +46,7 @@ interface Guest {
   closed: boolean;
   notifications: Promise<void>;
   notificationError: boolean;
+  panelNavigation?: AbortController;
   lastReported?: BrowserTab;
 }
 
@@ -72,6 +75,7 @@ export class BrowserHost {
   private readonly options: BrowserHostOptions;
   private readonly tabs = new Map<string, Guest>();
   private readonly active = new Map<string, ActiveRequest>();
+  private readonly pending = new Set<Promise<void>>();
   private readonly busy = new Set<string>();
   private readonly configured = new WeakSet<Session>();
   private bounds: Electron.Rectangle;
@@ -91,13 +95,16 @@ export class BrowserHost {
   async receive(input: BrowserRequest): Promise<BrowserCompletion> {
     const request = browserRequest(input);
     const owner = ownerOf(request.scope, request.profile);
+    if (request.action.action === "download_post" && !this.options.postDownload) return completion(request, "not_started");
     if (this.disposed || request.host.host_id !== this.options.host.host_id || request.host.generation !== this.options.host.generation
       || this.active.has(request.request_id) || this.busy.has(owner)) return Promise.resolve(completion(request, "not_started"));
     const promise = new Promise<BrowserCompletion>(resolve => {
       const context: ActiveRequest = { request, owner, started: false, cancelled: false, settled: false, abort: new AbortController(), resolve };
       this.active.set(request.request_id, context); this.busy.add(owner);
       const release = () => { this.active.delete(request.request_id); this.busy.delete(owner); this.changed(); };
-      void Promise.resolve().then(() => this.dispatch(context)).then(result => { release(); this.finish(context, result); }, () => { release(); this.finish(context, context.started ? "unknown" : "not_started"); });
+      const operation = Promise.resolve().then(() => this.dispatch(context)).then(result => { release(); this.finish(context, result); }, () => { release(); this.finish(context, context.started ? "unknown" : "not_started"); });
+      this.pending.add(operation);
+      void operation.finally(() => this.pending.delete(operation));
     });
     this.changed();
     return promise;
@@ -113,7 +120,7 @@ export class BrowserHost {
   }
 
   state(): BrowserHostState {
-    return { host: { ...this.options.host }, disposed: this.disposed, frame_support: "main_frame_and_open_shadow", busy: this.busy.size,
+    return { host: { ...this.options.host }, disposed: this.disposed, frame_support: "frames_and_open_shadow", busy: this.busy.size,
       tabs: Array.from(this.tabs.values()).map(guest => ({ tab: { ...this.tabRecord(guest), url: browserSummaryUrl(guest.view.webContents.getURL()) },
         scope: { ...guest.scope }, profile: { ...guest.profile }, loading: guest.view.webContents.isLoading(),
         available: !guest.unavailable && !guest.closed, active: guest.id === this.selected,
@@ -148,10 +155,16 @@ export class BrowserHost {
   async navigateTab(tabId: string, action: HistoryAction): Promise<void> {
     const guest = this.tabs.get(tabId);
     if (!guest || guest.unavailable || guest.closed || this.busy.has(guest.owner)) throw new Error("Browser tab is unavailable.");
+    const navigation = new AbortController();
+    guest.panelNavigation = navigation;
     this.busy.add(guest.owner);
     this.changed();
-    try { await navigateHistory(guest.view.webContents, action, () => this.invalidate(guest)); }
-    finally { this.busy.delete(guest.owner); this.changed(); }
+    try { await navigateHistory(guest.view.webContents, action, () => this.invalidate(guest), navigation.signal); }
+    finally {
+      guest.panelNavigation = undefined;
+      this.busy.delete(guest.owner);
+      this.changed();
+    }
   }
 
   async dispose(): Promise<void> {
@@ -162,6 +175,7 @@ export class BrowserHost {
     const guests = Array.from(this.tabs.values());
     for (const guest of guests) this.closeGuest(guest);
     await Promise.all(guests.map(guest => guest.notifications));
+    await Promise.allSettled(Array.from(this.pending));
     this.changed();
     // The injected Session resolver owns profile storage and its retention policy.
   }
@@ -226,7 +240,7 @@ export class BrowserHost {
     guestSession.setDevicePermissionHandler(() => false);
     guestSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
     guestSession.setBluetoothPairingHandler((_details, callback) => callback({ confirmed: false }));
-    guestSession.on("will-download", event => event.preventDefault());
+    configureBrowserDownloads(guestSession);
     this.configured.add(guestSession);
   }
 
@@ -257,7 +271,7 @@ export class BrowserHost {
     contents.on("did-navigate-in-page", () => this.invalidate(guest));
     contents.on("did-frame-navigate", () => this.invalidate(guest));
     contents.on("page-title-updated", () => this.invalidate(guest));
-    contents.on("render-process-gone", () => { guest.unavailable = true; this.invalidate(guest); for (const active of this.active.values()) if (active.guest === guest) this.cancel(active.request.request_id); });
+    contents.once("render-process-gone", () => this.closeGuest(guest));
     contents.once("destroyed", () => this.retireGuest(guest));
     contents.debugger.on("detach", () => { if (!guest.closed) { guest.unavailable = true; this.invalidate(guest); for (const active of this.active.values()) if (active.guest === guest) this.cancel(active.request.request_id); } });
     try {
@@ -275,6 +289,8 @@ export class BrowserHost {
   private retireGuest(guest: Guest): void {
     if (guest.closed) return;
     guest.closed = true;
+    // Settle this tab's panel request before close can detach its listeners.
+    guest.panelNavigation?.abort();
     this.invalidate(guest, true);
     this.tabs.delete(guest.id);
     if (this.selected === guest.id) { this.selected = undefined; this.visible = false; }
@@ -298,8 +314,20 @@ export class BrowserHost {
     if (action.action === "open") {
       const guest = await this.createGuest(context);
       try {
-        this.check(context); await guest.view.webContents.loadURL(action.url); this.check(context);
-        return { type: "opened", tab: await this.report(guest, true) };
+        this.check(context);
+        const contents = guest.view.webContents;
+        const stop = () => {
+          // Only interrupt this new guest. Keep the owner busy until loadURL settles.
+          try { if (!guest.closed && !contents.isDestroyed()) contents.stop(); }
+          catch { /* Chromium may already be tearing down the guest. */ }
+        };
+        context.abort.signal.addEventListener("abort", stop, { once: true });
+        try { await contents.loadURL(action.url); }
+        finally { context.abort.signal.removeEventListener("abort", stop); }
+        this.check(context);
+        const tab = await this.report(guest, true);
+        this.check(context);
+        return { type: "opened", tab };
       } catch (error) { this.closeGuest(guest); throw error; }
     }
     if (action.action === "list") {
@@ -317,7 +345,7 @@ export class BrowserHost {
     if (action.action === "observe") {
       context.started = true;
       const visible = guest.view.getVisible() && this.options.parent.isVisible() && !this.options.parent.isMinimized();
-      const observation = await guest.page.observe(context.request.request_id, guest.scope.project_root, visible, check);
+      const observation = await guest.page.observe(context.request.request_id, guest.scope.project_root, visible, check, this.options.postDownload);
       const tab = await this.report(guest, false);
       check();
       return {type:"observed", observation:{...observation, tab}};

@@ -171,6 +171,49 @@ impl MemoryItem {
         Ok(())
     }
 
+    pub(super) fn is_open_at(&self, timestamp: &str) -> Result<bool> {
+        let at = time(timestamp)?;
+        Ok(self.valid_to.is_empty()
+            && (self.created_at.is_empty() || time(&self.created_at)? <= at)
+            && (self.valid_from.is_empty() || time(&self.valid_from)? <= at))
+    }
+
+    pub(super) fn can_reconfirm(&self, incoming: &Self) -> bool {
+        self.content == incoming.content
+            && self.scope == incoming.scope
+            && self.memory_type == incoming.memory_type
+            && (self.scope != "session"
+                || self.metadata.get("session_id") == incoming.metadata.get("session_id"))
+            && self.tags == incoming.tags
+            && self.confidence == incoming.confidence
+            && self.metadata.get("topic") == incoming.metadata.get("topic")
+            && self.supersedes.is_empty()
+            && !self.valid_from.is_empty()
+            && self.evidence.first().is_some_and(|link| {
+                link["event_type"] == "memory_remembered"
+                    && self
+                        .source_event_ids
+                        .first()
+                        .is_some_and(|id| link["event_id"] == id.as_str())
+            })
+    }
+
+    pub(super) fn retain_confirmations_at(&mut self, at: &DateTime<Utc>) {
+        let mut later = std::collections::BTreeSet::new();
+        self.evidence.retain(|link| {
+            if link["event_type"] == "memory_remembered"
+                && let Some(id) = link["event_id"].as_str()
+                && let Some(date) = link["reconfirmed_at"].as_str()
+                && time(date).is_ok_and(|date| date > *at)
+            {
+                later.insert(id.to_owned());
+                return false;
+            }
+            true
+        });
+        self.source_event_ids.retain(|id| !later.contains(id));
+    }
+
     pub(super) fn fingerprint(&self) -> String {
         let normalized = self
             .content

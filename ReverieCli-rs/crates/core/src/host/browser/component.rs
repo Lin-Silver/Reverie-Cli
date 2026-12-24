@@ -104,7 +104,7 @@ impl Component {
             .env("REVERIE_BROWSER_TOKEN", &token)
             .env(
                 "REVERIE_BROWSER_ACTIONS",
-                serde_json::to_string(ActionKind::ALL)?,
+                serde_json::to_string(&super::baseline_browser_actions())?,
             )
             .env_remove("ELECTRON_RUN_AS_NODE")
             .stdin(Stdio::null())

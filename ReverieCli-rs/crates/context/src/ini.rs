@@ -34,7 +34,7 @@ pub(crate) fn sections(module: &str, body: &str) -> Result<Vec<Chunk>, String> {
         }
         if let Some(name) = text
             .strip_prefix('[')
-            .and_then(|text| text.split_once(']').map(|(name, _)| name))
+            .and_then(|text| text.rsplit_once(']').map(|(name, _)| name))
         {
             if name.is_empty() || !seen_sections.insert(name.to_owned()) {
                 return Err(format!(

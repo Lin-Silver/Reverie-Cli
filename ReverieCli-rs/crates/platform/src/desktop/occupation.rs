@@ -13,16 +13,24 @@ use windows_sys::{
     w,
 };
 
+fn cancelled() -> Failure {
+    refused("CANCELLED", "Cancelled before desktop dispatch.")
+}
+
 /// Hold the same logon-session mutex as the Python client through the entire async operation.
 pub async fn occupy(
     cancel: &CancellationToken,
     writes: bool,
 ) -> Result<impl Drop + use<>, Failure> {
     let (ready, acquired) = oneshot::channel();
-    let cancel = cancel.clone();
+    let worker_cancel = cancel.clone();
     // A Win32 mutex must be released by its acquiring thread. Dropping the returned
     // channel on any async exit wakes that thread, including when the future is dropped.
     tokio::task::spawn_blocking(move || {
+        if ready.is_closed() || worker_cancel.is_cancelled() {
+            let _ = ready.send(Err(cancelled()));
+            return;
+        }
         let raw = unsafe {
             CreateMutexW(
                 std::ptr::null(),
@@ -43,11 +51,8 @@ pub async fn occupy(
         let mutex = unsafe { OwnedHandle::from_raw_handle(raw) };
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if ready.is_closed() || cancel.is_cancelled() {
-                let _ = ready.send(Err(refused(
-                    "CANCELLED",
-                    "Cancelled before desktop dispatch.",
-                )));
+            if ready.is_closed() || worker_cancel.is_cancelled() {
+                let _ = ready.send(Err(cancelled()));
                 return;
             }
             match unsafe { WaitForSingleObject(mutex.as_raw_handle(), 50) } {
@@ -83,7 +88,52 @@ pub async fn occupy(
             return;
         }
     });
-    acquired
-        .await
-        .map_err(|_| refused("DESKTOP_LOCK_FAILED", "The desktop lock worker stopped."))?
+    // The blocking pool may itself be queued. Cancellation must not wait for
+    // that worker or hand a newly acquired lease to a caller that already stopped.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(cancelled()),
+        result = acquired => result
+            .map_err(|_| refused("DESKTOP_LOCK_FAILED", "The desktop lock worker stopped."))?,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn cancellation_does_not_wait_for_a_queued_lock_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Keep the only worker busy so this test never needs a real desktop lease.
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let (started, ready) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.recv();
+            });
+            ready.await.unwrap();
+            let cancel = CancellationToken::new();
+            let mut claim = std::pin::pin!(occupy(&cancel, true));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(claim.as_mut().poll(&mut cx).is_pending());
+            cancel.cancel();
+            let outcome = claim.as_mut().poll(&mut cx);
+            assert!(matches!(
+                outcome,
+                Poll::Ready(Err(Failure {
+                    code: "CANCELLED",
+                    uncertain: false,
+                    ..
+                }))
+            ));
+            drop(release);
+            blocker.await.unwrap();
+        });
+    }
 }

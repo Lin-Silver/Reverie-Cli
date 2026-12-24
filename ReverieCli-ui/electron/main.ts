@@ -1,3 +1,5 @@
+import { generatedFile, isGeneratedMedia, type Original } from "./generated-media";
+import { openGeneratedMedia } from "./generated-media-window";
 import { ViewInstances } from "./view-interactions";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, nativeTheme, Notification, protocol, shell, Tray } from "electron";
 import { assertCoreAction, assertCoreResponse, normalizeCorePayload } from "./core-actions";
@@ -26,7 +28,7 @@ import { importAttachments, saveClipboardImage, validateAttachments, type Compos
 import { saveSessionExport, type SessionExportRequest } from "./session-export";
 import { gitSnapshot, gitPatch, gitMutate, gitCommit, gitPushPlan, gitPush, gitOutput, readPreview, listDirectory, readEditorFile, saveEditorFile, type DiffScope, type PushPlan } from "./workbench";
 import { computerImagePreview } from "./computer-image-preview";
-import { TerminalManager, RunJournal, actions, saveActions, loadGoal, saveGoal, goalInstructions, readJson, atomicJson, type ProjectAction, type Goal, type LocalNotification } from "./session-workspace";
+import { TerminalManager, TerminalCommandNotStartedError, RunJournal, actions, saveActions, loadGoal, saveGoal, goalInstructions, readJson, atomicJson, type ProjectAction, type Goal, type LocalNotification } from "./session-workspace";
 import { isolateTask, incorporateTask } from './task-isolation';
 import { verificationEvidence } from './task-verification';
 import { AiOHost } from './aio-host';
@@ -50,7 +52,7 @@ import {
   type StoredUiPreferences,
 } from "./preferences";
 import { VIEW_SCHEME, ViewHost } from "./view-host";
-import { attachViewDownloadGuard, attachViewFrameGuards, attachViewProtocol, createViewGuardLog } from "./view-session";
+import { attachViewFrameGuards, attachViewSession, createViewGuardLog } from "./view-session";
 import { prepareViewResolution } from "./view-resolve";
 import { runIsolationProbe } from "./view-isolation-runner";
 
@@ -71,6 +73,7 @@ const launchOptions = parseDesktopLaunchOptions(process.argv);
 // origin. It is a standard, secure scheme that obeys CSP and cannot fetch or run a service
 // worker; privileges must be declared before the app becomes ready.
 protocol.registerSchemesAsPrivileged([
+  {scheme: "reverie-media", privileges: {standard: true, secure: true, stream: true}},
   {
     scheme: VIEW_SCHEME,
     privileges: {
@@ -169,7 +172,7 @@ async function readDesktopSettings(): Promise<DesktopSettings> {
 }
 
 async function saveDesktopSettings(settings: DesktopSettings): Promise<void> {
-  await writeFile(runtimePaths.settings, JSON.stringify(settings, null, 2), "utf8");
+  await atomicJson(runtimePaths.settings, settings);
 }
 
 let desktopSettingsQueue: Promise<void> = Promise.resolve();
@@ -219,20 +222,7 @@ function rememberProject(preferences: StoredUiPreferences, projectRoot: string):
   return { ...preferences, recentProjects };
 }
 
-function forgetProject(preferences: StoredUiPreferences, projectRoot: string): StoredUiPreferences {
-  const target = path.resolve(projectRoot);
-  return {
-    ...preferences,
-    recentProjects: preferences.recentProjects.filter((item) => !samePath(item, target)),
-    archivedSessions: Object.fromEntries(
-      Object.entries(preferences.archivedSessions).filter(([item]) => !samePath(item, target)),
-    ),
-  };
-}
-
-function attachmentDirectory(projectRoot: string): string {
-  return path.join(path.resolve(projectRoot), ".reverie", "attachments");
-}
+const PROJECT_DELETION_UNAVAILABLE = "Project data deletion is unavailable in this build. No project records were changed.";
 
 function attachmentRoot(requested?: string): string {
   if (!bridge) throw new Error("Reverie core bridge is not initialized.");
@@ -301,7 +291,19 @@ const workerPool = new WorkerPool<CoreBridge>(4, worker => worker.stop("Idle ker
 const approvalOwners = new Map<string, string>();
 const questionOwners = new Map<string, string>();
 const stopBeforeStart = new Set<string>();
-const viewInstances = new ViewInstances();
+const viewInstances = new ViewInstances(interactionId => {
+  for (const [leaseId, executor] of executors) {
+    if (executor.interactionId !== interactionId || stopBeforeStart.has(leaseId)) continue;
+    stopBeforeStart.add(leaseId);
+    // A shared bridge can be busy with an unrelated prompt. Before run.started
+    // the event handler below owns cancellation of this specific callback.
+    if (executor.nativeRunId && executor.worker.hasActivePrompt()) {
+      void executor.worker.request("stopPrompt", {
+        projectRoot: executor.root, sessionId: executor.sessionId, runId: executor.nativeRunId,
+      }).catch(error => log(`View callback stop failed: ${String(error)}`));
+    }
+  }
+});
 const coordinator = new ExecutionCoordinator(entries => mainWindow?.webContents.send("core:event", { type: "executors.changed", entries, maximum: 4 }));
 const notificationFile = path.join(runtimeRoot, "notifications.json");
 let notifications: LocalNotification[] = [];
@@ -371,6 +373,7 @@ async function requestAppQuit(): Promise<void> {
 async function activateWorkspace(projectRoot: string): Promise<string> {
   if (!bridge) throw new Error("Reverie core bridge is not initialized.");
   viewInstances.clear();
+  viewHost.releaseAll();
   const resolved = await activateWorkspaceInPlace(bridge, projectRoot, async (nextProjectRoot) => {
     knownWorkspaceRoots.add(path.resolve(nextProjectRoot).toLowerCase());
     await mutateDesktopSettings((settings) => ({
@@ -438,11 +441,19 @@ async function createWindow(): Promise<void> {
 
   knownWorkspaceRoots.add(path.resolve(projectRoot).toLowerCase());
   for(const root of [...(settings.workspaceRoots || []),...normalizeUiPreferences(settings.ui).recentProjects])if(isWorkspaceDirectory(root))knownWorkspaceRoots.add(path.resolve(root).toLowerCase());
-  bridge = new CoreBridge(projectRoot, coreAppRoot, executable, (message) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
+  const viewOwnerWindow = mainWindow;
+  const viewOwnerBridge = bridge = new CoreBridge(projectRoot, coreAppRoot, executable, (message) => {
+    // Reserve the host-only top-level marker; native notifications are prompt.event.
+    if (message.type !== "desktop.view-bridge-closed" && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("core:event", message);
     }
   }, bridgeEnvironment);
+  viewOwnerBridge.onPassiveViewBridgeClosed = (notice) => {
+    if (bridge !== viewOwnerBridge || mainWindow !== viewOwnerWindow || viewOwnerWindow.isDestroyed()) return;
+    viewInstances.clear();
+    viewHost.releaseAll();
+    viewOwnerWindow.webContents.send("core:event", notice);
+  };
   desktopBrowser = new DesktopBrowser(mainWindow, bridge, message => { void log(message); });
   void bridge.start().catch((error) => log(`Core startup failed: ${error instanceof Error ? error.message : String(error)}`));
 
@@ -450,11 +461,8 @@ async function createWindow(): Promise<void> {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
-  // Generative-view boundaries that cannot affect the shell: the view scheme answers 404
-  // until a view is registered, the download guard only fires for `reverie-view:` items,
-  // and the navigation guard only judges sub-frames, of which the shell has none.
-  attachViewProtocol(mainWindow.webContents.session, viewHost);
-  attachViewDownloadGuard(mainWindow.webContents.session, viewGuardLog);
+  // Generative-view boundaries apply to the entire session hosting the frames.
+  attachViewSession(mainWindow.webContents.session, viewHost, viewGuardLog);
   attachViewFrameGuards(mainWindow.webContents, viewHost, viewGuardLog);
   mainWindow.webContents.on("before-input-event", (_event, input) => {
     if (input.type === "keyDown" && input.key === "Escape" && mainWindow?.webContents.focusedFrame?.url.startsWith("reverie-view:")) {
@@ -468,7 +476,15 @@ async function createWindow(): Promise<void> {
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     }
   });
-  mainWindow.webContents.on("did-start-navigation", (_event, _url, _inPlace, isMainFrame) => { if (isMainFrame) viewInstances.clear(); });
+  const retireWindowViews = () => {
+    if (mainWindow !== viewOwnerWindow || bridge !== viewOwnerBridge) return;
+    viewInstances.clear();
+    viewHost.releaseAll();
+  };
+  mainWindow.webContents.on("render-process-gone", retireWindowViews);
+  mainWindow.webContents.on("did-start-navigation", (event, _url, isInPlace, isMainFrame) => {
+    if ((event.isMainFrame ?? isMainFrame) && !(event.isSameDocument ?? isInPlace)) retireWindowViews();
+  });
   mainWindow.once("ready-to-show", () => mainWindow?.show());
   windowTray?.destroy();
   windowTray = createWindowTray(
@@ -535,6 +551,9 @@ ipcMain.handle("desktop:browser-panel", (event, root: string, sessionId: string,
 });
 
 async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,payload:JsonRecord,restoredRequest?:JsonRecord,restoredRun?:JsonRecord):Promise<JsonRecord> {
+  // A read-only deletion preview is not a committed deletion. Until the kernel
+  // can commit and attest to it, no destructive project action reaches the core.
+  if (action === "deleteProjectData") throw new Error(PROJECT_DELETION_UNAVAILABLE);
   if(!bridge)throw new Error('Reverie core bridge is not initialized.');
   if (action === "wstyleCommand") {
     const root=path.resolve(String(payload.projectRoot || bridge.getProjectRoot()));
@@ -554,11 +573,7 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
   if (action === "releaseView") {
     const id = String(payload.interactionId || "");
     const released = viewInstances.revoke(id);
-    if (released) viewHost.release(released.viewId);
-    for (const [leaseId, executor] of executors) if (executor.interactionId === id) {
-      stopBeforeStart.add(leaseId);
-      if (executor.worker.hasActivePrompt()) void executor.worker.request("stopPrompt", { sessionId: executor.sessionId }).catch(() => {});
-    }
+    if (released?.bindingToken) viewHost.releaseToken(released.bindingToken);
     return { type: "view.released" };
   }
   if (["setViewState", "updateViewModelContext", "callViewTool"].includes(action)) {
@@ -630,9 +645,9 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
       const saved=previous?.request as JsonRecord|undefined;
       if(saved?.hostManaged===true){
         if(previous!.session_id!==sessionId || !samePath(root,String(saved.projectRoot)) || saved.assistantId!==payload.assistantId)throw new Error('The original task belongs to a different conversation or workspace.');
-        if(!samePath(root,String(previous!.execution_root))){
+        if(!samePath(path.toNamespacedPath(root),path.toNamespacedPath(String(previous!.execution_root)))){
           previousTask=(await journal.list(root)).find(run=>run.id===previous!.id);
-          if(!previousTask || previousTask.sessionId!==sessionId || !samePath(previousTask.projectRoot,root) || (previousTask.input as JsonRecord)?.assistantId!==payload.assistantId || !previousTask.executionRoot || !samePath(previousTask.executionRoot,String(previous!.execution_root)))throw new Error('The original task recovery record is unavailable; verify its retained worktree before continuing.');
+          if(!previousTask || previousTask.sessionId!==sessionId || !samePath(previousTask.projectRoot,root) || (previousTask.input as JsonRecord)?.assistantId!==payload.assistantId || !previousTask.executionRoot || !samePath(path.toNamespacedPath(previousTask.executionRoot),path.toNamespacedPath(String(previous!.execution_root))))throw new Error('The original task recovery record is unavailable; verify its retained worktree before continuing.');
         }
       }
     }
@@ -692,6 +707,16 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
       worker = acquired.worker;
       const onEvent = (message: JsonRecord) => {
         const nativeEvent = message.event as JsonRecord;
+        if (viewCall && nativeEvent.type === "run.started" && typeof nativeEvent.run_id === "string" && nativeEvent.run_id) {
+          const executor = executors.get(lease.id);
+          if (executor && !executor.nativeRunId) {
+            executor.nativeRunId = nativeEvent.run_id;
+            if (stopBeforeStart.has(lease.id)) {
+              void executor.worker.request("stopPrompt", { projectRoot: root, sessionId, runId: executor.nativeRunId })
+                .catch(error => log(`View callback stop failed: ${String(error)}`));
+            }
+          }
+        }
         const decision = nativeEvent.type === 'user.question' || nativeEvent.type === 'approval.request';
         const event: JsonRecord = { ...nativeEvent, project_root: root, session_id: sessionId, run_id: decision ? nativeEvent.run_id || record.id : record.id,assistant_id:payload.assistantId };
         if(event.type==='run.started')event.prompt_already_saved=nativeEvent.run_id===record.id && payload.promptAlreadySaved===true;
@@ -705,7 +730,7 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
       if (viewCall) mainWindow?.webContents.send("core:event", { type: "prompt.event", event: { type: "view.run", state: "running", project_root: root, session_id: sessionId, run_id: record.id } });
       const preparation = await Promise.allSettled([
         acquired.reused ? Promise.resolve() : worker.request("initialize", { projectRoot: root, executionRoot: payload.executionRoot, deferPayloads: true }),
-        task || (queuedRun && record.beforeRef) ? Promise.resolve() : workingSnapshot(root, `refs/reverie/runs/${record.id}/before`).then(() => journal.update(record.id,{beforeRef:`refs/reverie/runs/${record.id}/before`})).catch(error => { journal.event(record.id,{type:"snapshot.unavailable",error:String(error)}); }),
+        !lease.gitCheckout || task || (queuedRun && record.beforeRef) ? Promise.resolve() : workingSnapshot(root, `refs/reverie/runs/${record.id}/before`).then(() => journal.update(record.id,{beforeRef:`refs/reverie/runs/${record.id}/before`})).catch(error => { journal.event(record.id,{type:"snapshot.unavailable",error:String(error)}); }),
       ]);
       for (const result of preparation) if (result.status === "rejected") throw result.reason;
       if(stopBeforeStart.has(lease.id))throw new Error('Run stopped before tools started.');
@@ -731,9 +756,10 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
         if (!viewCall) desktopBrowser?.finish(record.id, !keepTabs);
       }
       if(!resumedReview)runRevision = Number(response.run_revision ?? runRevision);
-      const result = viewCall ? { success: response.status === "success", output_text: response.output, error: response.error } : response.result as JsonRecord;
-      let cancelled = result.state === "cancelled" || !result.success && stopBeforeStart.has(lease.id);
-      let completionState=result.success ? 'completed' : cancelled ? 'cancelled' : 'failed';
+      const result = viewCall ? { success: response.status === "success", state: response.status, output_text: response.output, error: response.error } : response.result as JsonRecord;
+      const paused = !viewCall && result.state === "interrupted" && stopBeforeStart.has(lease.id);
+      let cancelled = !paused && (result.state === "cancelled" || !result.success && stopBeforeStart.has(lease.id));
+      let completionState=result.success ? 'completed' : paused ? 'interrupted' : cancelled ? 'cancelled' : 'failed';
       if(resumedReview && !cancelled){
         const evidence=verificationEvidence(result);result.verification=evidence;
         if(!evidence.passed){result.success=false;result.error=`Acceptance needs review: ${evidence.evidence}`;completionState='waiting_user';}
@@ -760,15 +786,15 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
         const incorporation=await coordinator.incorporate(lease.id,()=>incorporateTask(root,task,record.id));
         await journal.update(record.id,{incorporation,afterRef:`refs/reverie/runs/${record.id}/after`});
         if(incorporation.conflicts.length){completionState='waiting_incorporation';result.success=false;result.error=`Task result retained in ${task.path}. Conflicts: ${incorporation.conflicts.join(', ')}`;}
-      }else if (!cancelled) {
+      }else if (!cancelled && !paused && lease.gitCheckout) {
         try { await workingSnapshot(task?.path || root, `refs/reverie/runs/${record.id}/after`); await journal.update(record.id,{afterRef:`refs/reverie/runs/${record.id}/after`}); } catch (error) { journal.event(record.id,{type:"snapshot.unavailable",error:String(error)}); }
       }
       result.completion_state=completionState;
       await journal.finish(record.id, result, completionState);
       await writeRun(completionState,result);
       finalized=true;
-      mainWindow?.webContents.send('core:event',{type:'prompt.event',event:{type:'conversation.saved',project_root:root,session_id:sessionId,assistant_id:payload.assistantId,state:completionState}});
-      if (!cancelled) await publishNotification(root, sessionId, record.id, result.success ? "completed" : "failed", result.success ? "Reverie 已完成 / Completed" : "Reverie 运行失败 / Failed", String(result.error || result.output_text || "").slice(0,220),payload.assistantId==='aio'?'aio':undefined).catch(error=>log(`Completion notification failed: ${String(error)}`));
+      mainWindow?.webContents.send('core:event',{type:'prompt.event',event:{type:'conversation.saved',project_root:root,session_id:sessionId,run_id:record.id,assistant_id:payload.assistantId,state:completionState}});
+      if (!cancelled && !paused) await publishNotification(root, sessionId, record.id, result.success ? "completed" : "failed", result.success ? "Reverie 已完成 / Completed" : "Reverie 运行失败 / Failed", String(result.error || result.output_text || "").slice(0,220),payload.assistantId==='aio'?'aio':undefined).catch(error=>log(`Completion notification failed: ${String(error)}`));
       if (viewCall) viewInstances.require(payload);
       return assertCoreResponse(action, response);
     } catch (error) {
@@ -798,8 +824,8 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
     if(payload.assistantId==='aio' && entry && !executor)return {type:'run.control',state:action==='pausePrompt'?'paused':'queued',run_id:''};
     if (!entry || !executor) throw new Error("No active run belongs to this project and conversation.");
     if (payload.runId && payload.runId !== executor.runId) throw new Error('The selected run is no longer active.');
-    if (action === "stopPrompt") { stopBeforeStart.add(entry.id); if (!executor.worker.hasActivePrompt()) return { type:"run.control",state:"stopping",run_id:executor.runId }; }
-    return assertCoreResponse(action, await executor.worker.request(action,{...payload,...(payload.runId?{runId:executor.nativeRunId || executor.runId}:{})}));
+    if (action === "stopPrompt") { stopBeforeStart.add(entry.id); if ((executor.interactionId && !executor.nativeRunId) || !executor.worker.hasActivePrompt()) return { type:"run.control",state:"stopping",run_id:executor.runId }; }
+    return assertCoreResponse(action, await executor.worker.request(action,{...payload,...(payload.runId || executor.interactionId ? {runId:executor.nativeRunId || executor.runId} : {})}));
   }
   if (action === "resolveApproval" || action === "resolveUserInput") {
     const owners = action === "resolveApproval" ? approvalOwners : questionOwners;
@@ -813,37 +839,83 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
     owners.delete(identity); return response;
   }
   if (action === "getView") {
-    // The kernel's response carries the model-safe `view` AND an authoritative
-    // `resolved` path block. prepareViewResolution hands the paths to the host
-    // registrar ONLY and builds a path-free reference for the renderer. The
-    // registrar widens containment to the kernel ViewStore's own views dir
-    // (trusted, never model-supplied) and binds an opaque `reverie-view:` url.
-    // A forged view id never reaches here: the kernel's getView raises first.
-    const generation = viewInstances.generation;
-    const response = await bridge.request(action, payload);
-    if (generation !== viewInstances.generation) throw new Error("View resolution expired during session switch.");
-    const reference = await prepareViewResolution(response, async (source) => {
-      await viewHost.allowRoot(source.viewsRoot);
-      const binding = await viewHost.register({
-        viewId: source.viewId,
-        revision: source.revision,
-        sessionId: source.sessionId,
-        directory: source.directory,
-        entry: source.entry,
-        mimeType: source.mimeType,
+    // Keep native's selected-session/latest-revision form and original project
+    // routing. The active bridge remains the authority for interaction leases.
+    const ownerBridge = bridge;
+    const ownerProject = ownerBridge.getProjectRoot();
+    const {sessionId, viewId, revision, projectRoot} = payload;
+    if (typeof viewId !== "string" || !viewId.trim()
+        || (sessionId != null && (typeof sessionId !== "string" || !sessionId))
+        || (revision != null && (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1))) {
+      throw new Error("Invalid view owner or revision.");
+    }
+    const requestedViewId = viewId.trim();
+    // Only use an absolute path as an early hint; the authoritative store root
+    // later unifies aliases. Do not reinterpret relative or null native routing.
+    const projectHint = projectRoot === undefined ? ownerProject
+      : typeof projectRoot === "string" && path.isAbsolute(projectRoot) ? projectRoot : undefined;
+    const ticket = viewInstances.reserveRead({viewId:requestedViewId, sessionId:sessionId ?? undefined, revision:revision ?? undefined, projectHint});
+    const publication: {owned?: {interactionId:string; bindingToken:string}} = {};
+    try {
+      await ownerBridge.start();
+      const lifecycle = ownerBridge.viewHostLifecycle();
+      const ownsBridge = () => {
+        const current = ownerBridge.viewHostLifecycle();
+        return !!lifecycle && !!current && bridge === ownerBridge && ticket.generation === viewInstances.generation
+          && samePath(ownerProject, ownerBridge.getProjectRoot())
+          && current.bridgeIncarnation === lifecycle.bridgeIncarnation && current.generation === lifecycle.generation;
+      };
+      const mayPublish = () => ownsBridge() && viewInstances.isCurrentRead(ticket);
+      if (!mayPublish()) throw new Error("View resolution expired before the read.");
+      const response = await ownerBridge.request(action, payload);
+      if (!mayPublish()) throw new Error("View resolution expired during the read.");
+      const reference = await prepareViewResolution(response, async (source) => {
+        if (!mayPublish()) throw new Error("View resolution expired before registration.");
+        if (source.viewId !== requestedViewId || (sessionId != null && source.sessionId !== sessionId)
+            || (revision != null && source.revision !== revision)) {
+          throw new Error("Resolved view does not match the requested owner and revision.");
+        }
+        const storageScope = await viewHost.allowRoot(source.viewsRoot, mayPublish);
+        const owner = {projectRoot:ownerProject, storageScope, sessionId:source.sessionId, viewId:source.viewId, revision:source.revision};
+        viewInstances.claimRead(ticket, owner);
+        const binding = await viewHost.register({
+          viewId:owner.viewId, revision:owner.revision, sessionId:owner.sessionId, directory:source.directory, entry:source.entry, mimeType:source.mimeType,
+        }, mayPublish, (bindingToken) => {
+          // This callback and host publication run in one synchronous turn.
+          // Main never returns or accepts an internal binding token through IPC.
+          const previous = viewInstances.bindingForSlot(owner);
+          const interactionId = viewInstances.commitRead(ticket, { ...owner, bindingToken });
+          publication.owned = {interactionId, bindingToken};
+          return previous;
+        });
+        return { url: binding.url, policyId: binding.policyId };
       });
-      return { url: binding.url, policyId: binding.policyId };
-    });
-    if (generation !== viewInstances.generation) throw new Error("View resolution expired during session switch.");
-    const interactionId = viewInstances.register({ ...reference, projectRoot: bridge.getProjectRoot() });
-    return assertCoreResponse(action, { type: "view.resolved", view: { ...reference, interactionId } });
+      const bound = publication.owned;
+      if (!bound || !ownsBridge() || !viewInstances.ownsBinding(bound.interactionId, bound.bindingToken)) {
+        throw new Error("View resolution expired before delivery.");
+      }
+      return assertCoreResponse(action, { type: "view.resolved", view: { ...reference, interactionId:bound.interactionId, hostLifecycle:lifecycle } });
+    } catch (error) {
+      // The binding and lease might have been retired or replaced during delivery.
+      // Revoke only this publication, never another binding of the same view id.
+      if (publication.owned) {
+        viewInstances.revoke(publication.owned.interactionId);
+        viewHost.releaseToken(publication.owned.bindingToken);
+      }
+      throw error;
+    } finally {
+      viewInstances.finishRead(ticket);
+    }
   }
-  if (["deleteSession", "deleteSessions", "forkSession", "rewindSession", "rollbackCheckpoint", "deleteProjectData"].includes(action)) {
+  if (["deleteSession", "deleteSessions", "forkSession", "rewindSession", "rollbackCheckpoint"].includes(action)) {
     const root=String(payload.projectRoot || bridge.getProjectRoot()); const sessionId=String(payload.sessionId || "");
     if (coordinator.list().some(item=>samePath(item.projectRoot,root) && (!sessionId || item.sessionId===sessionId)) || terminals.active(root).some(item=>!sessionId || item.sessionId===sessionId)) throw new Error("Stop the affected session runs and terminals before removing or restoring records.");
   }
-  if (action === "getSession" && viewInstances.selectSession(String(payload.sessionId || ""))) viewHost.releaseAll();
-  if (["initialize", "loadSession", "createSession", "deleteSession", "deleteSessions", "forkSession", "rewindSession", "deleteProjectData"].includes(action)) { viewInstances.clear(); viewHost.releaseAll(); }
+  // Mirror the native selection rule: background refreshes and earlier
+  // transcript pages must not revoke the currently selected view.
+  if (action === "getSession" && payload.select !== false && payload.before == null
+      && viewInstances.selectSession(String(payload.sessionId || ""))) viewHost.releaseAll();
+  if (["initialize", "loadSession", "createSession", "deleteSession", "deleteSessions", "forkSession", "rewindSession"].includes(action)) { viewInstances.clear(); viewHost.releaseAll(); }
   const response = await bridge.request(action, payload);
   if(action==='aioControl'){
     const controlled=await aioHost?.controlsChanged() ?? [];
@@ -859,13 +931,27 @@ async function executeCoreRequest(action:ReturnType<typeof assertCoreAction>,pay
   return assertCoreResponse(action, response);
 }
 
-ipcMain.handle("core:cancel", async (_event, owner?: {projectRoot:string;sessionId:string}) => {
+ipcMain.handle("core:cancel", async (_event, owner?: { projectRoot: string; sessionId: string; runId: string; assistantId?: "aio" }) => {
   if (!mainWindow || _event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error("Only the trusted top frame may cancel runs.");
-  if (!bridge) return;
-  const active = [...executors.values()].filter(item => samePath(item.root, owner?.projectRoot || bridge!.getProjectRoot()) && (!owner || item.sessionId === owner.sessionId));
-  if (active.length > 1) throw new Error("Select a specific session run for forced termination.");
-  if (coordinator.list().length > 1 || [...executors.values()].some(item => !active.includes(item))) throw new Error("Stop other conversations before terminating the shared kernel.");
-  if (active[0]) await active[0].worker.stop("Forced stop requested; verify incomplete effects."); else await bridge.restart();
+  const entries = coordinator.list();
+  const shared = "Stop other conversations before terminating the shared kernel.";
+  // Only initialization retries are ownerless. A stale confirmation must never restart the bridge.
+  if (owner === undefined) {
+    if (entries.length || executors.size || compactions.size) throw new Error(shared);
+    await bridge?.restart();
+    return;
+  }
+  if (!owner || typeof owner.projectRoot !== "string" || !path.isAbsolute(owner.projectRoot)
+      || typeof owner.sessionId !== "string" || !owner.sessionId || typeof owner.runId !== "string" || !owner.runId
+      || (owner.assistantId !== undefined && owner.assistantId !== "aio")) throw new Error("Select a specific session run for forced termination.");
+  const entry = coordinator.find(owner.projectRoot, owner.sessionId, owner.assistantId);
+  const operation = entry ? executors.get(entry.id) : compactions.get(owner.runId);
+  if (!operation || operation.runId !== owner.runId || !samePath(operation.root, owner.projectRoot)
+      || operation.sessionId !== owner.sessionId || operation.assistantId !== owner.assistantId) {
+    throw new Error("The selected run is no longer active.");
+  }
+  if (entries.length !== (entry ? 1 : 0) || executors.size + compactions.size !== 1) throw new Error(shared);
+  await operation.worker.stop("Forced stop requested; verify incomplete effects.");
 });
 
 // Bring the window to the front: restore it if minimized, show it if hidden,
@@ -929,61 +1015,9 @@ ipcMain.handle("desktop:select-semantic-bundle",async()=>{
   return result.canceled?null:result.filePaths[0]??null;
 });
 
-ipcMain.handle("desktop:delete-workspace", async (_event, projectRoot: string) => {
-  if (!mainWindow || !bridge) return null;
-  const requestedProject = String(projectRoot ?? "").trim();
-  if (!requestedProject) throw new Error("Project path is required.");
-  const target = path.resolve(requestedProject);
-  if (coordinator.list().some(item=>samePath(item.projectRoot,target)) || terminals.active(target).length) throw new Error("Stop this project's runs and terminals before deleting its records.");
-  const current = path.resolve(bridge.getProjectRoot());
-  const settings = await readDesktopSettings();
-  const preferences = normalizeUiPreferences(settings.ui);
-  const knownProjects = [current, ...preferences.recentProjects];
-  if (!knownProjects.some((item) => samePath(item, target))) {
-    throw new Error("Only the current or a recent Reverie project can be deleted.");
-  }
-  const remaining = preferences.recentProjects
-    .map((item) => path.resolve(item))
-    .filter((item) => !samePath(item, target) && isWorkspaceDirectory(item));
-  let nextProjectRoot = samePath(current, target) ? remaining[0] : current;
-
-  if (!nextProjectRoot) {
-    const selection = await dialog.showOpenDialog(mainWindow, {
-      title: localizedUiText(preferences.language, "删除当前项目后切换到…", "Choose a workspace after deleting the current project…"),
-      defaultPath: path.dirname(target),
-      properties: ["openDirectory", "createDirectory"],
-    });
-    if (selection.canceled || !selection.filePaths[0]) return null;
-    nextProjectRoot = path.resolve(selection.filePaths[0]);
-    if (samePath(nextProjectRoot, target)) {
-      throw new Error(localizedUiText(preferences.language, "请选择另一个工作区后再删除当前项目。", "Choose another workspace before deleting the current project."));
-    }
-  }
-
-  let deletedSessions = 0;
-  if (existsSync(target)) {
-    const response = await bridge.request("deleteProjectData", { projectRoot: target, confirmed: true });
-    deletedSessions = Number(response.deleted_sessions ?? 0);
-    const attachments = attachmentDirectory(target);
-    if (path.dirname(attachments).toLowerCase() === path.join(target, ".reverie").toLowerCase()) {
-      await rm(attachments, { recursive: true, force: true });
-    }
-  }
-
-  const updated = await mutateDesktopSettings((currentSettings) => {
-    const withoutTarget = forgetProject(normalizeUiPreferences(currentSettings.ui), target);
-    return {
-      ...currentSettings,
-      projectRoot: nextProjectRoot,
-      ui: rememberProject(withoutTarget, nextProjectRoot),
-    };
-  });
-  bridge.setProjectRoot(nextProjectRoot);
-  return {
-    projectRoot: nextProjectRoot,
-    deletedSessions,
-    preferences: uiPreferencesPayload(normalizeUiPreferences(updated.ui)),
-  };
+ipcMain.handle("desktop:delete-workspace", async () => {
+  // Do not select another project, change preferences or remove attachments.
+  throw new Error(PROJECT_DELETION_UNAVAILABLE);
 });
 
 ipcMain.handle("desktop:export-session", async (_event, request: SessionExportRequest) => {
@@ -1060,8 +1094,15 @@ ipcMain.handle("desktop:workbench", async (_event, operation: string, payload: J
     const metadata = session?.metadata as JsonRecord | undefined;
     if (admin !== bridge || !mainWindow || _event.sender !== mainWindow.webContents || _event.senderFrame !== mainWindow.webContents.mainFrame
       || session?.id !== sessionId || !absoluteRoot(metadata?.workspace_path)
-      || !samePath(metadata.workspace_path, root) || (metadata.assistant_id ?? undefined) !== assistantId) throw new Error("Markdown reply owner does not match this workspace and conversation.");
-    return terminals.runBlock({...owner, requestId, language, code});
+      || !samePath(path.toNamespacedPath(metadata.workspace_path), path.toNamespacedPath(root)) || (metadata.assistant_id ?? undefined) !== assistantId) throw new Error("Markdown reply owner does not match this workspace and conversation.");
+    try {
+      return await terminals.runBlock({...owner, requestId, language, code});
+    } catch (error) {
+      if (error instanceof TerminalCommandNotStartedError) return {
+        ...owner, requestId, language, status: "not-started" as const, error: error.message,
+      };
+      throw error;
+    }
   }
   const root = attachmentRoot(String(payload.projectRoot || bridge.getProjectRoot()));
   const sessionId = String(payload.sessionId || "");
@@ -1101,6 +1142,26 @@ ipcMain.handle("desktop:workbench", async (_event, operation: string, payload: J
   if (operation === "preview" || operation === "open-editor") {
     const file = String(payload.file || "");
     const relative = path.relative(root, path.resolve(root, file));
+    if (isGeneratedMedia(path.resolve(root, file))) {
+      if (!mainWindow || _event.sender !== mainWindow.webContents || _event.senderFrame !== mainWindow.webContents.mainFrame
+        || !samePath(root, bridge.getProjectRoot()) || typeof payload.sessionId !== "string"
+        || (payload.assistantId !== undefined && payload.assistantId !== "aio")) throw new Error("Invalid generated media owner.");
+      const admin = bridge;
+      const revision = admin.getMediaRevision();
+      const active = () => bridge === admin && revision === admin.getMediaRevision() && samePath(root, admin.getProjectRoot());
+      const owner = {root, sessionId, assistantId};
+      return generatedFile({
+        current: () => active() ? owner : null,
+        async read(session, relative) {
+          const reply = await admin.request("resolveGeneratedMedia", {projectRoot:root, sessionId:session, assistantId, file:relative});
+          if (reply.type !== "generated.media" || reply.sessionId !== session || reply.projectRoot !== root
+            || reply.assistantId !== (assistantId ?? null) || typeof reply.bytes !== "string" || !reply.artifact)
+            throw new Error("Invalid generated media reply.");
+          return [reply.artifact as Original, Buffer.from(reply.bytes, "base64")];
+        },
+        open: (mime, bytes) => openGeneratedMedia(mime, bytes, active),
+      }, operation, {...owner, file});
+    }
     let preview;
     if (path.isAbsolute(file) && (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))) {
       if (payload.assistantId !== undefined && payload.assistantId !== 'aio') throw new Error("Invalid desktop image owner.");

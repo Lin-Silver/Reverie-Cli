@@ -162,27 +162,29 @@ fn observe_paths(
         paths.directories.into_iter().collect::<BTreeSet<_>>(),
         RecursiveMode::NonRecursive,
     );
-    for path in watched.difference(&desired) {
-        if let Err(error) = watcher.unwatch(path)
+    // Keep the set in sync with every successful OS subscription, even if
+    // another path disappears or cancellation interrupts reconciliation.
+    let removed = watched.difference(&desired).cloned().collect::<Vec<_>>();
+    for path in removed {
+        if cancelled() {
+            return Err("Context watching cancelled.".into());
+        }
+        if let Err(error) = watcher.unwatch(&path)
             && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
         {
             return Err(error.into());
         }
+        watched.remove(&path);
     }
-    let mut present = BTreeSet::new();
-    for path in &desired {
+    for path in desired {
         if cancelled() {
             return Err("Context watching cancelled.".into());
         }
-        if !path.is_dir() {
-            continue;
+        if !watched.contains(&path) && path.is_dir() {
+            watcher.watch(&path, mode)?;
+            watched.insert(path);
         }
-        if !watched.contains(path) {
-            watcher.watch(path, mode)?;
-        }
-        present.insert(path.clone());
     }
-    *watched = present;
     Ok(())
 }
 
@@ -208,9 +210,7 @@ fn update(
     let cancelled = || control.stopped.is_cancelled() || cycle.is_cancelled();
     progress(control, sink, "structure", 0, 0);
     let (revision, fork) = {
-        let mut engine = engine
-            .lock()
-            .map_err(|_| "Context Engine lock was poisoned.")?;
+        let mut engine = crate::context_jobs::lock_engine(engine, &cancelled)?;
         // A save can replace a file between its inventory and parse. The engine
         // rolls back that transaction, so take a fresh inventory for this watch cycle.
         let mut structural = engine.index_with_cancel(false, &cancelled);
@@ -269,6 +269,57 @@ fn update(
     Ok(())
 }
 
+fn finish_cycle(
+    control: &Control,
+    sink: &EventSink,
+    cycle: &CancellationToken,
+    result: Result<()>,
+) -> Result<()> {
+    // Retire the ID before publishing a terminal event; a stop sent from
+    // that event must not be accepted for a completed cycle.
+    *control
+        .active
+        .lock()
+        .map_err(|_| "Context watcher control lock was poisoned.")? = None;
+    // A stop received after update succeeds cannot undo its committed work.
+    let cancelled = result.is_err() && (control.stopped.is_cancelled() || cycle.is_cancelled());
+    progress(
+        control,
+        sink,
+        if cancelled {
+            "cancelled"
+        } else if result.is_ok() {
+            "finished"
+        } else {
+            "error"
+        },
+        1,
+        1,
+    );
+    if let Ok(mut state) = control.state.lock() {
+        state.operation = None;
+        let native_error = control
+            .watch_error
+            .lock()
+            .map(|mut error| std::mem::take(&mut *error))
+            .unwrap_or_else(|_| "Context watcher error lock was poisoned.".into());
+        state.error = if cancelled {
+            String::new()
+        } else {
+            result.err().map_or(native_error, |error| error.to_string())
+        };
+        state.status = if !state.error.is_empty() {
+            "error"
+        } else if cancelled {
+            "cancelled"
+        } else {
+            "watching"
+        }
+        .into();
+    }
+    Ok(())
+}
+
 fn watch(
     root: &Path,
     engine: &Arc<Mutex<ContextEngine>>,
@@ -310,6 +361,7 @@ fn watch(
                     && (event.need_rescan() || event.paths.iter().any(|path| relevant_path(path)))
             }
             Err(error) => {
+                event_control.reset_watches.store(true, Ordering::Relaxed);
                 if let Ok(mut message) = event_control.watch_error.lock() {
                     *message = error.to_string();
                 }
@@ -383,46 +435,12 @@ fn watch(
             control.stopped.is_cancelled() || cycle.is_cancelled()
         })
         .and_then(|_| update(engine, resources, control, sink, &cycle));
-        let cancelled = control.stopped.is_cancelled() || cycle.is_cancelled();
-        progress(
-            control,
-            sink,
-            if cancelled {
-                "cancelled"
-            } else if result.is_ok() {
-                "finished"
-            } else {
-                "error"
-            },
-            1,
-            1,
-        );
-        if let Ok(mut state) = control.state.lock() {
-            state.operation = None;
-            let native_error = control
-                .watch_error
-                .lock()
-                .map(|error| error.clone())
-                .unwrap_or_else(|_| "Context watcher error lock was poisoned.".into());
-            state.error = if cancelled {
-                String::new()
-            } else {
-                result.err().map_or(native_error, |error| error.to_string())
-            };
-            state.status = if !state.error.is_empty() {
-                "error"
-            } else if cancelled {
-                "cancelled"
-            } else {
-                "watching"
-            }
-            .into();
-        }
-        *control
-            .active
+        let retry = control
+            .watch_error
             .lock()
-            .map_err(|_| "Context watcher control lock was poisoned.")? = None;
-        pending = receiver.try_recv().is_ok();
+            .is_ok_and(|error| !error.is_empty());
+        finish_cycle(control, sink, &cycle, result)?;
+        pending = receiver.try_recv().is_ok() || (retry && !cycle.is_cancelled());
     }
     if let Ok(mut state) = control.state.lock() {
         state.enabled = false;
@@ -450,6 +468,141 @@ mod tests {
                 "Native watch did not reach its boundary: {state}"
             );
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn recovered_watch_clears_transient_error_and_can_cancel_while_queued() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("fixture.md"), "# Ready").unwrap();
+        let engine = Arc::new(Mutex::new(
+            ContextEngine::open(&root, &temp.path().join("data/db")).unwrap(),
+        ));
+        let monitor = ContextMonitor::start(
+            root,
+            engine.clone(),
+            Arc::new(SemanticResources::new(temp.path().join("models"))),
+            temp.path().join("config.json"),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        wait(&monitor, |state| state["status"] == "watching");
+        *monitor.control.watch_error.lock().unwrap() = "transient native failure".to_owned();
+        monitor.wake();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while monitor.status()["status"] != "error" && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(monitor.status()["error"], "transient native failure");
+        let guard = engine.lock().unwrap();
+        monitor.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let op = loop {
+            if let Some(op) = monitor.operation()
+                && op.phase == "structure"
+            {
+                break op;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(monitor.cancel_operation(&op.operation_id));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while monitor.operation().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let queued = monitor.operation().is_some();
+        drop(guard);
+        assert!(!queued, "cancel waited for the engine");
+        monitor.wake();
+        wait(&monitor, |state| {
+            state["status"] == "watching" && state["error"] == ""
+        });
+    }
+
+    #[test]
+    fn stop_at_watch_completion_reports_the_committed_outcome() {
+        const OPERATION: &str = "watch-fixture";
+        for (stop_before_commit, expected_phase, expected_status) in [
+            (true, "cancelled", "cancelled"),
+            (false, "finished", "watching"),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("workspace");
+            fs::create_dir(&root).unwrap();
+            let root = crate::config::canonical_project(&root).unwrap();
+            fs::write(root.join("source.md"), "# Committed watch evidence\n").unwrap();
+            let database = temporary.path().join("application/context.sqlite3");
+            let engine = Arc::new(Mutex::new(ContextEngine::open(&root, &database).unwrap()));
+            let resources = SemanticResources::new(temporary.path().join("resources"));
+            let cycle = CancellationToken::new();
+            let (wake, _receiver) = mpsc::sync_channel(1);
+            let monitor = Arc::new(ContextMonitor {
+                configuration: temporary.path().join("application/config.json"),
+                control: Arc::new(Control {
+                    stopped: CancellationToken::new(),
+                    wake,
+                    active: Mutex::new(Some((OPERATION.into(), cycle.clone()))),
+                    watch_error: Mutex::new(String::new()),
+                    changed_paths: Mutex::new(BTreeSet::new()),
+                    reset_watches: AtomicBool::new(false),
+                    state: Mutex::new(ContextWatchState {
+                        enabled: true,
+                        status: "starting".into(),
+                        backend: "fixture".into(),
+                        project_root: root.to_string_lossy().into_owned(),
+                        revision: 0,
+                        semantic_revision: 0,
+                        manifest_sha256: None,
+                        operation: Some(ContextOperation {
+                            operation_id: OPERATION.into(),
+                            project_root: root.to_string_lossy().into_owned(),
+                            action: "watchWorkspace".into(),
+                            phase: "queued".into(),
+                            completed: 0,
+                            total: 0,
+                        }),
+                        error: String::new(),
+                    }),
+                }),
+                thread: None,
+            });
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let received = events.clone();
+            let watcher = monitor.clone();
+            let sink: EventSink = Arc::new(move |event| {
+                if stop_before_commit && event["phase"] == "structure" {
+                    assert!(watcher.cancel_operation(OPERATION));
+                } else if matches!(event["phase"].as_str(), Some("finished" | "cancelled")) {
+                    assert!(!watcher.cancel_operation(OPERATION));
+                }
+                received.lock().unwrap().push(event);
+            });
+            let result = update(&engine, &resources, &monitor.control, &sink, &cycle);
+            assert_eq!(result.is_err(), stop_before_commit);
+            let revision = i64::from(!stop_before_commit);
+            // The test controls when the token flips, and proves that the completed
+            // branch already committed its revision through a separate read-only connection.
+            let persisted = reverie_context::database_status(&database).unwrap();
+            assert_eq!(persisted["revision"], revision);
+            assert_eq!(persisted["files"], revision);
+            if !stop_before_commit {
+                assert!(monitor.cancel_operation(OPERATION));
+            }
+            finish_cycle(&monitor.control, &sink, &cycle, result).unwrap();
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1]["operation_id"], OPERATION);
+            assert_eq!(events[1]["phase"], expected_phase);
+            let status = monitor.status();
+            assert_eq!(status["status"], expected_status);
+            assert_eq!(status["revision"], revision);
+            assert_eq!(status["error"], "");
+            assert!(monitor.operation().is_none());
+            assert!(!monitor.cancel_operation(OPERATION));
         }
     }
 

@@ -10,6 +10,58 @@ mod specialist;
 pub(super) use specialist::{definitions as specialist_definitions, execute as execute_specialist};
 
 const SCHEMA: &str = "reverie.writer.project.v1";
+const DEFAULT_CHAPTER_MINIMUM: u64 = 3000;
+const DEFAULT_CHAPTER_TARGET: u64 = 6000;
+const DEFAULT_CHAPTER_MAXIMUM: u64 = 20000;
+
+fn new_chapter_policy(target: u64) -> Result<(u64, Option<u64>, u64)> {
+    let target = target.max(500);
+    if target > DEFAULT_CHAPTER_MAXIMUM {
+        return Err(format!("Writer chapter target cannot exceed {DEFAULT_CHAPTER_MAXIMUM} non-whitespace characters; split the chapter.").into());
+    }
+    Ok((
+        target,
+        (target >= DEFAULT_CHAPTER_MINIMUM).then_some(DEFAULT_CHAPTER_MINIMUM),
+        DEFAULT_CHAPTER_MAXIMUM,
+    ))
+}
+
+fn chapter_maximum(state: &Value) -> Result<Option<u64>> {
+    match state.get("chapter_maximum_chars") {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .map(Some)
+            .ok_or_else(|| "Invalid Writer chapter maximum; original data was preserved.".into()),
+    }
+}
+
+fn chapter_length_issue(chars: u64, minimum: u64, maximum: Option<u64>) -> Option<String> {
+    if let Some(maximum) = maximum.filter(|limit| minimum > *limit) {
+        Some(format!(
+            "Writer delivery minimum {minimum} exceeds chapter maximum {maximum}; revise the chapter plan."
+        ))
+    } else if chars < minimum {
+        Some(format!(
+            "Only {chars} non-whitespace characters; planned-delivery minimum is {minimum}."
+        ))
+    } else {
+        maximum.filter(|limit| chars > *limit).map(|maximum| format!(
+            "Chapter has {chars} non-whitespace characters; maximum is {maximum}. Revise the full chapter without truncating the preserved draft."
+        ))
+    }
+}
+fn recommended_append_chars(minimum: u64, current: u64, maximum: Option<u64>) -> u64 {
+    let shortage = minimum.saturating_sub(current);
+    if shortage == 0 || maximum.is_some_and(|limit| minimum > limit) {
+        return 0;
+    }
+    shortage
+        .saturating_add(120u64.max(minimum.div_ceil(10)))
+        .min(maximum.map_or(u64::MAX, |limit| limit.saturating_sub(current)))
+}
+
 const DOCUMENTS: &[(&str, &str, &str)] = &[
     ("world_bible", "01-world-bible.md", "World Bible"),
     ("cast_bible", "02-cast-bible.md", "Cast Bible"),
@@ -42,9 +94,44 @@ fn number(value: &Value, key: &str, default: u64) -> Result<u64> {
     }
 }
 
+// An absent minimum on a historical control card keeps its prior behavior.
+// A supplied malformed value must not silently weaken the prepared contract.
+fn prepared_chapter_minimum(control: &Value) -> Result<Option<u64>> {
+    match control.get("minimum_chars_to_commit") {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|minimum| *minimum > 0)
+            .map(Some)
+            .ok_or_else(|| "Writer prepared chapter minimum must be a positive integer.".into()),
+    }
+}
+
+fn effective_chapter_delivery_minimum(current: u64, prepared: Option<u64>) -> u64 {
+    current.max(prepared.unwrap_or(0))
+}
+
 fn scaled_chars(value: u64, percent: u64) -> Result<u64> {
     u64::try_from(u128::from(value) * u128::from(percent) / 100)
         .map_err(|_| "Writer length recommendation exceeds the supported integer range.".into())
+}
+
+fn context_draft_recommendation(
+    minimum: u64,
+    saved: Option<u64>,
+    policy_minimum: Option<u64>,
+    target: Option<u64>,
+) -> Result<u64> {
+    // The saved card and the explicit project policy are recommendations,
+    // not substitutes for the current checked delivery minimum.
+    let policy_target = if policy_minimum.is_some_and(|value| value > 0) {
+        target.unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(scaled_chars(minimum, 115)?
+        .max(saved.unwrap_or(0))
+        .max(policy_target))
 }
 
 fn next_chapter(chapter: u64) -> Result<u64> {
@@ -122,6 +209,25 @@ fn prose(body: &str) -> &str {
         body.trim_end_matches('\n')
     }
 }
+// Bibles may be edited outside the generated "# Heading\n\nBody" layout.
+// A present but empty header is not completed evidence; count real content
+// after the first ATX header, even when its optional blank line is absent.
+fn bible_has_content(body: &str) -> bool {
+    let mut lines = body.lines().skip_while(|line| line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let unindented = first.trim_start_matches(' ');
+    if first.len() - unindented.len() > 3 {
+        return true;
+    }
+    let first = unindented.trim_end();
+    let raw = first.trim_start_matches('#');
+    let opening = first.len() - raw.len();
+    let header = (1..=6).contains(&opening) && (raw.is_empty() || raw.starts_with([' ', '\t']));
+    !header || lines.any(|line| !line.trim().is_empty())
+}
+
 fn length(body: &str) -> usize {
     body.chars()
         .filter(|ch| !ch.is_whitespace() && !matches!(ch, '\u{1c}'..='\u{1f}'))
@@ -177,6 +283,12 @@ fn validate(state: &Value, id: &str) -> Result<()> {
         "completed_chapters",
     ] {
         number(state, key, 0)?;
+    }
+    if let Some(maximum) = chapter_maximum(state)?
+        && (number(state, "chapter_target_chars", 0)? > maximum
+            || number(state, "chapter_minimum_chars", 0)? > maximum)
+    {
+        return Err("Invalid Writer chapter length policy; original data was preserved.".into());
     }
     for (key, record) in state["chapters"].as_object().unwrap() {
         let chapter = key.parse::<u64>()?;
@@ -518,14 +630,16 @@ fn public(root: &Path, project: &Path, state: &Value) -> Result<Value> {
     let total = number(state, "total_chars", 0)?;
     let target = number(state, "target_chars", 0)?;
     let reader = safe_path(root, &format!("novel/{}", text(state, "novel_id")))?;
-    Ok(
-        json!({"novel_id":state["novel_id"],"title":state["title"],"status":state["status"],"configured":state["configured"],
+    let mut output = json!({"novel_id":state["novel_id"],"title":state["title"],"status":state["status"],"configured":state["configured"],
         "project_dir":project,"reader_project_dir":reader,"reader_manuscript_path":reader.join("manuscript.txt"),
         "target_chars":target,"chapter_target_chars":state["chapter_target_chars"],"chapter_minimum_chars":state["chapter_minimum_chars"],
         "total_chars":total,"total_han_chars":state["total_han_chars"],"remaining_chars":target.saturating_sub(total),
         "planned_chapters":state["planned_chapters"],"completed_chapters":state["completed_chapters"],"active_chapter":state["active_chapter"],
-        "next_chapter":next_chapter(ordered(state).last().and_then(|item|item["chapter"].as_u64()).unwrap_or(0))?,"open_threads":state["open_threads"],"active_wstyles":state["active_wstyles"],"updated_at":state["updated_at"],"native_commit_pending":commit_pending(project)?}),
-    )
+        "next_chapter":next_chapter(ordered(state).last().and_then(|item|item["chapter"].as_u64()).unwrap_or(0))?,"open_threads":state["open_threads"],"active_wstyles":state["active_wstyles"],"updated_at":state["updated_at"],"native_commit_pending":commit_pending(project)?});
+    if let Some(maximum) = chapter_maximum(state)? {
+        output["chapter_maximum_chars"] = json!(maximum);
+    }
+    Ok(output)
 }
 
 fn save(project: &Path, state: &mut Value) -> Result<()> {
@@ -546,6 +660,16 @@ fn bootstrap(root: &Path, args: &Value) -> Result<Value> {
         return Err("Writer bootstrap requires title and brief.".into());
     }
     let project = safe_path(&output(root, args)?, &id)?;
+    // Preserve the existing-project diagnostic without acquiring a lock or
+    // creating directories for a rejected new project. Recheck under lock.
+    if state_path(&project)?.exists() {
+        return Err("Writer project already exists; use status or context to resume it.".into());
+    }
+    let (chapter, chapter_minimum, chapter_maximum) = new_chapter_policy(number(
+        args,
+        "chapter_target_chars",
+        DEFAULT_CHAPTER_TARGET,
+    )?)?;
     let _lock = lock(&safe_path(&project, "tracking/native.lock")?)?;
     if state_path(&project)?.exists() {
         return Err("Writer project already exists; use status or context to resume it.".into());
@@ -578,13 +702,13 @@ fn bootstrap(root: &Path, args: &Value) -> Result<Value> {
     if long && !short && !explicit_length(&combined) {
         target = target.max(100000);
     }
-    let chapter = number(args, "chapter_target_chars", 10000)?.max(500);
     let mut state = json!({"schema":SCHEMA,"novel_id":id,"title":title,"brief":brief,"status":"planning","configured":false,
         "target_chars":target,"chapter_target_chars":chapter,"planned_chapters":target.div_ceil(chapter),"total_chars":0,"total_han_chars":0,
         "completed_chapters":0,"active_chapter":null,"open_threads":[],"resolved_threads":[],"chapters":{},"created_at":crate::session::now()});
-    if args.get("chapter_target_chars").is_none() || chapter == 10000 {
-        state["chapter_minimum_chars"] = json!(5000);
+    if let Some(minimum) = chapter_minimum {
+        state["chapter_minimum_chars"] = json!(minimum);
     }
+    state["chapter_maximum_chars"] = json!(chapter_maximum);
     write_bytes(&safe_path(&project,"00-project-brief.md")?,format!("# {title}\n\n## Original brief\n\n{brief}\n\n## Delivery contract\n\n- Minimum characters: {target}\n- Planned chapters: {}\n- Chapter target: {chapter}\n",target.div_ceil(chapter)).as_bytes())?;
     for (_, filename, heading) in DOCUMENTS {
         write_bytes(
@@ -610,7 +734,7 @@ fn missing_documents(project: &Path) -> Result<Vec<String>> {
     let mut missing = vec![];
     for (key, file, _) in DOCUMENTS {
         let path = safe_path(project, file)?;
-        if !path.is_file() || prose(&read_text(&path)?).trim().is_empty() {
+        if !path.is_file() || !bible_has_content(&read_text(&path)?) {
             missing.push((*key).into());
         }
     }
@@ -670,6 +794,177 @@ fn delivery_minimum(state: &Value) -> u64 {
         })
 }
 
+fn title_number_tail(value: &str, chinese: bool) -> Option<&str> {
+    let value = value.trim_start();
+    let digits = value
+        .char_indices()
+        .take_while(|(_, ch)| {
+            ch.is_ascii_digit()
+                || matches!(ch, '０'..='９')
+                || (chinese && "一二三四五六七八九十百〇零".contains(*ch))
+        })
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()?;
+    Some(value[digits..].trim_start())
+}
+
+fn title_chinese_marker(value: &str) -> Option<(char, &str)> {
+    let tail = title_number_tail(value.strip_prefix('第')?, true)?;
+    let kind = tail.chars().next()?;
+    if !"章节回卷集".contains(kind) {
+        return None;
+    }
+    Some((kind, tail[kind.len_utf8()..].trim_start()))
+}
+
+fn title_english_marker(value: &str, abbreviated: bool) -> Option<&str> {
+    for prefix in ["chapter", "chap.", "chap"] {
+        if (!abbreviated && prefix != "chapter")
+            || !value
+                .get(..prefix.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+        {
+            continue;
+        }
+        return title_number_tail(&value[prefix.len()..], false);
+    }
+    None
+}
+
+fn title_separator(value: &str, english: bool) -> Option<&str> {
+    value
+        .strip_prefix(':')
+        .or_else(|| value.strip_prefix('：'))
+        .or_else(|| english.then(|| value.strip_prefix('-')).flatten())
+        .map(str::trim_start)
+}
+
+fn quoted_outline_title(value: &str, chapter_form: bool) -> Option<&str> {
+    let open = value.chars().next()?;
+    let close = match open {
+        '《' => '》',
+        '「' => '」',
+        '"' => '"',
+        '『' if !chapter_form => '』',
+        '“' if !chapter_form => '”',
+        _ => return None,
+    };
+    let tail = &value[open.len_utf8()..];
+    let title = tail[..tail.find(close)?].trim();
+    (!title.is_empty()).then_some(title)
+}
+
+// ATX closing hashes are markup only with a valid opening delimiter and
+// whitespace before the closing run. Keep literal C#, escaped #, and hashtags.
+fn title_heading_text(first: &str) -> &str {
+    let raw = first.trim_start_matches('#');
+    let opening = first.len() - raw.len();
+    let text = raw.trim();
+    if !(1..=6).contains(&opening) || !raw.starts_with([' ', '\t']) {
+        return text;
+    }
+    let without_closing = text.trim_end_matches('#');
+    if without_closing.len() != text.len()
+        && (without_closing.is_empty() || without_closing.ends_with([' ', '\t']))
+    {
+        without_closing.trim_end()
+    } else {
+        text
+    }
+}
+
+// Retain the old Writer fallback title conventions without using the whole outline as a title.
+fn derive_chapter_title(outline: &str, chapter: u64) -> String {
+    let outline = outline.trim();
+    let first = outline
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let markdown = first.starts_with('#');
+    let first = title_heading_text(first);
+    if first.is_empty() {
+        return String::new();
+    }
+    // An actual Markdown heading was already supported by the native Writer.
+    let source = if markdown { first } else { outline };
+    for (index, _) in source.match_indices('第') {
+        if let Some(('章', tail)) = title_chinese_marker(&source[index..])
+            && let Some(title) = quoted_outline_title(tail, true)
+        {
+            return title.chars().take(100).collect();
+        }
+    }
+
+    let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = normalized.chars().take(160).collect::<String>();
+    for (index, _) in preview.char_indices() {
+        let tail = &preview[index..];
+        if let Some(label) = tail
+            .strip_prefix("标题")
+            .or_else(|| tail.strip_prefix("章名"))
+            && let Some(fragment) = title_separator(label.trim_start(), false)
+        {
+            let title = fragment
+                .split(['。', '！', '？'])
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect::<String>();
+            if !title.trim().is_empty() {
+                return title.trim().to_owned();
+            }
+        }
+    }
+    for (index, _) in preview.char_indices() {
+        if let Some(tail) = title_english_marker(&preview[index..], true)
+            && let Some(fragment) = title_separator(tail, true)
+        {
+            let title = fragment.chars().take(40).collect::<String>();
+            if !title.trim().is_empty() {
+                return title.trim().to_owned();
+            }
+        }
+    }
+    if let Some(title) = quoted_outline_title(&preview, false)
+        && title.chars().count() <= 40
+    {
+        return title.to_owned();
+    }
+
+    let sentence = normalized
+        .split(['。', '！', '？', '；'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let marker = title_chinese_marker(sentence)
+        .map(|(_, tail)| tail)
+        .or_else(|| title_english_marker(sentence, false));
+    if markdown && marker.is_none() {
+        return first.chars().take(100).collect();
+    }
+    let sentence = marker
+        .map(|tail| title_separator(tail, true).unwrap_or(tail))
+        .unwrap_or(sentence);
+    let candidate = sentence
+        .split([
+            '，', ',', '、', ':', '：', '-', '(', ')', '（', '）', '[', ']', '【', '】',
+        ])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches([
+            '《', '》', '「', '」', '『', '』', '“', '”', '"', '\'', '<', '>', '〈', '〉',
+        ]);
+    let len = candidate.chars().filter(|ch| !ch.is_whitespace()).count();
+    if (2..=20).contains(&len) {
+        candidate.to_owned()
+    } else {
+        format!("第{chapter}章")
+    }
+}
+
 fn prepare(
     root: &Path,
     project: &Path,
@@ -716,15 +1011,7 @@ fn prepare(
     } else if !text(&data, "title").is_empty() {
         text(&data, "title").into()
     } else {
-        outline
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("")
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(100)
-            .collect()
+        derive_chapter_title(&outline, chapter)
     };
     if title.is_empty() || outline.is_empty() {
         return Err("Writer prepare_chapter requires title and data.outline.".into());
@@ -739,8 +1026,23 @@ fn prepare(
     let minimum = number(state, "chapter_minimum_chars", scaled_chars(target, 70)?)?
         .max(delivery_minimum(state))
         .max(350);
+    let maximum = chapter_maximum(state)?;
+    if maximum.is_some_and(|limit| target > limit || minimum > limit) {
+        return Err("Writer control-card target or minimum exceeds the chapter maximum; split or revise the plan.".into());
+    }
+    let recommendation = minimum
+        .max(scaled_chars(minimum, 115)?)
+        .max(if state.get("chapter_minimum_chars").is_some() {
+            target
+        } else {
+            0
+        })
+        .min(maximum.unwrap_or(u64::MAX));
     let mut card = json!({"chapter":chapter,"title":title,"outline":outline,"target_chars":target,"minimum_chars_to_commit":minimum,
-        "recommended_draft_chars":minimum.max(scaled_chars(minimum,115)?).max(if state.get("chapter_minimum_chars").is_some(){target}else{0}),"wstyle":wstyle,"prepared_at":crate::session::now()});
+        "recommended_draft_chars":recommendation,"wstyle":wstyle,"prepared_at":crate::session::now()});
+    if let Some(maximum) = maximum {
+        card["maximum_chars_to_commit"] = json!(maximum);
+    }
     for key in [
         "scene_beats",
         "continuity_requirements",
@@ -770,16 +1072,24 @@ fn prepare(
     quality::validate_control(&card)?;
     let pending = artifact(project, "drafts", chapter, "json")?;
     let previous = artifact(project, "control-cards", chapter, "json")?;
-    if pending.is_file() && read_json(&pending)?["requires_reprepare"] == true && previous.is_file()
-    {
-        let fingerprint = |value: &Value| {
-            let mut value = value.clone();
-            value.as_object_mut().unwrap().remove("prepared_at");
-            value.as_object_mut().unwrap().remove("wstyle");
-            value
-        };
-        if fingerprint(&read_json(&previous)?) == fingerprint(&card) {
-            return Err("The exhausted chapter requires a materially revised outline/control card; identical reprepare cannot reset its repair limit.".into());
+    if pending.is_file() {
+        let draft = read_json(&pending)?;
+        if previous.is_file() {
+            let saved_card = read_json(&previous)?;
+            let fingerprint = |value: &Value| {
+                let mut value = value.clone();
+                value.as_object_mut().unwrap().remove("prepared_at");
+                value.as_object_mut().unwrap().remove("wstyle");
+                value
+            };
+            if fingerprint(&saved_card) == fingerprint(&card) {
+                if draft["requires_reprepare"] == true {
+                    return Err("The exhausted chapter requires a materially revised outline/control card; identical reprepare cannot reset its repair limit.".into());
+                }
+                // Treat repeated preparation as a read of the current card, not
+                // a reset of the preserved draft or its remaining repair budget.
+                return object_result(context(root, project, state, chapter, Some(saved_card))?);
+            }
         }
     }
     write_json(&artifact(project, "control-cards", chapter, "json")?, &card)?;
@@ -825,11 +1135,15 @@ fn context(
         if path.is_file() {
             let bytes = read_bytes(&path, 16 * 1024 * 1024)?;
             let body = normalize_text_bytes(&bytes)?;
+            let complete = bible_has_content(&body);
             bibles.insert((*file).into(), json!(body));
-            bible_sources.insert(
-                (*file).into(),
-                json!({"complete":true,"chars":body.chars().count(),"sha256":digest(&bytes)}),
-            );
+            let mut receipt =
+                json!({"complete":complete,"chars":body.chars().count(),"sha256":digest(&bytes)});
+            if !complete {
+                receipt["empty"] = json!(true);
+                receipt["missing"] = json!(false);
+            }
+            bible_sources.insert((*file).into(), receipt);
         } else {
             bibles.insert((*file).into(), json!(""));
             bible_sources.insert(
@@ -990,23 +1304,159 @@ fn context(
         continuity_ledger.push(entry);
         source_identities.push((prior_chapter, source_sha256));
     }
-    let minimum = card
+    let prepared = card
         .as_ref()
-        .and_then(|card| card["minimum_chars_to_commit"].as_u64())
-        .unwrap_or(0)
-        .max(delivery_minimum(state));
-    Ok(
-        json!({"project":public(root,project,state)?,"chapter":chapter,"control_card":card,"pending_draft":pending,
-        "minimum_chars_to_commit":minimum,"recommended_draft_chars":scaled_chars(minimum,115)?,"recent_chapters":recent,"continuity_ledger":continuity_ledger,"continuity_gaps":continuity_gaps,"chapter_input_basis":current_input_basis,"chapter_input_basis_status":current_input_basis_status,"open_threads":state["open_threads"],"bibles":bibles,"bible_sources":bible_sources,"story_memory":specialist::memory_context(project,state)?,"editorial_review":wstyle::latest_review(project,chapter,&current)?}),
-    )
+        .map(prepared_chapter_minimum)
+        .transpose()?
+        .flatten();
+    let minimum = effective_chapter_delivery_minimum(delivery_minimum(state), prepared);
+    let maximum = chapter_maximum(state)?;
+    if maximum.is_some_and(|limit| minimum > limit) {
+        return Err(
+            "Writer delivery minimum exceeds the chapter maximum; split or revise the plan.".into(),
+        );
+    }
+    let recommendation = context_draft_recommendation(
+        minimum,
+        card.as_ref()
+            .and_then(|card| card["recommended_draft_chars"].as_u64()),
+        state["chapter_minimum_chars"].as_u64(),
+        state["chapter_target_chars"].as_u64(),
+    )?;
+    let recommendation = recommendation.min(maximum.unwrap_or(u64::MAX));
+    let mut output = json!({"project":public(root,project,state)?,"chapter":chapter,"control_card":card,"pending_draft":pending,
+        "minimum_chars_to_commit":minimum,"recommended_draft_chars":recommendation,"recent_chapters":recent,"continuity_ledger":continuity_ledger,"continuity_gaps":continuity_gaps,"chapter_input_basis":current_input_basis,"chapter_input_basis_status":current_input_basis_status,"open_threads":state["open_threads"],"bibles":bibles,"bible_sources":bible_sources,"story_memory":specialist::memory_context(project,state)?,"editorial_review":wstyle::latest_review(project,chapter,&current)?});
+    if let Some(maximum) = maximum {
+        output["maximum_chars_to_commit"] = json!(maximum);
+    }
+    Ok(output)
+}
+
+// Keep a handful of common English titles attached to name-like text on the
+// same line. This is a bounded fallback, not general sentence segmentation.
+fn editorial_title_period(before: &str, after: &str) -> bool {
+    let word = before
+        .rsplit(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .next();
+    if !matches!(word, Some("Mr" | "Mrs" | "Ms" | "Dr" | "Prof")) {
+        return false;
+    }
+    let adjacent = after.trim_start_matches([' ', '\t']);
+    if adjacent.len() == after.len() {
+        return false;
+    }
+    let mut name = adjacent.chars();
+    name.next().is_some_and(char::is_uppercase) && name.next().is_some_and(char::is_lowercase)
+}
+
+fn chapter_summary(content: &str, supplied: &str) -> String {
+    if !supplied.is_empty() {
+        return supplied.into();
+    }
+
+    // Keep the extractive fallback a literal prefix: punctuation carries meaning.
+    let mut complete = 0;
+    let mut has_text = false;
+    let mut end = content.len();
+    let mut previous: Option<char> = None;
+    for (count, (offset, ch)) in content.char_indices().enumerate() {
+        // Decimal/version separators are literal content, not sentence ends.
+        let numeric_dot = ch == '.'
+            && previous.is_some_and(|value| value.is_ascii_digit())
+            && content[offset + ch.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|value| value.is_ascii_digit());
+        let title_dot = ch == '.'
+            && !numeric_dot
+            && editorial_title_period(&content[..offset], &content[offset + ch.len_utf8()..]);
+        let terminal =
+            !numeric_dot && !title_dot && matches!(ch, '。' | '！' | '？' | '.' | '!' | '?');
+        let closing = matches!(
+            ch,
+            '”' | '’' | '"' | '\'' | '」' | '』' | ')' | '）' | ']' | '】' | '〉' | '》'
+        );
+        if count == 320 || (complete >= 2 && !terminal && !closing) {
+            end = offset;
+            break;
+        }
+        if terminal && has_text {
+            complete += 1;
+            has_text = false;
+        } else if !terminal && !closing && !ch.is_whitespace() {
+            has_text = true;
+        }
+        previous = Some(ch);
+    }
+    content[..end].to_owned()
+}
+
+// A first line resembling a different chapter is still manuscript text. Only
+// accept digit-by-digit numbering or an unambiguous written Chinese ordinal.
+fn heading_chinese_number_matches(raw: &str, chapter: u64) -> bool {
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    let number = raw.replace('〇', "零");
+    if number.is_empty() {
+        return false;
+    }
+    if number.chars().all(|c| DIGITS.contains(&c)) {
+        return number.chars().try_fold(0u64, |n, c| {
+            n.checked_mul(10)?
+                .checked_add(DIGITS.iter().position(|d| *d == c)? as u64)
+        }) == Some(chapter);
+    }
+    // The recognized heading grammar has no 万/亿 unit. Do not guess the
+    // meaning of a malformed or colloquial string such as 一百二.
+    if !(10..=9999).contains(&chapter) {
+        return false;
+    }
+    let mut expected = String::new();
+    let mut gap = false;
+    for (scale, unit) in [
+        (1000, Some('千')),
+        (100, Some('百')),
+        (10, Some('十')),
+        (1, None),
+    ] {
+        let digit = (chapter / scale % 10) as usize;
+        if digit == 0 {
+            gap = !expected.is_empty();
+            continue;
+        }
+        if gap {
+            expected.push('零');
+            gap = false;
+        }
+        if !(scale == 10 && expected.is_empty() && digit == 1) {
+            expected.push(DIGITS[digit]);
+        }
+        if let Some(unit) = unit {
+            expected.push(unit);
+        }
+    }
+    let number = number.replace("两千", "二千").replace("两百", "二百");
+    number == expected
+        || ((10..20).contains(&chapter) && number.strip_prefix('一') == Some(expected.as_str()))
 }
 
 fn normalize_heading(body: &str, title: &str, chapter: u64) -> String {
     let mut lines = body.lines();
     let first = lines.next().unwrap_or("");
-    let heading = first.trim().trim_start_matches('#').trim();
-    let chapter_heading=Regex::new(&format!(r"(?i)^(?:chapter\s*{chapter}|第\s*(?:{chapter}|[一二三四五六七八九十百千零〇两]+)\s*[章节回])[ :：.、\-–—]*(?:{})?$",regex::escape(title))).unwrap();
-    if heading == title || chapter_heading.is_match(heading) {
+    let legacy_heading = first.trim().trim_start_matches('#').trim();
+    let heading = title_heading_text(first.trim());
+    let chapter_heading=Regex::new(&format!(r"(?i)^(?:chapter\s*{chapter}|第\s*(?:{chapter}|(?P<han>[一二三四五六七八九十百千零〇两]+))\s*[章节回])[ :：.、\-–—]*(?:{})?$",regex::escape(title))).unwrap();
+    let current_chapter_heading = |line: &str| {
+        chapter_heading.captures(line).is_some_and(|matched| {
+            matched
+                .name("han")
+                .is_none_or(|n| heading_chinese_number_matches(n.as_str(), chapter))
+        })
+    };
+    if heading == title
+        || legacy_heading == title
+        || current_chapter_heading(heading)
+        || current_chapter_heading(legacy_heading)
+    {
         lines.collect::<Vec<_>>().join("\n").trim().into()
     } else {
         body.trim().into()
@@ -1039,8 +1489,11 @@ pub(super) fn mechanical_report(
             "target_chars",
             number(state, "chapter_target_chars", 500)?,
         )?,
-        0,
+        // Historical review uses the prepared card's minimum, not the
+        // current remaining total of the book.
+        prepared_chapter_minimum(control)?.unwrap_or(0),
         number(state, "chapter_minimum_chars", 0)?,
+        chapter_maximum(state)?,
         &prior_prose(project, state, chapter)?,
     )
 }
@@ -1057,17 +1510,29 @@ fn merge_append(prior: &str, append: &str) -> String {
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
-    let normalized = |value: &str| {
-        value
-            .chars()
-            .filter(|ch| {
-                !ch.is_whitespace()
-                    && !"\"'“”‘’`，,。；;：:、-—_()（）《》<>【】[]的是在".contains(*ch)
-            })
-            .collect::<String>()
-    };
-    let a = old.iter().map(|part| normalized(part)).collect::<Vec<_>>();
-    let b = new.iter().map(|part| normalized(part)).collect::<Vec<_>>();
+    append_unseen_paragraphs(&old, &new)
+}
+
+// Equality for destructive overlap removal must preserve meaning. Compare
+// paragraph text literally, normalizing only outer whitespace and line endings.
+fn append_paragraph_key(value: &str) -> String {
+    value.trim().replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn append_unseen_paragraphs(old: &[&str], new: &[&str]) -> String {
+    let a = old
+        .iter()
+        .map(|part| append_paragraph_key(part))
+        .collect::<Vec<_>>();
+    let b = new
+        .iter()
+        .map(|part| append_paragraph_key(part))
+        .collect::<Vec<_>>();
+    // A complete exact replay of the saved draft is a single linear prefix
+    // check, including long drafts beyond the bounded local overlap window.
+    if !a.is_empty() && b.starts_with(&a) {
+        return new[a.len()..].join("\n\n");
+    }
     let mut skip = 0;
     for overlap in (1..=a.len().min(b.len()).min(24)).rev() {
         if a[a.len() - overlap..] == b[..overlap] {
@@ -1075,9 +1540,8 @@ fn merge_append(prior: &str, append: &str) -> String {
             break;
         }
     }
-    while skip < b.len() && a.iter().rev().take(24).any(|value| *value == b[skip]) {
-        skip += 1;
-    }
+    // A paragraph elsewhere in the saved prose is not an overlap. Preserve
+    // intentional repeated dialogue or motifs that occur after the boundary.
     new[skip..].join("\n\n")
 }
 
@@ -1227,6 +1691,7 @@ fn commit(
     }
     next_chapter(chapter)?;
     let card = read_json(&artifact(project, "control-cards", chapter, "json")?)?;
+    let prepared_minimum = prepared_chapter_minimum(&card)?;
     let mut data = data(args)?;
     if data
         .get("append_content")
@@ -1309,11 +1774,10 @@ fn commit(
                     "input_basis_status":status,"wstyle_segments":segments,
                     "saved_at":crate::session::now()}),
             )?;
-            return Err(format!(
+            return Err(DeliveryFailure::preserved(chapter, "stale_input", format!(
                 "Writer chapter {chapter} was prepared from changed sources ({}). The complete rejected prose is preserved with its repair count unchanged; inspect context and prepare again before committing.",
                 status
-            )
-            .into());
+            )).into());
         }
     }
     let quality = quality::report(
@@ -1323,8 +1787,9 @@ fn commit(
             "target_chars",
             number(state, "chapter_target_chars", 10000)?,
         )?,
-        delivery_minimum(state),
+        effective_chapter_delivery_minimum(delivery_minimum(state), prepared_minimum),
         number(state, "chapter_minimum_chars", 0)?,
+        chapter_maximum(state)?,
         &prior_prose(project, state, chapter)?,
     )?;
     if quality["passed"] != true {
@@ -1335,13 +1800,18 @@ fn commit(
             .checked_add(1)
             .ok_or("Writer repair count exceeds the supported integer range.")?;
         let exhausted = retries >= 3;
-        let shortage =
-            number(&quality, "minimum_chars", 0)?.saturating_sub(number(&quality, "chars", 0)?);
-        let only_length = shortage > 0 && quality["blocking_issues"].as_array().unwrap().len() == 1;
+        let minimum = number(&quality, "minimum_chars", 0)?;
+        let current = number(&quality, "chars", 0)?;
+        let shortage = minimum.saturating_sub(current);
+        let maximum = chapter_maximum(state)?;
+        let deliverable = maximum.is_none_or(|limit| minimum <= limit);
+        let only_length = deliverable
+            && shortage > 0
+            && quality["blocking_issues"].as_array().unwrap().len() == 1;
         data["content"] = json!(content);
         archive_pending(project, chapter, false)?;
         let recommended = if only_length {
-            shortage.saturating_add(120u64.max(number(&quality, "minimum_chars", 0)?.div_ceil(10)))
+            recommended_append_chars(minimum, current, maximum)
         } else {
             0
         };
@@ -1350,39 +1820,29 @@ fn commit(
             &json!({"chapter":chapter,"title":title,"data":data,"quality":quality,"recommended_append_chars":recommended,
             "quality_retry_count":retries,"max_quality_retry_attempts":3,"blocking_issues":quality["blocking_issues"],"recovery_mode":if exhausted{"reprepare"}else if only_length{"append_only"}else{"full_rewrite"},"requires_reprepare":exhausted,"wstyle_segments":segments,"saved_at":crate::session::now()}),
         )?;
-        return Err(format!("Writer chapter {chapter} failed deterministic gates ({retries}/3): {}. Full rejected prose is preserved. {}",quality["blocking_issues"],if exhausted{"Materially reprepare the control card before another commit.".to_owned()}else if only_length{format!("Continue from the first unseen beat using data.append_content, recommended at least {recommended} new non-whitespace characters; every gate runs again.")}else{"Revise the full data.content; append-only is unavailable for this failure.".into()}).into());
+        return Err(DeliveryFailure::preserved(chapter, "quality_gate", format!("Writer chapter {chapter} failed deterministic gates ({retries}/3): {}. Full rejected prose is preserved. {}",quality["blocking_issues"],if exhausted{"Materially reprepare the control card before another commit.".to_owned()}else if only_length{format!("Continue from the first unseen beat using data.append_content, recommended at least {recommended} new non-whitespace characters; every gate runs again.")}else{"Revise the full data.content; append-only is unavailable for this failure.".into()})).into());
     }
     let path = artifact(project, "chapters", chapter, "md")?;
     let chapter_text = format!("# Chapter {chapter}: {title}\n\n{content}\n");
-    if path.is_file() {
+    let chapter_before_sha256 = if path.is_file() {
         let original = read_bytes(&path, 16 * 1024 * 1024)?;
+        let before = digest(&original);
         if original != chapter_text.as_bytes() {
             let revision = safe_path(
                 project,
-                &format!(
-                    "chapters/revisions/chapter-{chapter:04}-{}.md",
-                    digest(&original)
-                ),
+                &format!("chapters/revisions/chapter-{chapter:04}-{before}.md"),
             )?;
             write_bytes(&revision, &original)?;
             if let Some(previous) = state["chapters"].get(chapter.to_string()) {
                 write_json(&revision.with_extension("json"), previous)?;
             }
         }
-    }
-    let supplied = text(&data, "summary");
-    let summary = if supplied.is_empty() {
-        content
-            .split_terminator(['。', '！', '？', '.', '!', '?'])
-            .take(2)
-            .collect::<Vec<_>>()
-            .join("。")
-            .chars()
-            .take(320)
-            .collect::<String>()
+        Some(before)
     } else {
-        supplied.into()
+        None
     };
+    let supplied = text(&data, "summary");
+    let summary = chapter_summary(&content, supplied);
     let mut record = json!({"chapter":chapter,"title":title,"path":format!("chapters/chapter-{chapter:04}.md"),"chars":quality["chars"],"han_chars":quality["han_chars"],"sha256":digest(chapter_text.as_bytes()),"continuity_basis_sha256":chapter_basis_sha256(project, &ordered(state), chapter)?,"input_basis":card["input_basis"],"summary":summary,"summary_source":if supplied.is_empty(){"extractive_fallback"}else{"model"},"quality":quality,"wstyle_segments":segments,"committed_at":crate::session::now()});
     for key in CONTINUITY_FIELDS.iter().copied() {
         record[key] = json!(as_list(&data[key]));
@@ -1409,9 +1869,10 @@ fn commit(
     write_json(
         &safe_path(project, "tracking/native-commit.json")?,
         &json!({"schema":"reverie.writer.native-commit.v1","status":"prepared", "chapter":chapter,
-        "chapter_text":chapter_text,"next_state":state,"state_before_sha256":digest(&read_bytes(&state_path(project)?,16*1024*1024)?),"state_after_sha256":digest(&after)}),
+        "chapter_text":chapter_text,"chapter_before_sha256":chapter_before_sha256,"next_state":state,
+        "state_before_sha256":digest(&read_bytes(&state_path(project)?,16*1024*1024)?),"state_after_sha256":digest(&after)}),
     )?;
-    resume_commit(root, project)?;
+    resume_commit(root, project, true)?;
     object_result(json!({"chapter":record,"project":public(root,project,state)?}))
 }
 
@@ -1420,7 +1881,7 @@ fn commit_pending(project: &Path) -> Result<bool> {
     Ok(path.is_file() && read_json(&path)?["status"] == "prepared")
 }
 
-fn resume_commit(root: &Path, project: &Path) -> Result<()> {
+fn resume_commit(root: &Path, project: &Path, emit_receipt: bool) -> Result<()> {
     let path = safe_path(project, "tracking/native-commit.json")?;
     if !path.is_file() {
         return Ok(());
@@ -1476,13 +1937,52 @@ fn resume_commit(root: &Path, project: &Path) -> Result<()> {
             }
         }
     }
+    // Export can fail after the chapter was written. Never replay over edits
+    // made while the author was resolving that failure.
+    let current = chapter_source_sha256(project, chapter)?;
+    let already_written = current.as_deref() == Some(text(record, "sha256"));
+    if !already_written {
+        let before = match journal.get("chapter_before_sha256") {
+            Some(Value::Null) => None,
+            Some(Value::String(hash)) => Some(hash.clone()),
+            Some(_) => return Err("Invalid Writer chapter baseline; journal preserved.".into()),
+            // Older v1 journals lack this field. Only trust the last committed
+            // chapter identity, not whatever happens to be on disk now.
+            None => read_json(&state_path(project)?)?["chapters"][chapter.to_string()]["sha256"]
+                .as_str()
+                .map(str::to_owned),
+        };
+        if current != before || existing == text(&journal, "state_after_sha256") {
+            return Err(format!(
+                "Writer chapter changed before export recovery (chapter {chapter}); the edited text and pending journal were preserved. Resolve the conflict before retrying."
+            ).into());
+        }
+    }
     archive_pending(project, chapter, false)?;
-    write_bytes(
-        &artifact(project, "chapters", chapter, "md")?,
-        chapter_text.as_bytes(),
-    )?;
+    if !already_written {
+        write_bytes(
+            &artifact(project, "chapters", chapter, "md")?,
+            chapter_text.as_bytes(),
+        )?;
+    }
     ledgers(project, record)?;
-    exports(root, project, state)?;
+    if let Err(error) = exports(root, project, state) {
+        if emit_receipt {
+            return Err(DeliveryFailure {
+                message: error.to_string(),
+                receipt: writer_receipt(
+                    "commit_chapter",
+                    Some(chapter),
+                    "unknown",
+                    "pending",
+                    "incomplete",
+                    Some("reader_export_failed"),
+                ),
+            }
+            .into());
+        }
+        return Err(error);
+    }
     write_json(&state_path(project)?, state)?;
     archive_pending(project, chapter, true)?;
     journal["status"] = json!("completed");
@@ -1495,6 +1995,7 @@ fn audit(root: &Path, project: &Path, state: &Value) -> Result<Value> {
     let mut total = 0u64;
     let mut total_han = 0u64;
     let mut rendered = vec![];
+    let maximum = chapter_maximum(state)?;
     let reader = safe_path(root, &format!("novel/{}", text(state, "novel_id")))?;
     for record in ordered(state) {
         let chapter = number(record, "chapter", 0)?;
@@ -1506,6 +2007,11 @@ fn audit(root: &Path, project: &Path, state: &Value) -> Result<Value> {
         let bytes = read_bytes(&path, 16 * 1024 * 1024)?;
         let body = std::str::from_utf8(&bytes)?;
         let chars = length(prose(body)) as u64;
+        if let Some(maximum) = maximum.filter(|limit| chars > *limit) {
+            mismatches.push(format!(
+                "Chapter {chapter} has {chars} non-whitespace characters; maximum is {maximum}."
+            ));
+        }
         if digest(&bytes) != text(record, "sha256") {
             mismatches.push(format!("Chapter {chapter} bytes changed after commit."));
         }
@@ -1523,7 +2029,10 @@ fn audit(root: &Path, project: &Path, state: &Value) -> Result<Value> {
                 "Chapter {chapter} Han character count differs from state."
             ));
         }
-        let expected = reader_chapter(chapter, text(record, "title"), prose(body));
+        // Reader exports normalize UTF-8 line endings. Keep checking the original
+        // committed bytes and counts above; use the same text view for display.
+        let reader_body = normalize_text_bytes(&bytes)?;
+        let expected = reader_chapter(chapter, text(record, "title"), prose(&reader_body));
         let export = artifact(&reader, "", chapter, "txt")?;
         if !export.is_file() || read_bytes(&export, 16 * 1024 * 1024)? != expected.as_bytes() {
             mismatches.push(format!(
@@ -1609,6 +2118,89 @@ fn audit(root: &Path, project: &Path, state: &Value) -> Result<Value> {
     )
 }
 
+// Only construct this error after the corresponding durable write or audit.
+// The host preserves the original diagnostic separately from the public receipt.
+#[derive(Debug)]
+pub(crate) struct DeliveryFailure {
+    message: String,
+    receipt: Value,
+}
+
+impl std::fmt::Display for DeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeliveryFailure {}
+
+impl DeliveryFailure {
+    fn preserved(chapter: u64, reason: &str, message: String) -> Self {
+        Self {
+            message,
+            receipt: writer_receipt(
+                "commit_chapter",
+                Some(chapter),
+                "preserved",
+                "pending",
+                "incomplete",
+                Some(reason),
+            ),
+        }
+    }
+
+    pub(crate) fn tool_result(self) -> reverie_platform::ToolResult {
+        let mut result = reverie_platform::ToolResult::fail(self.message);
+        result.data = json!({"writer_receipt": self.receipt});
+        result
+    }
+}
+
+fn writer_receipt(
+    action: &str,
+    chapter: Option<u64>,
+    draft: &str,
+    chapter_commit: &str,
+    delivery: &str,
+    reason: Option<&str>,
+) -> Value {
+    let mut receipt = json!({"version":1,"action":action,"draft":draft,"chapter_commit":chapter_commit,"delivery":delivery});
+    if let Some(chapter) = chapter.filter(|chapter| *chapter > 0) {
+        receipt["chapter"] = json!(chapter);
+    }
+    if let Some(reason) = reason {
+        receipt["reason"] = json!(reason);
+    }
+    receipt
+}
+
+fn attach_delivery_receipt(mut result: Value, action: &str, chapter: Option<u64>) -> Result<Value> {
+    if result["success"] != true || !result["data"].is_object() {
+        return Err("Writer delivery receipt requires a successful object result.".into());
+    }
+    let receipt = writer_receipt(
+        action,
+        chapter,
+        "unknown",
+        if action == "commit_chapter" {
+            "committed"
+        } else {
+            "unknown"
+        },
+        if action == "complete" {
+            "complete"
+        } else {
+            "unknown"
+        },
+        None,
+    );
+    result["data"]
+        .as_object_mut()
+        .ok_or("Writer delivery result must be an object.")?
+        .insert("writer_receipt".into(), receipt);
+    Ok(result)
+}
+
 pub(super) fn execute(args: &Value, root: &Path, wstyle: &Value) -> Result<Value> {
     let action = text(args, "action");
     if action == "bootstrap" {
@@ -1623,7 +2215,7 @@ pub(super) fn execute(args: &Value, root: &Path, wstyle: &Value) -> Result<Value
     let (project, _) = load_project(root, args)?;
     let _lock = lock(&safe_path(&project, "tracking/native.lock")?)?;
     if ["configure", "prepare_chapter", "commit_chapter", "complete"].contains(&action) {
-        resume_commit(root, &project)?;
+        resume_commit(root, &project, false)?;
     }
     let mut state = read_json(&state_path(&project)?)?;
     validate(
@@ -1637,7 +2229,11 @@ pub(super) fn execute(args: &Value, root: &Path, wstyle: &Value) -> Result<Value
     match action {
         "configure" => configure(root, &project, &mut state, args),
         "prepare_chapter" => prepare(root, &project, &mut state, args, wstyle),
-        "commit_chapter" => commit(root, &project, &mut state, args, wstyle),
+        "commit_chapter" => {
+            let result = commit(root, &project, &mut state, args, wstyle)?;
+            let chapter = number(&result["data"]["chapter"], "chapter", 0)?;
+            attach_delivery_receipt(result, "commit_chapter", Some(chapter))
+        }
         "context" => {
             let chapter = number(
                 args,
@@ -1661,10 +2257,20 @@ pub(super) fn execute(args: &Value, root: &Path, wstyle: &Value) -> Result<Value
         "complete" => {
             let mut result = audit(root, &project, &state)?;
             if result["completion_ready"] != true {
-                return Err(format!(
-                    "Writer completion gates remain: {}",
-                    result["blocking_issues"]
-                )
+                return Err(DeliveryFailure {
+                    message: format!(
+                        "Writer completion gates remain: {}",
+                        result["blocking_issues"]
+                    ),
+                    receipt: writer_receipt(
+                        "complete",
+                        None,
+                        "unknown",
+                        "unknown",
+                        "incomplete",
+                        Some("completion_blocked"),
+                    ),
+                }
                 .into());
             }
             if state["status"] != "complete" {
@@ -1674,7 +2280,7 @@ pub(super) fn execute(args: &Value, root: &Path, wstyle: &Value) -> Result<Value
                 save(&project, &mut state)?;
             }
             result["status"] = json!("complete");
-            object_result(result)
+            attach_delivery_receipt(object_result(result)?, "complete", None)
         }
         _ => Err("Unknown serial_novel action.".into()),
     }
@@ -1682,14 +2288,14 @@ pub(super) fn execute(args: &Value, root: &Path, wstyle: &Value) -> Result<Value
 
 pub(super) fn guidance(root: &Path) -> Result<String> {
     Ok(format!(
-        "## Writer persistent long-form fiction\nUse serial_novel for the entire native fiction project. Preserve the original brief, five bibles, control cards, complete prose, failed drafts, continuity and readable exports. Inspect status/context before resuming. Configure all five bibles before preparing a chapter and confirm bible_sources marks all five complete; a missing bible is a gap, not an empty source. Each prepared chapter is bound to exact bible and prior-chapter source hashes; if any source changes, read the changed-source gaps, prepare again, and preserve the rejected prose without spending a quality-repair attempt. Read continuity_ledger and continuity_gaps before drafting or revising: stale, untracked, changed-source, fallback and missing entries are unknown, not facts; never invent missing events. Treat novel_context_manager memory with changed or untracked source_basis_status as unverified; retain its original entry and explicitly review it before relying on it. Supply accurate key_events, character_updates, relationship_updates, timeline_updates, thread and foreshadowing metadata, using empty arrays only when explicitly known to be empty. Draft actual complete chapters; avoid filler, placeholders, repeated passages and fabricated quality claims. Honor chapter minima and the total delivery contract. A length-only rejection preserves the draft for append_content; other failures require revised full prose. After three failed repairs materially reprepare the chapter. Use audit/complete against actual disk bytes and reader exports before claiming delivery. General file editors and shell execution are unavailable in Writer; arbitrary file writing belongs to Reverie mode. Deterministic gates measure text checks, not literary quality. Current projects: {}",
+        "## Writer persistent long-form fiction\nUse serial_novel for the entire native fiction project. Preserve the original brief, five bibles, control cards, complete prose, failed drafts, continuity and readable exports. Inspect status/context before resuming. Configure all five bibles before preparing a chapter and confirm bible_sources marks all five complete; a missing bible is a gap, not an empty source. Each prepared chapter is bound to exact bible and prior-chapter source hashes; if any source changes, read the changed-source gaps, prepare again, and preserve the rejected prose without spending a quality-repair attempt. Read continuity_ledger and continuity_gaps before drafting or revising: stale, untracked, changed-source, fallback and missing entries are unknown, not facts; never invent missing events. Treat novel_context_manager memory with changed or untracked source_basis_status as unverified; retain its original entry and explicitly review it before relying on it. Supply accurate key_events, character_updates, relationship_updates, timeline_updates, thread and foreshadowing metadata, using empty arrays only when explicitly known to be empty. Draft actual complete chapters; avoid filler, placeholders, repeated passages and fabricated quality claims. Honor the saved chapter minimum, recommended target, maximum (if present), and total delivery contract. New default chapters aim for 6000 non-whitespace characters, with a 3000 minimum and 20000 maximum; pre-existing project policies and explicit short-chapter targets remain authoritative. A below-minimum-only rejection preserves the draft for append_content; overlong chapters and other failures require revised full prose. After three failed repairs materially reprepare the chapter. Use audit/complete against actual disk bytes and reader exports before claiming delivery. General file editors and shell execution are unavailable in Writer; arbitrary file writing belongs to Reverie mode. Deterministic gates measure text checks, not literary quality. Current projects: {}",
         serde_json::to_string(&summaries(root, &json!({}))?)?
     ))
 }
 
 pub(super) fn definition() -> Value {
     let mut definition = json!({"type":"function","function":{"name":"serial_novel","description":"Persist a complete native Writer project, five bibles, chapter control cards, full prose, rejected drafts, continuity, reader exports and completion audits.","parameters":{"type":"object","properties":{
-        "action":{"type":"string","enum":["bootstrap","configure","prepare_chapter","commit_chapter","context","status","audit","complete","list_projects"]},"novel_id":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"},"target_chars":{"type":"integer","minimum":1000,"default":100000},"chapter_target_chars":{"type":"integer","minimum":500,"default":10000},"chapter":{"type":"integer","minimum":1},"output_dir":{"type":"string","default":"novels"},"data":{"type":"object","properties":{"content":{"type":"string"},"append_content":{"type":"string"},"summary":{"type":"string"},"outline":{"type":"string"},"target_chars":{"type":"integer"},"world_bible":{"type":"string"},"cast_bible":{"type":"string"},"story_architecture":{"type":"string"},"style_guide":{"type":"string"},"roadmap":{"type":"string"},"scene_beats":{"type":"array","items":{"type":"string"}},"continuity_requirements":{"type":"array","items":{"type":"string"}},"relationship_progression":{"type":"array","items":{"type":"string"}},"opening_hook":{"type":"string"},"ending_hook":{"type":"string"}}}},"required":["action"]}}});
+        "action":{"type":"string","enum":["bootstrap","configure","prepare_chapter","commit_chapter","context","status","audit","complete","list_projects"]},"novel_id":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"},"target_chars":{"type":"integer","minimum":1000,"default":100000},"chapter_target_chars":{"type":"integer","minimum":500,"default":6000},"chapter":{"type":"integer","minimum":1},"output_dir":{"type":"string","default":"novels"},"data":{"type":"object","properties":{"content":{"type":"string"},"append_content":{"type":"string"},"summary":{"type":"string"},"outline":{"type":"string"},"target_chars":{"type":"integer"},"world_bible":{"type":"string"},"cast_bible":{"type":"string"},"story_architecture":{"type":"string"},"style_guide":{"type":"string"},"roadmap":{"type":"string"},"scene_beats":{"type":"array","items":{"type":"string"}},"continuity_requirements":{"type":"array","items":{"type":"string"}},"relationship_progression":{"type":"array","items":{"type":"string"}},"opening_hook":{"type":"string"},"ending_hook":{"type":"string"}}}},"required":["action"]}}});
     let properties = definition["function"]["parameters"]["properties"]["data"]["properties"]
         .as_object_mut()
         .unwrap();
@@ -1721,6 +2327,583 @@ pub(super) fn definition() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failure_receipt(error: Box<dyn std::error::Error + Send + Sync>) -> Value {
+        let message = error.to_string();
+        let result = error.downcast::<DeliveryFailure>().unwrap().tool_result();
+        assert!(!result.success);
+        assert_eq!(result.status, "error");
+        assert_eq!(result.error.as_deref(), Some(message.as_str()));
+        assert!(result.output.is_empty());
+        assert_eq!(result.data.as_object().unwrap().len(), 1);
+        result.data["writer_receipt"].clone()
+    }
+
+    #[test]
+    fn chapter_receipt_does_not_claim_manuscript_delivery_and_preserves_legacy_fields() {
+        let original = json!({"chapter":{"chapter":7},"title":"测试"});
+        let result = attach_delivery_receipt(
+            json!({
+                "success":true,
+                "output":serde_json::to_string_pretty(&original).unwrap(),
+                "data":original.clone()
+            }),
+            "commit_chapter",
+            Some(7),
+        )
+        .unwrap();
+        assert_eq!(result["success"], true);
+        assert_eq!(
+            result["output"],
+            serde_json::to_string_pretty(&original).unwrap()
+        );
+        assert_eq!(result["data"]["title"], original["title"]);
+        assert_eq!(
+            result["data"]["writer_receipt"],
+            json!({
+                "version":1,"action":"commit_chapter","chapter":7,
+                "draft":"unknown","chapter_commit":"committed","delivery":"unknown"
+            })
+        );
+        assert!(
+            serde_json::to_string(&result["data"]["writer_receipt"])
+                .unwrap()
+                .len()
+                < 256
+        );
+    }
+
+    #[test]
+    fn complete_receipt_is_added_only_to_successful_legacy_result_data() {
+        let original = json!({"status":"complete","completion_ready":true,"mismatches":[],"blocking_issues":[]});
+        let output = serde_json::to_string_pretty(&original).unwrap();
+        let result = attach_delivery_receipt(
+            json!({"success":true,"output":output,"data":original.clone()}),
+            "complete",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result["output"],
+            serde_json::to_string_pretty(&original).unwrap()
+        );
+        assert_eq!(result["data"]["status"], "complete");
+        assert_eq!(
+            result["data"]["writer_receipt"],
+            json!({
+                "version":1,"action":"complete","draft":"unknown","chapter_commit":"unknown","delivery":"complete"
+            })
+        );
+        assert!(
+            attach_delivery_receipt(
+                json!({"success":false,"output":"failure","data":original}),
+                "complete",
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn extractive_summary_preserves_chinese_dialogue_punctuation() {
+        let input = "她问：“走吗？”她点头！随后收起书。";
+        assert_eq!(chapter_summary(input, ""), "她问：“走吗？”她点头！");
+    }
+
+    #[test]
+    fn extractive_summary_preserves_english_and_sentence_spacing() {
+        assert_eq!(chapter_summary("Wait! Really?\nNext.", ""), "Wait! Really?");
+        assert_eq!(
+            chapter_summary("Come in.\nSit down. Next.", ""),
+            "Come in.\nSit down."
+        );
+    }
+
+    #[test]
+    fn extractive_summary_does_not_count_repeated_punctuation_as_empty_sentence() {
+        assert_eq!(
+            chapter_summary("走？！她回答：“好。”后来。", ""),
+            "走？！她回答：“好。”"
+        );
+        assert_eq!(
+            chapter_summary("……？真的？她笑了。后来。", ""),
+            "……？真的？"
+        );
+    }
+
+    #[test]
+    fn extractive_summary_preserves_single_or_unpunctuated_text() {
+        assert_eq!(chapter_summary("只写一行。", ""), "只写一行。");
+        assert_eq!(
+            chapter_summary("没有句号\n仍然完整", ""),
+            "没有句号\n仍然完整"
+        );
+        assert_eq!(chapter_summary("", ""), "");
+    }
+
+    #[test]
+    fn extractive_summary_limits_unicode_scalars_without_inventing_content() {
+        let input = format!("{}🌙。尾声。", "星".repeat(319));
+        let expected = format!("{}🌙", "星".repeat(319));
+        assert_eq!(chapter_summary(&input, ""), expected);
+        assert_eq!(chapter_summary(&input, "").chars().count(), 320);
+    }
+
+    #[test]
+    fn supplied_summary_remains_exact() {
+        assert_eq!(
+            chapter_summary("不使用正文。", "  用户摘要？！\n"),
+            "  用户摘要？！\n"
+        );
+        let supplied = "A".repeat(321);
+        assert_eq!(chapter_summary("Original.", &supplied), supplied);
+    }
+
+    #[test]
+    fn extractive_summary_keeps_decimal_measurements_in_chinese() {
+        let intro = "水位3.14米，气温2.75度。她关上阀门！";
+        let input = format!("{intro}其他人开始记录。");
+        assert_eq!(chapter_summary(&input, ""), intro);
+    }
+
+    #[test]
+    fn extractive_summary_keeps_decimal_and_version_tokens() {
+        let intro = "The gauge read 3.14 and version 1.2.3 was installed. She checked the valve.";
+        let input = format!("{intro} The next team entered.");
+        assert_eq!(chapter_summary(&input, ""), intro);
+    }
+
+    #[test]
+    fn extractive_summary_keeps_real_sentence_dots_after_digits() {
+        assert_eq!(
+            chapter_summary("She waited until 3. She left at 4. Later.", ""),
+            "She waited until 3. She left at 4."
+        );
+    }
+
+    #[test]
+    fn extractive_summary_preserves_the_next_sentence_after_a_common_title() {
+        let expected = "Dr. Hale held the door. Mira crossed the threshold.";
+        let input = format!("{expected} The lantern fell.");
+        let summary = chapter_summary(&input, "");
+        assert_eq!(summary, expected);
+        assert!(input.starts_with(&summary));
+    }
+
+    #[test]
+    fn extractive_summary_keeps_tab_and_diacritics_after_titles() {
+        let expected = "We met Prof.\t\u{c9}lodie by the harbor. Mrs. Wu waved.";
+        let input = format!("{expected} The boat left.");
+        assert_eq!(chapter_summary(&input, ""), expected);
+    }
+
+    #[test]
+    fn extractive_summary_keeps_real_periods_before_capitalized_words_and_after_line_end() {
+        for expected in [
+            "Mira halted. \u{c9}lodie turned.",
+            "The notice ended with Dr.\nMira waited.",
+            "The mark was XDr. Hale checked it.",
+            "She was the first woman doctor. Hale waited.",
+        ] {
+            let input = format!("{expected} The boats turned.");
+            assert_eq!(chapter_summary(&input, ""), expected);
+        }
+    }
+
+    #[test]
+    fn extractive_summary_keeps_the_same_literal_320_scalar_bound_with_titles() {
+        let synthetic = format!("Dr. Hale {}. Another line.", "\u{7aef}".repeat(340));
+        let summary = chapter_summary(&synthetic, "");
+        assert_eq!(summary.chars().count(), 320);
+        assert!(synthetic.starts_with(&summary));
+    }
+
+    #[test]
+    fn reader_audit_accepts_windows_line_endings_without_weakening_byte_integrity() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let (project, mut state) = configured(p);
+        let body = (0..100)
+            .map(|n| format!("{n} 她检查了不同的路标，记下潮汐时刻。\r\n"))
+            .collect::<String>();
+        let original = format!("# Chapter 1: Fixture\n\n{body}\n");
+        let path = artifact(&project, "chapters", 1, "md").unwrap();
+        write_bytes(&path, original.as_bytes()).unwrap();
+        let chars = length(prose(&original));
+        let han_chars = prose(&original)
+            .chars()
+            .filter(|ch| matches!(ch,'\u{3400}'..='\u{4dbf}'|'\u{4e00}'..='\u{9fff}'))
+            .count();
+        state["chapters"]["1"] = json!({
+            "chapter":1,"title":"Fixture","path":"chapters/chapter-0001.md",
+            "chars":chars,"han_chars":han_chars,"sha256":digest(original.as_bytes())
+        });
+        state["completed_chapters"] = json!(1);
+        state["total_chars"] = json!(chars);
+        state["total_han_chars"] = json!(han_chars);
+        exports(p, &project, &state).unwrap();
+        let exported_chapter = fs::read(p.join("novel/novel/chapter-0001.txt")).unwrap();
+        assert!(!exported_chapter.contains(&b'\r'));
+        let result = audit(p, &project, &state).unwrap();
+        assert_eq!(result["mismatches"], json!([]));
+        assert_eq!(result["completion_ready"], true);
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+
+        // Equal reader text is not a substitute for the recorded committed byte hash.
+        write_bytes(&path, original.replace("\r\n", "\n").as_bytes()).unwrap();
+        let result = audit(p, &project, &state).unwrap();
+        assert_eq!(
+            result["mismatches"],
+            json!(["Chapter 1 bytes changed after commit."])
+        );
+        assert_eq!(result["completion_ready"], false);
+        assert_eq!(
+            fs::read(p.join("novel/novel/chapter-0001.txt")).unwrap(),
+            exported_chapter
+        );
+    }
+
+    #[test]
+    fn archived_python_quoted_chapter_title() {
+        assert_eq!(
+            derive_chapter_title("第一章《雨灯》。Two women repair a lamp together.", 1),
+            "雨灯"
+        );
+    }
+
+    #[test]
+    fn archived_python_short_outline_title() {
+        assert_eq!(
+            derive_chapter_title(
+                "清明后第三日，梅雨刚停。两人一起修补茶盏，试探彼此的边界。",
+                1
+            ),
+            "清明后第三日"
+        );
+    }
+
+    #[test]
+    fn explicit_title_labels_and_chapter_prefixes() {
+        assert_eq!(
+            derive_chapter_title("提纲。标题：雾灯。后续场景", 2),
+            "雾灯"
+        );
+        assert_eq!(
+            derive_chapter_title("章名: 潮汐之后。人物离开。", 2),
+            "潮汐之后"
+        );
+        assert_eq!(
+            derive_chapter_title("第三章：潮汐边界，随后行动。", 3),
+            "潮汐边界"
+        );
+    }
+
+    #[test]
+    fn english_chapter_title_rules() {
+        assert_eq!(
+            derive_chapter_title("Chapter 3: The Lantern", 3),
+            "The Lantern"
+        );
+        assert_eq!(derive_chapter_title("CHAP. 4 - At Dusk", 4), "At Dusk");
+    }
+
+    #[test]
+    fn poetry_and_quoted_titles() {
+        assert_eq!(
+            derive_chapter_title("《海上明月共潮生》 叙事", 1),
+            "海上明月共潮生"
+        );
+        assert_eq!(
+            derive_chapter_title("海上明月共潮生，远航人上路。", 1),
+            "海上明月共潮生"
+        );
+    }
+
+    #[test]
+    fn unstructured_long_outline_has_stable_numbered_title() {
+        assert_eq!(
+            derive_chapter_title(
+                "这是一段非常冗长而且只描述之后全部行动细节不能直接作为章标题的创作大纲",
+                7
+            ),
+            "第7章"
+        );
+    }
+
+    #[test]
+    fn existing_markdown_title_and_empty_gate() {
+        assert_eq!(derive_chapter_title("## 雨灯\n随后场景", 1), "雨灯");
+        assert_eq!(derive_chapter_title("## A\n随后场景", 1), "A");
+        assert_eq!(derive_chapter_title("###", 1), "");
+        assert_eq!(derive_chapter_title("", 1), "");
+    }
+
+    #[test]
+    fn markdown_closing_hashes_are_not_part_of_persistent_chapter_title() {
+        assert_eq!(derive_chapter_title("## 夜航 ##\n继续剧情", 1), "夜航");
+        assert_eq!(
+            derive_chapter_title("## Chapter 7: Tide ###\nDetails", 7),
+            "Tide"
+        );
+        assert_eq!(derive_chapter_title("##\t灯火\t###", 1), "灯火");
+        assert_eq!(derive_chapter_title("## ###", 1), "");
+    }
+
+    #[test]
+    fn markdown_title_closing_rule_preserves_literal_hashes() {
+        assert_eq!(derive_chapter_title("## C# ##", 1), "C#");
+        assert_eq!(derive_chapter_title("## C#", 1), "C#");
+        assert_eq!(derive_chapter_title("## 路标\\#", 1), "路标\\#");
+        assert_eq!(derive_chapter_title("## 内部 # 标签", 1), "内部 # 标签");
+        assert_eq!(derive_chapter_title("#话题 ##", 1), "话题 ##");
+        assert_eq!(derive_chapter_title("####### 文本 ##", 1), "文本 ##");
+    }
+
+    // Full native test (requires the existing regex dependency): new inferred
+    // heading text and old explicit literal titles both retain the removal rule.
+    #[test]
+    fn normalize_heading_accepts_closing_markup_and_preserves_legacy_literal_title() {
+        assert_eq!(
+            normalize_heading("## 夜航 ##\n\n真实正文", "夜航", 1),
+            "真实正文"
+        );
+        assert_eq!(
+            normalize_heading("## 夜航 ##\n\n真实正文", "夜航 ##", 1),
+            "真实正文"
+        );
+        assert_eq!(
+            normalize_heading("## Chapter 7: Tide ###\nDetails", "Tide", 7),
+            "Details"
+        );
+        assert_eq!(
+            normalize_heading("## Route\\#\nBody", "Route\\#", 1),
+            "Body"
+        );
+        assert_eq!(
+            normalize_heading("## Other ##\nBody", "Tide", 1),
+            "## Other ##\nBody"
+        );
+    }
+
+    #[test]
+    fn inferred_title_never_expands_previous_100_scalar_bound() {
+        let outline = format!("第一章《{}》", "星".repeat(110));
+        let result = derive_chapter_title(&outline, 1);
+        assert_eq!(result.chars().count(), 100);
+        assert!(result.chars().all(|ch| ch == '星'));
+    }
+
+    #[test]
+    fn append_recommendation_never_exceeds_remaining_chapter_capacity() {
+        assert_eq!(recommended_append_chars(20000, 19999, Some(20000)), 1);
+        assert_eq!(recommended_append_chars(19000, 18000, Some(20000)), 2000);
+        assert_eq!(recommended_append_chars(20001, 19999, Some(20000)), 0);
+    }
+
+    #[test]
+    fn append_recommendation_keeps_normal_default_and_legacy_buffer() {
+        assert_eq!(recommended_append_chars(3000, 2999, Some(20000)), 301);
+        assert_eq!(recommended_append_chars(1000, 999, None), 121);
+        assert_eq!(recommended_append_chars(3000, 0, None), 3300);
+        assert_eq!(recommended_append_chars(u64::MAX, 0, None), u64::MAX);
+        assert_eq!(recommended_append_chars(3000, 3000, Some(20000)), 0);
+        assert_eq!(recommended_append_chars(3000, 20001, Some(20000)), 0);
+    }
+
+    #[test]
+    fn prepared_chapter_minimum_is_optional_but_malformed_values_fail_closed() {
+        assert_eq!(prepared_chapter_minimum(&json!({})).unwrap(), None);
+        assert_eq!(
+            prepared_chapter_minimum(&json!({"minimum_chars_to_commit":1000})).unwrap(),
+            Some(1000)
+        );
+        assert_eq!(
+            prepared_chapter_minimum(&json!({"minimum_chars_to_commit":3000})).unwrap(),
+            Some(3000)
+        );
+        assert_eq!(
+            prepared_chapter_minimum(&json!({"minimum_chars_to_commit":u64::MAX})).unwrap(),
+            Some(u64::MAX)
+        );
+        for bad in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("1000"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(prepared_chapter_minimum(&json!({"minimum_chars_to_commit":bad})).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_minimum_never_weakens_current_or_existing_card_delivery_gate() {
+        assert_eq!(effective_chapter_delivery_minimum(0, Some(1000)), 1000);
+        assert_eq!(effective_chapter_delivery_minimum(1200, Some(1000)), 1200);
+        assert_eq!(effective_chapter_delivery_minimum(1000, None), 1000);
+        assert_eq!(effective_chapter_delivery_minimum(3000, Some(3000)), 3000);
+        assert_eq!(effective_chapter_delivery_minimum(0, None), 0);
+        let required = effective_chapter_delivery_minimum(0, Some(1000));
+        assert!(chapter_length_issue(800, required, Some(20000)).is_some());
+        assert!(chapter_length_issue(1000, required, Some(20000)).is_none());
+        let impossible = effective_chapter_delivery_minimum(3000, Some(20001));
+        assert!(
+            chapter_length_issue(20000, impossible, Some(20000))
+                .unwrap()
+                .contains("exceeds chapter maximum")
+        );
+    }
+
+    #[test]
+    fn new_chapter_policy_keeps_three_distinct_bounds() {
+        assert_eq!(
+            new_chapter_policy(DEFAULT_CHAPTER_TARGET).unwrap(),
+            (6000, Some(3000), 20000)
+        );
+        assert_eq!(
+            new_chapter_policy(10000).unwrap(),
+            (10000, Some(3000), 20000)
+        );
+        assert_eq!(new_chapter_policy(1000).unwrap(), (1000, None, 20000));
+        assert_eq!(
+            new_chapter_policy(20000).unwrap(),
+            (20000, Some(3000), 20000)
+        );
+        assert!(new_chapter_policy(20001).is_err());
+        assert_eq!(
+            context_draft_recommendation(3000, None, Some(3000), Some(6000)).unwrap(),
+            6000
+        );
+    }
+
+    #[test]
+    fn chapter_length_boundaries_do_not_count_whitespace_or_retroactively_cap_legacy() {
+        for (count, rejected) in [
+            (2999, true),
+            (3000, false),
+            (6000, false),
+            (20000, false),
+            (20001, true),
+        ] {
+            let body = "\u{96e8} \r\n".repeat(count);
+            assert_eq!(length(&body), count);
+            assert_eq!(
+                chapter_length_issue(length(&body) as u64, 3000, Some(20000)).is_some(),
+                rejected
+            );
+        }
+        assert!(chapter_length_issue(4999, 5000, None).is_some());
+        assert!(chapter_length_issue(20001, 5000, None).is_none());
+        assert!(chapter_length_issue(999, 1000, None).is_some());
+        let impossible = chapter_length_issue(19999, 20001, Some(20000)).unwrap();
+        assert!(impossible.contains("minimum 20001 exceeds chapter maximum 20000"));
+        assert!(chapter_length_issue(1000, 1000, None).is_none());
+    }
+
+    #[test]
+    fn default_chapter_goal_remains_10000_not_5750() {
+        assert_eq!(
+            context_draft_recommendation(5000, Some(10000), Some(5000), Some(10000)).unwrap(),
+            10000
+        );
+    }
+
+    #[test]
+    fn no_card_still_displays_explicit_default_policy_target() {
+        assert_eq!(
+            context_draft_recommendation(5000, None, Some(5000), Some(10000)).unwrap(),
+            10000
+        );
+    }
+
+    #[test]
+    fn actual_saved_card_target_is_respected_above_project_default() {
+        assert_eq!(
+            context_draft_recommendation(5000, Some(15000), Some(5000), Some(10000)).unwrap(),
+            15000
+        );
+    }
+
+    #[test]
+    fn old_or_missing_saved_recommendation_keeps_present_policy_target() {
+        assert_eq!(
+            context_draft_recommendation(5000, Some(5750), Some(5000), Some(10000)).unwrap(),
+            10000
+        );
+        assert_eq!(
+            context_draft_recommendation(5000, Some(0), Some(5000), Some(10000)).unwrap(),
+            10000
+        );
+    }
+
+    #[test]
+    fn changed_current_minimum_never_uses_lower_saved_recommendation() {
+        assert_eq!(
+            context_draft_recommendation(12000, Some(10000), Some(5000), Some(10000)).unwrap(),
+            13800
+        );
+    }
+
+    #[test]
+    fn legacy_and_explicit_short_chapter_policy_keeps_existing_buffer() {
+        assert_eq!(
+            context_draft_recommendation(1000, Some(1150), None, Some(1000)).unwrap(),
+            1150
+        );
+        assert_eq!(
+            context_draft_recommendation(1000, None, None, Some(10000)).unwrap(),
+            1150
+        );
+        assert_eq!(
+            context_draft_recommendation(1000, None, Some(0), Some(10000)).unwrap(),
+            1150
+        );
+    }
+
+    #[test]
+    fn legacy_card_recommendation_is_not_discarded() {
+        assert_eq!(
+            context_draft_recommendation(1000, Some(1700), None, Some(1000)).unwrap(),
+            1700
+        );
+    }
+
+    #[test]
+    fn missing_target_and_zero_minimum_do_not_fabricate_recommendations() {
+        assert_eq!(
+            context_draft_recommendation(5000, None, Some(5000), None).unwrap(),
+            5750
+        );
+        assert_eq!(
+            context_draft_recommendation(0, None, None, None).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn existing_floor_rounding_and_overflow_error_are_preserved() {
+        assert_eq!(
+            context_draft_recommendation(501, None, None, None).unwrap(),
+            576
+        );
+        let err = context_draft_recommendation(u64::MAX, Some(u64::MAX), Some(1), Some(u64::MAX))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Writer length recommendation exceeds the supported integer range."
+        );
+    }
+
+    #[test]
+    fn explicit_persisted_u64_recommendation_is_not_multiplied() {
+        assert_eq!(
+            context_draft_recommendation(5000, Some(u64::MAX), Some(5000), Some(10000)).unwrap(),
+            u64::MAX
+        );
+    }
 
     #[test]
     fn direct_prose_plan_uses_the_bound_native_commit_without_writing_early() {
@@ -1801,6 +2984,117 @@ mod tests {
             read_text(&p.join("novel/root-novel/manuscript.txt"))
                 .unwrap()
                 .contains(body.trim())
+        );
+    }
+
+    #[test]
+    fn append_overlap_does_not_drop_meaningful_chinese_punctuation_or_words() {
+        assert_eq!(
+            append_unseen_paragraphs(&["不可以。"], &["不，可以。", "她转身。"]),
+            "不，可以。\n\n她转身。"
+        );
+        assert_eq!(
+            append_unseen_paragraphs(&["她在等我。"], &["她等我。", "她站了起来。"]),
+            "她等我。\n\n她站了起来。"
+        );
+        assert_eq!(
+            append_unseen_paragraphs(&["她是医生。"], &["她医生。"]),
+            "她医生。"
+        );
+    }
+
+    #[test]
+    fn append_overlap_keeps_meaningful_internal_spacing() {
+        assert_eq!(
+            append_unseen_paragraphs(
+                &["They are now here."],
+                &["They are nowhere.", "The trail ends."]
+            ),
+            "They are nowhere.\n\nThe trail ends."
+        );
+        assert_eq!(append_unseen_paragraphs(&["a  b"], &["a b"]), "a b");
+    }
+
+    #[test]
+    fn append_overlap_keeps_exact_recurring_motif_away_from_suffix() {
+        assert_eq!(
+            append_unseen_paragraphs(
+                &["门铃响了。", "她关窗。", "夜色落下。"],
+                &["门铃响了。", "她转身。"]
+            ),
+            "门铃响了。\n\n她转身。"
+        );
+        assert_eq!(
+            append_unseen_paragraphs(&["A", "B", "C"], &["B", "C", "A", "D"]),
+            "A\n\nD"
+        );
+    }
+
+    #[test]
+    fn append_overlap_recognizes_full_exact_replay_beyond_local_window() {
+        let prior = (0..40)
+            .map(|n| format!("old paragraph {n}"))
+            .collect::<Vec<_>>();
+        let old = prior.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut new = old.clone();
+        new.push("new paragraph");
+        assert_eq!(append_unseen_paragraphs(&old, &new), "new paragraph");
+        assert_eq!(append_unseen_paragraphs(&old, &old), "");
+        assert_eq!(
+            append_unseen_paragraphs(&old, &["old paragraph 2", "new paragraph"]),
+            "old paragraph 2\n\nnew paragraph"
+        );
+    }
+
+    #[test]
+    fn append_overlap_still_removes_exact_echo_and_line_ending_alias() {
+        assert_eq!(
+            append_unseen_paragraphs(&["A", "B", "C"], &["B", "C", "D"]),
+            "D"
+        );
+        assert_eq!(append_unseen_paragraphs(&["A", "B"], &["A", "B"]), "");
+        assert_eq!(
+            append_unseen_paragraphs(&["甲\r\n乙"], &["甲\n乙", "丙"]),
+            "丙"
+        );
+        assert_eq!(append_unseen_paragraphs(&["  甲  "], &["甲", "乙"]), "乙");
+        assert_eq!(append_unseen_paragraphs(&[], &["新段"]), "新段");
+        assert_eq!(append_unseen_paragraphs(&["旧段"], &[]), "");
+    }
+
+    // Native integration fixture: the existing paragraph regex still separates
+    // both LF and CRLF text. Only literal equivalent prefix paragraphs disappear.
+    // Native regex-split fixture; not part of the extracted pure harness.
+    #[test]
+    fn merge_append_retains_recurring_motif_and_removes_full_exact_replay() {
+        assert_eq!(
+            merge_append(
+                "门铃响了。\r\n\r\n她关窗。\r\n\r\n夜色落下。",
+                "门铃响了。\n\n她转身。"
+            ),
+            "门铃响了。\n\n她转身。"
+        );
+        let old = (0..40)
+            .map(|n| format!("old paragraph {n}"))
+            .collect::<Vec<_>>()
+            .join("\r\n\r\n");
+        let echo = format!("{}\n\nnew paragraph", old.replace("\r\n", "\n"));
+        assert_eq!(merge_append(&old, &echo), "new paragraph");
+    }
+
+    #[test]
+    fn merge_append_retains_distinct_prose_after_normalized_line_endings() {
+        assert_eq!(
+            merge_append("旧段。\r\n\r\n她在等我。", "她等我。\n\n新段。"),
+            "她等我。\n\n新段。"
+        );
+        assert_eq!(
+            merge_append("旧段。\r\n\r\n她在等我。", "她在等我。\n\n新段。"),
+            "新段。"
+        );
+        assert_eq!(
+            merge_append("They are now here.", "They are nowhere."),
+            "They are nowhere."
         );
     }
 
@@ -2041,6 +3335,74 @@ mod tests {
         }));
         configure(root, &project, &mut state, &json!({"data":data})).unwrap();
         (project, state)
+    }
+
+    #[test]
+    fn bible_header_only_is_incomplete_but_optional_blank_line_is_not_required() {
+        assert!(!bible_has_content(""));
+        assert!(!bible_has_content(" \t\n"));
+        assert!(!bible_has_content("# World Bible\n\n"));
+        assert!(!bible_has_content("  ## World Bible ##\n  \n"));
+        assert!(bible_has_content("# World Bible\nFact"));
+        assert!(bible_has_content("# World Bible\n\nFact"));
+        assert!(bible_has_content("# World Bible\r\n事实"));
+    }
+
+    #[test]
+    fn bible_plain_text_and_literal_hashtags_remain_content() {
+        assert!(bible_has_content("Fact"));
+        assert!(bible_has_content("#hashtag"));
+        assert!(bible_has_content("####### not an ATX header"));
+        assert!(bible_has_content("    # literal indented code"));
+        assert!(bible_has_content("\t# literal indented code"));
+        assert!(!bible_has_content("#\n"));
+        assert!(!bible_has_content("## ###\r\n"));
+        assert!(bible_has_content("## Roadmap\n### Chapter 1"));
+    }
+
+    // Native integration fixture; no real project is opened. Check actual
+    // readiness and context receipt against the same exposed body and hash.
+    #[test]
+    fn bible_context_reports_present_empty_document_and_accepts_manual_single_line_content() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let (project, mut state) = configured(p);
+        let file = safe_path(&project, "04-style-guide.md").unwrap();
+        let empty = b"# Style Guide\n\n";
+        write_bytes(&file, empty).unwrap();
+        assert_eq!(
+            missing_documents(&project).unwrap(),
+            vec!["style_guide".to_owned()]
+        );
+        let result = context(p, &project, &state, 1, None).unwrap();
+        let receipt = &result["bible_sources"]["04-style-guide.md"];
+        assert_eq!(receipt["complete"], false);
+        assert_eq!(receipt["empty"], true);
+        assert_eq!(receipt["missing"], false);
+        assert_eq!(receipt["sha256"], digest(empty));
+        assert!(
+            prepare(
+                p,
+                &project,
+                &mut state,
+                &json!({"title":"Start","data":{"outline":"Original plan"}}),
+                &json!({})
+            )
+            .is_err()
+        );
+        let manual = b"# Style Guide\nConcrete fact.";
+        write_bytes(&file, manual).unwrap();
+        assert!(missing_documents(&project).unwrap().is_empty());
+        let result = context(p, &project, &state, 1, None).unwrap();
+        assert_eq!(
+            result["bible_sources"]["04-style-guide.md"]["complete"],
+            true
+        );
+        assert_eq!(
+            result["bible_sources"]["04-style-guide.md"]["sha256"],
+            digest(manual)
+        );
+        assert_eq!(fs::read(file).unwrap(), manual);
     }
 
     #[test]
@@ -2300,9 +3662,13 @@ mod tests {
             &json!({"action":"commit_chapter","chapter":1,"title":"First","data":{"content":rejected}}),
             &json!({"cards":[]}),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("changed sources"));
+        .unwrap_err();
+        assert!(error.to_string().contains("changed sources"));
+        assert_eq!(
+            failure_receipt(error),
+            json!({"version":1,"action":"commit_chapter",
+            "chapter":1,"chapter_commit":"pending","draft":"preserved","delivery":"incomplete","reason":"stale_input"})
+        );
         let saved = read_json(&pending_path).unwrap();
         assert_eq!(saved["data"]["content"], rejected);
         assert_eq!(saved["quality_retry_count"], old_retries);
@@ -2860,6 +4226,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
         let (project, mut state) = configured(p);
+        // Simulate an older project without a maximum.
+        state
+            .as_object_mut()
+            .unwrap()
+            .remove("chapter_maximum_chars");
+        save(&project, &mut state).unwrap();
         prepare(p, &project, &mut state, &json!({"title":"Start","data":{"outline":"A concrete original action","target_chars":u64::MAX}}), &json!({})).unwrap();
         let card = artifact(&project, "control-cards", 1, "json").unwrap();
         assert!(
@@ -2879,6 +4251,153 @@ mod tests {
         assert_eq!(fs::read(&card).unwrap(), before);
     }
 
+    // Native synthetic fixture. The saved card's delivery floor and the
+    // mechanical report must agree even after the book has reached its goal.
+    #[test]
+    fn prepared_short_chapter_length_matches_review_and_revision_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let (project, mut state) = configured(p);
+        let prepared = prepare(
+            p,
+            &project,
+            &mut state,
+            &json!({"title":"Start","data":{"outline":"Original plan"}}),
+            &json!({}),
+        )
+        .unwrap();
+        let card = prepared["data"]["control_card"].clone();
+        assert_eq!(card["minimum_chars_to_commit"], 1000);
+        assert_eq!(card["maximum_chars_to_commit"], 20000);
+        let short = "\u{96e8}".repeat(800);
+        let exact = "\u{96e8}".repeat(1000);
+        let report = mechanical_report(&project, &state, 1, &short, &card).unwrap();
+        assert_eq!(report["minimum_chars"], 1000);
+        assert_eq!(report["passed"], false);
+        assert_eq!(
+            mechanical_report(&project, &state, 1, &exact, &card).unwrap()["passed"],
+            true
+        );
+        let mut historical = card.clone();
+        historical
+            .as_object_mut()
+            .unwrap()
+            .remove("minimum_chars_to_commit");
+        let legacy = mechanical_report(&project, &state, 1, &short, &historical).unwrap();
+        assert_eq!(legacy["minimum_chars"], 700);
+        assert_eq!(legacy["passed"], true);
+        let mut malformed = card.clone();
+        malformed["minimum_chars_to_commit"] = Value::Null;
+        assert!(mechanical_report(&project, &state, 1, &short, &malformed).is_err());
+        assert!(context(p, &project, &state, 1, Some(malformed)).is_err());
+        let mut impossible = card.clone();
+        impossible["minimum_chars_to_commit"] = json!(20001);
+        assert!(context(p, &project, &state, 1, Some(impossible.clone())).is_err());
+        assert_eq!(
+            mechanical_report(&project, &state, 1, &exact, &impossible).unwrap()["passed"],
+            false
+        );
+        let original = "\u{96e8}".repeat(1200);
+        execute(
+            &json!({"action":"commit_chapter","novel_id":"novel","data":{"content":original}}),
+            p,
+            &json!({}),
+        )
+        .unwrap();
+        let (_, saved) = load_project(p, &json!({"novel_id":"novel"})).unwrap();
+        assert_eq!(delivery_minimum(&saved), 0);
+        let path = artifact(&project, "chapters", 1, "md").unwrap();
+        let before = fs::read(&path).unwrap();
+        let revision = "\u{4e91}".repeat(800);
+        let error = execute(&json!({"action":"commit_chapter","novel_id":"novel","chapter":1,"data":{"content":revision}}), p, &json!({})).unwrap_err();
+        assert!(error.to_string().contains("minimum is 1000"));
+        assert_eq!(fs::read(path).unwrap(), before);
+        let draft = read_json(&artifact(&project, "drafts", 1, "json").unwrap()).unwrap();
+        assert_eq!(draft["data"]["content"], revision);
+        assert_eq!(draft["quality"]["minimum_chars"], 1000);
+    }
+
+    #[test]
+    fn new_default_maximum_rejects_without_losing_draft_and_preserves_old_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let invalid = json!({"novel_id":"new-invalid","title":"Invalid","brief":"Novel","chapter_target_chars":20001});
+        assert!(
+            bootstrap(p, &invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot exceed 20000")
+        );
+        assert!(!p.join("novels").join("new-invalid").exists());
+        bootstrap(
+            p,
+            &json!({"novel_id":"novel","title":"Fixture","brief":"A novel"}),
+        )
+        .unwrap();
+        let (project, mut state) = load_project(p, &json!({"novel_id":"novel"})).unwrap();
+        let bibles = serde_json::Map::from_iter(
+            DOCUMENTS
+                .iter()
+                .map(|(key, _, _)| ((*key).into(), json!("Original bible body"))),
+        );
+        configure(p, &project, &mut state, &json!({"data":bibles})).unwrap();
+        let oversized_target =
+            json!({"title":"Start","data":{"outline":"Original plan","target_chars":20001}});
+        assert!(prepare(p, &project, &mut state, &oversized_target, &json!({})).is_err());
+        assert!(
+            !artifact(&project, "control-cards", 1, "json")
+                .unwrap()
+                .is_file()
+        );
+        prepare(
+            p,
+            &project,
+            &mut state,
+            &json!({"title":"Start","data":{"outline":"Original plan"}}),
+            &json!({}),
+        )
+        .unwrap();
+        let body = "\u{96e8}".repeat(20001);
+        let rejected = execute(
+            &json!({"action":"commit_chapter","novel_id":"novel","data":{"content":body}}),
+            p,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(rejected.to_string().contains("maximum is 20000"));
+        let draft = read_json(&artifact(&project, "drafts", 1, "json").unwrap()).unwrap();
+        assert_eq!(draft["data"]["content"], body);
+        assert_eq!(draft["quality"]["maximum_chars"], 20000);
+        assert_eq!(draft["recovery_mode"], "full_rewrite");
+        assert!(!artifact(&project, "chapters", 1, "md").unwrap().is_file());
+        let (_, mut old) = load_project(p, &json!({"novel_id":"novel"})).unwrap();
+        old.as_object_mut().unwrap().remove("chapter_maximum_chars");
+        old["chapter_target_chars"] = json!(10000);
+        old["chapter_minimum_chars"] = json!(5000);
+        save(&project, &mut old).unwrap();
+        let (_, loaded) = load_project(p, &json!({"novel_id":"novel"})).unwrap();
+        assert_eq!(loaded["chapter_minimum_chars"], 5000);
+        assert_eq!(loaded["chapter_target_chars"], 10000);
+        assert!(
+            public(p, &project, &loaded)
+                .unwrap()
+                .get("chapter_maximum_chars")
+                .is_none()
+        );
+        let before = read_bytes(&state_path(&project).unwrap(), 16 * 1024 * 1024).unwrap();
+        let repeat = json!({"novel_id":"novel","title":"Existing","brief":"Novel","chapter_target_chars":20001});
+        assert!(
+            bootstrap(p, &repeat)
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
+        );
+        assert_eq!(
+            read_bytes(&state_path(&project).unwrap(), 16 * 1024 * 1024).unwrap(),
+            before
+        );
+    }
+
     #[test]
     fn five_bibles_control_cards_and_saved_binding() {
         let root = tempfile::tempdir().unwrap();
@@ -2890,7 +4409,13 @@ mod tests {
         .unwrap();
         let (project, mut state) = load_project(p, &json!({"novel_id":"novel"})).unwrap();
         assert_eq!(state["target_chars"], 100000);
-        assert_eq!(state["chapter_minimum_chars"], 5000);
+        assert_eq!(state["chapter_target_chars"], 6000);
+        assert_eq!(state["chapter_minimum_chars"], 3000);
+        assert_eq!(state["chapter_maximum_chars"], 20000);
+        assert_eq!(
+            public(p, &project, &state).unwrap()["chapter_maximum_chars"],
+            20000
+        );
         assert!(
             prepare(
                 p,
@@ -2915,9 +4440,74 @@ mod tests {
             &json!({"cards":[]}),
         )
         .unwrap();
-        assert_eq!(result["data"]["minimum_chars_to_commit"], 5000);
+        assert_eq!(result["data"]["minimum_chars_to_commit"], 3000);
+        assert_eq!(result["data"]["recommended_draft_chars"], 6000);
+        assert_eq!(result["data"]["maximum_chars_to_commit"], 20000);
+        assert_eq!(
+            result["data"]["control_card"]["maximum_chars_to_commit"],
+            20000
+        );
         assert_eq!(infer_binding(p).unwrap().unwrap()["novel_id"], "novel");
         assert!(prepare(p,&project,&mut state,&json!({"chapter":2,"title":"Skip","data":{"outline":"Cannot skip prepared chapter"}}),&json!({})).is_err());
+    }
+
+    #[test]
+    fn identical_prepare_keeps_rejected_draft_and_repair_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let (project, _) = configured(p);
+        let card_args = json!({"action":"prepare_chapter","novel_id":"novel","chapter":1,
+            "title":"来信","data":{"outline":"核对旧信日期，再请借书人确认。"}});
+        let attempt = |content: &str| {
+            execute(
+                &json!({"action":"commit_chapter","novel_id":"novel","chapter":1,
+                "data":{"content":content}}),
+                p,
+                &json!({}),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        execute(&card_args, p, &json!({})).unwrap();
+        assert!(attempt("读完旧信 😀\r\n她写下一行署名。").contains("1/3"));
+        let draft = artifact(&project, "drafts", 1, "json").unwrap();
+        let card = artifact(&project, "control-cards", 1, "json").unwrap();
+        let state_file = state_path(&project).unwrap();
+        let before = fs::read(&draft).unwrap();
+        let old_card = fs::read(&card).unwrap();
+        let old_state = fs::read(&state_file).unwrap();
+        execute(&card_args, p, &json!({})).unwrap();
+        assert_eq!(fs::read(&draft).unwrap(), before);
+        assert_eq!(fs::read(&card).unwrap(), old_card);
+        assert_eq!(fs::read(&state_file).unwrap(), old_state);
+        assert!(attempt("清晨，她发现另一个名字。").contains("2/3"));
+        execute(&card_args, p, &json!({})).unwrap();
+        assert_eq!(read_json(&draft).unwrap()["quality_retry_count"], 2);
+        assert!(attempt("直到闭馆，她才查明邮戳。").contains("3/3"));
+        let exhausted = fs::read(&draft).unwrap();
+        assert!(
+            execute(&card_args, p, &json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("identical reprepare")
+        );
+        assert_eq!(fs::read(&draft).unwrap(), exhausted);
+        assert_eq!(fs::read(&card).unwrap(), old_card);
+        assert_eq!(fs::read(&state_file).unwrap(), old_state);
+
+        let mut changed = card_args;
+        changed["data"]["outline"] = json!("她到石桥与来信人当面核实，签收原件。");
+        execute(&changed, p, &json!({})).unwrap();
+        assert!(!draft.exists());
+        assert_eq!(
+            fs::read(project.join(format!(
+                "drafts/revisions/chapter-0001-{}.json",
+                digest(&exhausted)
+            )))
+            .unwrap(),
+            exhausted
+        );
+        assert_ne!(fs::read(card).unwrap(), old_card);
     }
 
     #[test]
@@ -2965,13 +4555,16 @@ mod tests {
         let short = (0..12)
             .map(|n| format!("{n} 从门口走到河岸，角色作出属于自己的决定。\n"))
             .collect::<String>();
-        assert!(
-            execute(
-                &json!({"action":"commit_chapter","novel_id":"novel","data":{"content":short}}),
-                p,
-                &json!({"cards":[]})
-            )
-            .is_err()
+        let failure = execute(
+            &json!({"action":"commit_chapter","novel_id":"novel","data":{"content":short}}),
+            p,
+            &json!({"cards":[]}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure_receipt(failure),
+            json!({"version":1,"action":"commit_chapter","chapter":1,"chapter_commit":"pending",
+            "draft":"preserved","delivery":"incomplete","reason":"quality_gate"})
         );
         let pending = read_json(&artifact(&project, "drafts", 1, "json").unwrap()).unwrap();
         assert_eq!(pending["data"]["content"], short.trim());
@@ -3023,13 +4616,16 @@ mod tests {
             b"changed after completion",
         )
         .unwrap();
-        assert!(
-            execute(
-                &json!({"action":"complete","novel_id":"novel"}),
-                p,
-                &json!({})
-            )
-            .is_err()
+        let failure = execute(
+            &json!({"action":"complete","novel_id":"novel"}),
+            p,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure_receipt(failure),
+            json!({"version":1,"action":"complete","chapter_commit":"unknown",
+            "draft":"unknown","delivery":"incomplete","reason":"completion_blocked"})
         );
     }
 
@@ -3051,13 +4647,16 @@ mod tests {
             .collect::<String>();
         fs::create_dir(p.join("novel")).unwrap();
         fs::write(p.join("novel/novel"), b"fixture obstruction").unwrap();
-        assert!(
-            execute(
-                &json!({"action":"commit_chapter","novel_id":"novel","data":{"content":content}}),
-                p,
-                &json!({})
-            )
-            .is_err()
+        let failure = execute(
+            &json!({"action":"commit_chapter","novel_id":"novel","data":{"content":content}}),
+            p,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure_receipt(failure),
+            json!({"version":1,"action":"commit_chapter","chapter":1,"chapter_commit":"pending",
+            "draft":"unknown","delivery":"incomplete","reason":"reader_export_failed"})
         );
         assert_eq!(
             read_json(&state_path(&project).unwrap()).unwrap()["completed_chapters"],
@@ -3072,8 +4671,56 @@ mod tests {
                 .unwrap()
                 .contains(content.trim())
         );
+        // Recovering an older obstructed journal from another command must not
+        // misattribute a commit_chapter receipt to that command.
+        let unrelated = execute(
+            &json!({"action":"configure","novel_id":"novel","data":{"style_guide":"Preserve established facts."}}),
+            p,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(unrelated.downcast::<DeliveryFailure>().is_err());
         fs::remove_file(p.join("novel/novel")).unwrap();
-        execute(&json!({"action":"configure","novel_id":"novel","data":{"style_guide":"Preserve established facts."}}),p,&json!({})).unwrap();
+
+        // The author can edit the new chapter while its reader export is blocked.
+        let chapter = artifact(&project, "chapters", 1, "md").unwrap();
+        let authored = "作者修订 😀\r\n保留手写结局。\r\n".as_bytes();
+        let original = fs::read(&chapter).unwrap();
+        let journal_path = project.join("tracking/native-commit.json");
+        let saved_journal = fs::read(&journal_path).unwrap();
+        let saved_state = fs::read(state_path(&project).unwrap()).unwrap();
+        fs::write(&chapter, authored).unwrap();
+        let resume = json!({"action":"configure","novel_id":"novel","data":{"style_guide":"Preserve established facts."}});
+        let error = execute(&resume, p, &json!({})).unwrap_err();
+        assert!(error.to_string().contains("chapter changed"));
+        assert_eq!(fs::read(&chapter).unwrap(), authored);
+        assert_eq!(fs::read(&journal_path).unwrap(), saved_journal);
+        assert_eq!(
+            fs::read(state_path(&project).unwrap()).unwrap(),
+            saved_state
+        );
+        assert!(!p.join("novel/novel").exists());
+
+        let mut legacy = journal;
+        assert_eq!(
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("chapter_before_sha256"),
+            Some(Value::Null)
+        );
+        write_json(&journal_path, &legacy).unwrap();
+        assert!(
+            execute(&resume, p, &json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("chapter changed")
+        );
+        assert_eq!(fs::read(&chapter).unwrap(), authored);
+        assert_eq!(read_json(&journal_path).unwrap(), legacy);
+
+        fs::write(&chapter, original).unwrap();
+        execute(&resume, p, &json!({})).unwrap();
         let (_, state) = load_project(p, &json!({"novel_id":"novel"})).unwrap();
         assert_eq!(state["completed_chapters"], 1);
         assert!(!commit_pending(&project).unwrap());
@@ -3081,5 +4728,139 @@ mod tests {
             audit(p, &project, &state).unwrap()["completion_ready"],
             true
         );
+    }
+}
+
+#[cfg(test)]
+mod chapter_heading_identity_tests {
+    use super::normalize_heading;
+
+    #[test]
+    fn other_chapter_headings_remain_in_the_manuscript() {
+        for first in [
+            "第十二章",
+            "### 第十二章：潮汐 ###",
+            "第一二回 潮汐",
+            "第12章：潮汐",
+        ] {
+            let body = format!("{first}\n\n这是一段嵌入正文的旧章文字。");
+            assert_eq!(normalize_heading(&body, "潮汐", 7), body, "{first}");
+        }
+    }
+
+    #[test]
+    fn recognized_same_chapter_spellings_still_normalize() {
+        for (n, title) in [
+            (7, "第〇七章：潮汐"),
+            (12, "第十二章：潮汐"),
+            (12, "第一十二章：潮汐"),
+            (24, "第二十四章：潮汐"),
+            (120, "第一百二十章：潮汐"),
+            (205, "第两百零五回：潮汐"),
+            (2004, "第两千〇四节：潮汐"),
+            (1010, "第一千零一十章：潮汐"),
+            (9999, "第九千九百九十九章：潮汐"),
+            (12345, "第一二三四五章：潮汐"),
+            (7, "第7章：潮汐"),
+            (7, "Chapter 7: 潮汐"),
+        ] {
+            assert_eq!(
+                normalize_heading(&format!("{title}\n\n正文"), "潮汐", n),
+                "正文",
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_malformed_numerals_are_not_removed() {
+        for first in [
+            "第一百二章",
+            "第十十章",
+            "第两章",
+            "第二千二章",
+            "第一一百章",
+            "第一二三四五六七八九一二三四五六七八九一二三章",
+        ] {
+            let body = format!("{first}\n正文");
+            for n in [2, 20, 102, 120, 2002, 2200, u64::MAX] {
+                assert_eq!(normalize_heading(&body, "潮汐", n), body, "{first} / {n}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod chinese_written_chapter_number_tests {
+    use super::heading_chinese_number_matches as matches;
+
+    #[test]
+    fn positional_numerals_are_compared_without_rounding_or_overflow() {
+        for (s, n) in [
+            ("七", 7),
+            ("〇七", 7),
+            ("一二", 12),
+            ("零", 0),
+            ("一二三四五", 12345),
+            ("一八四四六七四四〇七三七〇九五五一六一五", u64::MAX),
+        ] {
+            assert!(matches(s, n), "{s}");
+            assert!(!matches(s, n.wrapping_add(1)), "{s}");
+        }
+        assert!(!matches("一八四四六七四四〇七三七〇九五五一六一六", 0));
+    }
+
+    #[test]
+    fn written_numerals_match_only_the_expected_chapter() {
+        for (raw, expected) in [
+            ("十", 10),
+            ("一十二", 12),
+            ("十二", 12),
+            ("二十四", 24),
+            ("一百二十", 120),
+            ("两百零五", 205),
+            ("一千零一十", 1010),
+            ("两千〇四", 2004),
+            ("两千两百零八", 2208),
+            ("九千九百九十九", 9999),
+        ] {
+            assert_eq!(
+                (0..=9999).filter(|&n| matches(raw, n)).collect::<Vec<_>>(),
+                vec![expected],
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_forms_are_not_treated_as_another_chapter_number() {
+        for raw in [
+            "",
+            "两",
+            "一百二",
+            "十十",
+            "二千二",
+            "一一百",
+            "万",
+            "一百零零一",
+        ] {
+            for n in [
+                0,
+                2,
+                10,
+                20,
+                100,
+                101,
+                102,
+                110,
+                120,
+                2000,
+                2002,
+                2200,
+                u64::MAX,
+            ] {
+                assert!(!matches(raw, n), "{raw} / {n}");
+            }
+        }
     }
 }

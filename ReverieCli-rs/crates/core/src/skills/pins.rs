@@ -13,6 +13,14 @@ pub(crate) enum SkillPinBinding {
         component: String,
         path: String,
     },
+    /// Only the host may derive this per-run identity from a verified task checkout.
+    #[serde(skip)]
+    Checkout {
+        path: PathBuf,
+        hash: String,
+        archive_hash: Option<String>,
+        allow_implicit: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,10 +86,62 @@ impl SkillPins {
         json!(self)
     }
 
+    pub fn has_workspace_pin(&self) -> bool {
+        self.bindings.values().any(|binding| {
+            matches!(binding, SkillPinBinding::Local { scope, .. } if scope == "Workspace")
+        })
+    }
+
+    /// Keep the original package identity and bytes across explicit catalog refreshes.
+    /// A missing or displaced source must not fall back to a same-name checkout entry.
+    pub fn bind_checkout(&mut self, source: &SkillCatalog, repo: &Path, tree: &Path) {
+        for name in &self.names {
+            let key = normalize(name);
+            if !matches!(self.bindings.get(&key), Some(SkillPinBinding::Local { scope, .. }) if scope == "Workspace")
+            {
+                continue;
+            }
+            let binding = self.bindings.remove(&key);
+            if let Some(original) = source.resolve(name)
+                && !original.row.shadowed
+                && binding.as_ref() == Some(&original.source_identity)
+                && let Ok(relative) = original.path.strip_prefix(repo)
+            {
+                self.bindings.insert(
+                    key,
+                    SkillPinBinding::Checkout {
+                        path: tree.join(relative),
+                        hash: original.hash.clone(),
+                        archive_hash: original.archive.as_ref().map(|(zip, _)| zip.hash.clone()),
+                        allow_implicit: original.row.allow_implicit_invocation,
+                    },
+                );
+            }
+        }
+    }
+
     fn resolved(&self, catalog: &SkillCatalog, name: &str) -> bool {
         catalog.resolve(name).is_some_and(|skill| {
-            !skill.row.shadowed
-                && self.bindings.get(&normalize(name)) == Some(&skill.source_identity)
+            if skill.row.shadowed {
+                return false;
+            }
+            let key = normalize(name);
+            match self.bindings.get(&key) {
+                Some(SkillPinBinding::Checkout {
+                    path,
+                    hash,
+                    archive_hash,
+                    allow_implicit,
+                }) => {
+                    skill.row.scope == "Workspace"
+                        && skill.row.key == key
+                        && skill.path == *path
+                        && skill.hash == *hash
+                        && skill.row.allow_implicit_invocation == *allow_implicit
+                        && skill.archive.as_ref().map(|(zip, _)| &zip.hash) == archive_hash.as_ref()
+                }
+                binding => binding == Some(&skill.source_identity),
+            }
         })
     }
 

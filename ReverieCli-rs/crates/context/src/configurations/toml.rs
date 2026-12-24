@@ -656,6 +656,7 @@ fn scalar(raw: &str) -> bool {
 }
 
 pub(super) fn parse(module: &str, text: &str) -> Result<Vec<Chunk>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     Reader {
         text,
         position: 0,

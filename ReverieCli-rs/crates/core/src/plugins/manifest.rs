@@ -119,7 +119,10 @@ impl Component {
             }
         }
         secrets(&self.configuration, &redactor);
-        let policy = redactor.value(&crate::models::without_secrets(&policy));
+        let mut policy = redactor.value(&crate::models::without_secrets(&policy));
+        if self.kind == "hook" {
+            policy["availability"] = super::components::hook_availability(self);
+        }
         json!({"kind":self.kind,"name":self.name,"path":self.path,"description":self.description,"policy":policy,"requires_platform":self.kind=="app"})
     }
 }

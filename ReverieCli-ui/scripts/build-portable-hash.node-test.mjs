@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { portableBuildId } from './build-portable-hash.mjs';
+
+test('portable cache identity follows shipped bytes and paths even with preserved timestamps', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'portable-identity-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const binary = path.join(root, 'reverie.exe');
+  const archive = path.join(root, 'resources', 'app.asar');
+  mkdirSync(path.dirname(archive));
+  writeFileSync(binary, 'kernel');
+  writeFileSync(archive, 'bundle');
+  const originalTime = new Date('2026-01-01T00:00:00Z');
+  utimesSync(binary, originalTime, originalTime);
+  const identify = (files = [archive, binary]) => portableBuildId(root, files, 'launcher', '3.0.0-dev');
+  const id = await identify();
+  assert.match(id, /^[a-f0-9]{16}$/);
+  assert.equal(await identify([binary, archive]), id);
+  utimesSync(archive, originalTime, originalTime);
+  assert.equal(await identify(), id);
+  writeFileSync(binary, 'change');
+  utimesSync(binary, originalTime, originalTime);
+  assert.notEqual(await identify(), id);
+  writeFileSync(binary, 'kernel');
+  assert.equal(await identify(), id);
+  const renamed = path.join(root, 'other.exe');
+  writeFileSync(renamed, 'kernel');
+  assert.notEqual(await identify([archive, renamed]), id);
+  assert.notEqual(await portableBuildId(root, [archive, binary], 'launcher', '3.0.0'), id);
+  assert.notEqual(await portableBuildId(root, [archive, binary], 'changed', '3.0.0-dev'), id);
+});

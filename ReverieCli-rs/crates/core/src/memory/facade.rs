@@ -49,7 +49,7 @@ impl MemoryOs {
     ) -> Result<MemoryEvent> {
         let event = self.store.append_event(event, cancelled)?;
         if consolidate {
-            self.store.consolidate_recent(500, cancelled).map_err(|error|
+            self.store.consolidate_events(std::slice::from_ref(&event), cancelled).map_err(|error|
                 format!("Memory event {} committed; consolidation is pending and may be retried: {error}", event.id))?;
         }
         Ok(event)
@@ -70,6 +70,15 @@ impl MemoryOs {
                     &nonempty(arguments, "source", "agent")?,
                     &nonempty(arguments, "provenance", "explicit_statement")?,
                 )?;
+                if matches!(
+                    item.provenance.trim(),
+                    "validated_feedback" | "user_confirmed_feedback"
+                ) {
+                    return Err(
+                        "Confirmed or validated feedback requires an applied learning proposal."
+                            .into(),
+                    );
+                }
                 item.scope = nonempty(arguments, "scope", "project")?;
                 item.tags = strings(arguments, "tags")?;
                 item.confidence = number(arguments, "confidence", 0.8)?;
@@ -80,13 +89,14 @@ impl MemoryOs {
                     item.metadata.insert("topic".into(), json!(topic));
                 }
                 item = self.store.prepare(item)?;
-                let event = self.event(
+                let mut event = self.event(
                     "memory_remembered",
                     json!({"content":item.content,
                     "memory_type":item.memory_type,"scope":item.scope,"topic":topic}),
                     &item.source,
                     session,
                 )?;
+                event.tags.clone_from(&item.tags);
                 item.source_event_ids.push(event.id.clone());
                 item.evidence.push(json!({"event_id":event.id,"event_type":event.event_type,"timestamp":event.timestamp}));
                 Ok(serde_json::to_value(self.store.remember_event(
@@ -154,11 +164,15 @@ impl MemoryOs {
                 Ok(json!({"memory":memory}))
             }
             "list" => {
-                let filter = filter(arguments, session)?;
+                let mut filter = filter(arguments, session)?;
                 let query = string(arguments, "query", "")?;
                 if query.is_empty() {
                     let mut memories = Vec::new();
+                    let limit = filter.limit.take();
                     for item in self.store.load_items(&filter, cancelled)? {
+                        if limit == Some(memories.len()) {
+                            break;
+                        }
                         if let Some(item) = self.store.model_item(item, cancelled)? {
                             memories.push(item);
                         }
@@ -172,7 +186,7 @@ impl MemoryOs {
             }
             "conflicts" => {
                 let mut conflicts = Vec::new();
-                for mut conflict in self.store.conflicts(cancelled)? {
+                for mut conflict in self.store.conflicts_for_session(session, cancelled)? {
                     let item = serde_json::from_value(conflict["memory"].clone())?;
                     if let Some(item) = self.store.model_item(item, cancelled)? {
                         conflict["memory"] = serde_json::to_value(item)?;
@@ -197,14 +211,16 @@ impl MemoryOs {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
         let query = required(arguments, "query")?;
-        let action = string(arguments, "action", "recall")?;
-        if !["recall", "answer"].contains(&action.as_str()) {
-            return Err("Unknown memory retrieval action.".into());
-        }
-        let (revision, hits, _) = self.store.recall_snapshot(
+        let mode = match string(arguments, "action", "recall")?.as_str() {
+            "recall" => retrieval::RetrievalMode::Recall,
+            "answer" => retrieval::RetrievalMode::Answer,
+            _ => return Err("Unknown memory retrieval action.".into()),
+        };
+        let (revision, hits, _) = self.store.ranked_snapshot(
             &query,
             &filter(arguments, session)?,
             limit(arguments, 8)?,
+            mode,
             cancelled,
         )?;
         self.store.touch_access(
@@ -222,7 +238,7 @@ impl MemoryOs {
             record["evidence_event_ids"] = json!(hit.item.source_event_ids);
             records.push(record);
         }
-        if action == "answer" {
+        if matches!(mode, retrieval::RetrievalMode::Answer) {
             let answer = if hits.is_empty() {
                 "No project memory supports an answer.".into()
             } else {

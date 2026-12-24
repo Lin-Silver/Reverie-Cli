@@ -85,12 +85,18 @@ type SkillPinEnvelope = Envelope<
 /** Decisions the approval prompt can return. `message` carries a free-form reply to the model. */
 export type ApprovalDecision = "once" | "session" | "project" | "global" | "deny" | "message";
 
-export interface SessionSearchResult extends Record<string, unknown> {
+interface SessionSearchIdentity extends Record<string, unknown> {
   session_id: string;
   session_name: string;
   message_index: number;
-  text: string;
+  /** Native provenance label for an already accepted row, not an authorization grant. */
+  owner_provenance?: "metadata" | "database_scope";
 }
+
+/** Rust emits both bounded snippet aliases; older producers may emit only one. */
+export type SessionSearchResult = SessionSearchIdentity & (
+  { text: string; preview?: string } | { text?: string; preview: string }
+);
 
 export interface WorkspaceMention extends Record<string, unknown> {
   path: string;
@@ -139,7 +145,8 @@ interface CoreRequestMap {
   aioReply: {payload:{assistantId:'aio';messageId:string;replyId:string;text:string};response:Envelope<'aio.state',{aio:AiOState}>};
   aioTaskState: {payload:{assistantId:'aio';taskId:string;state:string;revision:number;result?:Record<string,unknown>};response:Envelope<'aio.task-state',{revision:number}>};
   aioMemory: {payload:{assistantId:'aio';memoryId?:string;content?:string};response:Envelope<'aio.memory',{memories:Record<string,unknown>[]}>};
-  steerPrompt: { payload: { sessionId: string; projectRoot?: string; prompt: string; attachments?: ComposerAttachment[] }; response: Envelope<"run.control", { state: string; run_id: string; message_id?: string }> };
+  steerPrompt: { payload: { sessionId: string; projectRoot?: string; runId?: string; prompt: string; attachments?: ComposerAttachment[] }; response: Envelope<"run.control", { state: string; run_id: string; message_id: string }> };
+  discardPendingSteering: { payload: { projectRoot: string; sessionId: string; messageId: string; confirmed: true }; response: Envelope<"steering.discarded", { session_id: string; message_id: string; discarded: boolean }> };
   stopPrompt: { payload: { sessionId: string; projectRoot?: string; runId?: string; retainForResume?: boolean }; response: Envelope<"run.control", { state: string; run_id: string }> };
   pausePrompt: { payload: { sessionId: string; projectRoot?: string }; response: Envelope<"run.control", { state: string; run_id: string }> };
   continuePrompt: { payload: { sessionId: string; projectRoot?: string }; response: Envelope<"run.control", { state: string; run_id: string }> };
@@ -163,12 +170,12 @@ interface CoreRequestMap {
   ratsTaskEvents: { payload: { providerId?: string; serviceId: string; taskId: string; cursor?: number; limit?: number; deadlineMs?: number }; response: Envelope<"rats.task.events", { service_id: string; task_id: string; result: Record<string, unknown> }> };
   ratsTaskCancel: { payload: { providerId?: string; serviceId: string; taskId: string; deadlineMs?: number }; response: Envelope<"rats.task.cancelled", { service_id: string; task_id: string; result: Record<string, unknown> }> };
   ratsTaskLogs: { payload: { providerId?: string; serviceId: string; taskId: string; cursor?: number; limit?: number; deadlineMs?: number }; response: Envelope<"rats.task.logs", { service_id: string; task_id: string; result: Record<string, unknown> }> };
-  searchSessions: { payload: { query: string }; response: Envelope<"session.search", { query: string; results: SessionSearchResult[] }> };
+  searchSessions: { payload: { query: string; projectRoot?: string; limit?: number; offset?: number }; response: Envelope<"session.search", { query: string; results: SessionSearchResult[] }> };
   initialize: { payload: { projectRoot: string; deferPayloads?: boolean }; response: Envelope<"state", { state: DesktopState; deferred?: boolean }> };
   getState: { payload: EmptyPayload; response: Envelope<"state", { state: DesktopState }> };
   getSession: { payload: { sessionId: string; before?: number; limit?: number; select?: boolean }; response: Envelope<"session", { session: SessionState; sessions: SessionListState; skills?: SkillsState }> };
   getConversationConfig: { payload: { sessionId: string; configuration?: Record<string, unknown>; revision?: number }; response: Envelope<"conversation.config", { configuration: Record<string, unknown>; revision: number; error: string; models: ModelSourcesState; workspace: WorkspaceState; settings: SettingsState }> };
-  getFileChanges: { payload: { sessionId: string }; response: Envelope<"file.changes", { session_id: string; changes: FileChange[] }> };
+  getFileChanges: { payload: { sessionId: string; projectRoot?: string; assistantId?: "aio" }; response: Envelope<"file.changes", { session_id: string; changes: FileChange[]; partial?: boolean }> };
   getContextStatus: { payload: EmptyPayload; response: Envelope<"context.status", { context_engine: NonNullable<WorkspaceState["context_engine"]> }> };
   getLspStatus:{payload:EmptyPayload;response:LspStatus};
   setLspTrust:{payload:Pick<LspControlRequest,'serverId'|'identitySha256'|'authorizationRevision'>&{trusted:boolean};response:LspStatus};
@@ -184,11 +191,11 @@ interface CoreRequestMap {
   indexSemanticWorkspace:{payload:ContextOperationPayload&{force?:boolean};response:Envelope<'context.semantic-indexed',{result:Record<string,unknown>;context_engine:NonNullable<WorkspaceState['context_engine']>;semantic:SemanticResourcesState;operation_id:string}>};
   stopContextOperation:{payload:{operationId:string};response:Envelope<'context.control',{operation_id:string;state:string}>};
   getMemoryManagement:{payload:{projectRoot?:string;operationId?:string};response:Envelope<'memory.management',{operation_id:string;memory:{project_root:string;native_available:boolean;snapshot:Record<string,unknown>}}>};
-  previewLegacyMemoryImport:{payload:{projectRoot:string;operationId:string};response:Envelope<'memory.import-plan',{operation_id:string;memory:{project_root:string;native_available:boolean;plan:Record<string,unknown>}}>};
+  previewLegacyMemoryImport:{payload:{projectRoot:string;operationId:string};response:Envelope<'memory.import-plan',{operation_id:string;memory:{project_root:string;native_available:boolean;write_allowed?:boolean;plan:Record<string,unknown>}}>};
   correctMemory:{payload:{projectRoot:string;operationId:string;memoryId:string;expectedNativeRevision:number;content:string;tags?:string[];confirmed:true};response:Envelope<'memory.mutation',{operation_id:string;memory:{project_root:string;native_revision:number;changed:boolean;item:Record<string,unknown>|null}}>};
   deleteMemory:{payload:{projectRoot:string;operationId:string;memoryId:string;expectedNativeRevision:number;hard?:boolean;confirmed:true};response:Envelope<'memory.mutation',{operation_id:string;memory:{project_root:string;native_revision:number;deleted:boolean;hard:boolean}}>};
   importLegacyMemory:{payload:{projectRoot:string;operationId:string;sourceDigest:string;confirmed:true};response:Envelope<'memory.mutation',{operation_id:string;memory:{project_root:string;native_revision:number;receipt:Record<string,unknown>}}>};
-  queryContext:{payload:ContextOperationPayload&{query:string;strategy?:'auto'|'basic'|'hybrid';limit?:number;estimatedTokens?:number};response:Envelope<'context.results',{results:Array<{file_path:string;start_line:number;end_line:number;content:string;content_hash:string;revision:number;sources:string[]}>;context_engine:NonNullable<WorkspaceState['context_engine']>;retrieval:Record<string,unknown>;operation_id:string}>};
+  queryContext:{payload:ContextOperationPayload&{query:string;strategy?:'auto'|'basic'|'hybrid';limit?:number;estimatedTokens?:number};response:Envelope<'context.results',{results:Array<{file_path:string;start_line:number;end_line:number;content:string;content_hash:string;revision:number;sources:string[];symbol?:string|null}>;context_engine:NonNullable<WorkspaceState['context_engine']>;retrieval?:Record<string,unknown>;operation_id?:string}>};
   getContextUsage: { payload: { sessionId?: string }; response: Envelope<"context.usage", { usage: CoreContextUsage | null }> };
   revealProviderSecret: { payload: { kind: "provider" | "standard" | "custom"; field?: string; source?: string; index?: number; profileId?: string; providerId?: string }; response: Envelope<"provider.secret", { value: string }> };
   listApiKeyEnvironmentVariables: { payload: Record<string, never>; response: Envelope<"provider.environment", { names: string[] }> };
@@ -217,7 +224,7 @@ interface CoreRequestMap {
   resolveUserInput: { payload: { questionId: string; sessionId: string; projectRoot: string; runId?: string; answer?: string; selectedOptionId?: string; cancelled?: boolean }; response: Envelope<"user.resolved", { question_id: string }> };
   getModelSources: { payload: EmptyPayload; response: Envelope<"models", { models: ModelSourcesState }> };
   getTokenStatistics: { payload: { filters?: TokenFilters; projectRoot?: string }; response: Envelope<"token.statistics", { statistics: TokenStatisticsData }> };
-  exportTokenStatistics: { payload: { filters?: TokenFilters; projectRoot?: string }; response: Envelope<"token.csv", { filename: string; content: string }> };
+  exportTokenStatistics: { payload: { filters?: TokenFilters; projectRoot?: string }; response: Envelope<"token.csv", { filename: string; content: string; /** One-based data-row indices; header excluded. */ mcp_sampling_rows?: number[] }> };
   setTokenPrice: { payload: { modelKey: string; price: TokenPrice }; response: Envelope<"token.price", { model_key: string; price: TokenPrice }> };
   refreshModelSources: { payload: { source?: string }; response: Envelope<"models", { models: ModelSourcesState; catalog_error?: string }> };
   selectModel: { payload: { source: string; modelId: string; profileId?: string; reasoning?: string; compact?: boolean }; response: Envelope<"model.selected", ModelSelectionResult> };
@@ -270,7 +277,18 @@ interface CoreRequestMap {
   indexWorkspace: { payload: EmptyPayload; response: Envelope<"workspace.indexed", { result: Record<string, unknown>; workspace: WorkspaceState }> };
   getRecovery: { payload: { sessionId?: string }; response: Envelope<"recovery", { recovery: RecoveryState }> };
   rollbackCheckpoint: { payload: { checkpointId: string; expectedRevision: number; confirmed: true; operationId: string }; response: Envelope<"rollback.result", { result: { success: boolean; status: string; message: string; restored_files: unknown[]; restored_messages: unknown[]; errors: string[]; [key: string]: unknown }; recovery: RecoveryState; operation_id: string }> };
-  workspaceMentions: { payload: { query: string; limit: number }; response: Envelope<"workspace.mentions", { query: string; items: WorkspaceMention[]; elapsed_ms: number; context_engine: NonNullable<WorkspaceState["context_engine"]> }> };
+  workspaceMentions: {
+    payload: { query: string; limit: number };
+    response: Envelope<"workspace.mentions", {
+      items: WorkspaceMention[];
+      context_engine: NonNullable<WorkspaceState["context_engine"]>;
+      /** Current Rust returns the same candidates under this compatibility alias. */
+      mentions?: WorkspaceMention[];
+      /** Echo/timing may be present on older Python replies. Native does not return them. */
+      query?: string;
+      elapsed_ms?: number;
+    }>;
+  };
   deleteProjectData: { payload: { projectRoot: string; confirmed: true }; response: Envelope<"project.deleted", { project_root: string; project_data_dir: string; deleted_sessions: number; deleted: string[] }> };
   /** RIU P1 view dereference. The renderer receives only the model-safe, path-free
    *  reference: main.ts resolves the kernel's authoritative paths through the host

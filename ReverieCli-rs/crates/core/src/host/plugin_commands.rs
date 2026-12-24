@@ -69,16 +69,17 @@ pub(super) fn prepare(
     let Some(plan) =
         components::resolve_command(owners, slash, arguments, &scope(mode, config, desktop))?
     else {
+        // A source-bound command is not ordinary chat. A disabled, deleted or
+        // mode-filtered owner must not forward its arguments to a model.
+        if qualified_invocation(slash) {
+            return Err("This plugin command is unavailable in the current session.".into());
+        }
         return Ok(None);
     };
     if plan.requested_model.is_some()
         || plan.context != "inherit"
         || plan.agent.is_some()
-        || plan
-            .definition
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code.starts_with("requires_host_"))
+        || !plan.definition.host_command_available()
     {
         return Err("This plugin command requires model, fork, dynamic context or variables that are not connected to the shared Host yet.".into());
     }

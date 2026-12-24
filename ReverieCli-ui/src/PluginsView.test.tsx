@@ -12,13 +12,13 @@ afterEach(cleanup);
 const first:PluginCandidate={sha256:'a'.repeat(64),name:'Native fixture',version:'1.0',source:{kind:'directory',location:'fixture'},bytes:1234,signing_key:null,verification:'candidate_approval_required',approval_profile_sha256:'b'.repeat(64),approval_required:true,components:[{kind:'command',name:'fixture-command',path:'commands/one.md',description:'Registered fixture',policy:{permissions:['files.read']},requires_platform:false},{kind:'hook',name:'PreToolUse:0',path:'hooks/hooks.json',description:'PreToolUse',policy:{event:'PreToolUse',matcher:'Write',entries:[{type:'command',command:'node fixture-hook.mjs',permissions:['files.read'],env_keys:['TOKEN_NAME']}]},requires_platform:false}],license:'MIT',license_files:['LICENSE'],approval:{permissions:['files.read'],components:[{kind:'hook',event:'PreToolUse',command:'node fixture-hook.mjs'}]}};
 const second:PluginCandidate={...first,sha256:'c'.repeat(64),version:'2.0',approval_profile_sha256:'d'.repeat(64),approval:{permissions:['files.read','files.write'],components:first.approval}};
 const base:PluginRecord={id:'plugin-1',name:'Native fixture',family:'extension',version:'1.0',status:'trust_required',status_label:'trust_required',enabled:false,trusted:false,protocol_status:'compatible',protocol_label:'compatible',tool_count:0,command_count:1,skill_count:0,entry_path:'',install_dir:'fixture/package',active_sha256:first.sha256,approval_profile_sha256:first.approval_profile_sha256,hooks_enabled:false,auto_update:false,previous_sha256:'',source:first.source,candidates:[first,second]};
-function setup(options:{trusted?:boolean;held?:boolean;activeOnly?:boolean;cancelMessage?:string;deferStop?:boolean;failAction?:string;failMessage?:string;invalidCandidate?:boolean}={}) {
-  let state:PluginsState={revision:1,summary:{},records:[{...base,candidates:options.activeOnly?[]:base.candidates,trusted:Boolean(options.trusted),status:options.trusted?'disabled':'trust_required'}]};
+function setup(options:{trusted?:boolean;held?:boolean;activeOnly?:boolean;stagedOnly?:boolean;inspectActive?:PluginCandidate|null;cancelMessage?:string;deferStop?:boolean;failAction?:string;failMessage?:string;invalidCandidate?:boolean}={}) {
+  let state:PluginsState={revision:1,summary:{},records:[{...base,candidates:options.activeOnly?[]:options.stagedOnly?[second]:base.candidates,trusted:Boolean(options.trusted),status:options.trusted?'disabled':'trust_required'}]};
   let rejectPrepare:((error:Error)=>void)|undefined;
   if(options.invalidCandidate)state.records[0].candidates=[first,{...second,version:'',verification:'invalid_descriptor',source:{status:'unavailable',reason:'invalid_descriptor'},approval_profile_sha256:'',components:[],approval:{available:false,error:'Invalid retained version descriptor: malformed JSON.'}}];
   const request=vi.fn(async(action:string,payload:Record<string,unknown>)=>{
     if(action==='listPlugins'||action==='refreshPlugins')return {type:'plugins',plugins:structuredClone(state)};
-    if(action==='inspectPlugin')return {type:'plugin.inspect',plugin_id:'plugin-1',record:structuredClone(state.records[0]),active:structuredClone(state.records[0].active_sha256===second.sha256?second:first),revision:state.revision};
+    if(action==='inspectPlugin')return {type:'plugin.inspect',plugin_id:'plugin-1',record:structuredClone(state.records[0]),active:structuredClone(options.inspectActive===undefined?(state.records[0].active_sha256===second.sha256?second:first):options.inspectActive),revision:state.revision};
     if(action===options.failAction)throw new Error(options.failMessage||'Plugin operation failed.');
     if(action==='preparePlugin'&&options.held)return await new Promise((_resolve,reject)=>{rejectPrepare=reject;});
     if(action==='stopPluginOperation'){if(!options.deferStop)rejectPrepare?.(new Error(options.cancelMessage||'Extension preparation cancelled.'));return {type:'plugin.control',operation_id:payload.operation_id,cancelled:true};}
@@ -186,11 +186,68 @@ it('requires explicit removal confirmation and keeps the request revision bound'
 });
 it('keeps the inspected active version visible when no inactive candidate remains',async()=>{
   const {request,Harness}=setup({activeOnly:true});render(<Harness/>);
-  await screen.findByText(first.sha256);
-  expect(screen.getByRole('heading',{name:'当前版本'})).toBeTruthy();
+  // The inventory digest can be visible before inspectPlugin returns.
+  expect(await screen.findByRole('heading',{name:'当前版本'})).toBeTruthy();
+  expect(screen.getByText(first.sha256)).toBeTruthy();
   const details=document.querySelector('.plugin-detail .plugin-candidate-details')!;
   expect(details.textContent).toContain(first.approval_profile_sha256);expect(details.textContent).toContain('MIT');
   expect(details.textContent).toContain('fixture-command');expect(details.textContent).toContain('hooks/hooks.json');
   expect(screen.queryByRole('button',{name:'审阅并激活'})).toBeNull();
   expect(request.mock.calls.some(([action])=>!['listPlugins','inspectPlugin'].includes(action))).toBe(false);
+});
+
+it('keeps the inspected current version separate from a staged update without changing selection or sending IPC',async()=>{
+  const {request,Harness}=setup({trusted:true,stagedOnly:true});render(<Harness/>);
+  const current=await screen.findByText('当前版本 · 1.0',{selector:'summary'});
+  const details=current.closest('details')!;
+  const choice=screen.getByRole('combobox',{name:'查看版本候选'}) as HTMLSelectElement;
+  expect(choice.value).toBe(second.sha256);
+  expect(details.open).toBe(false);
+  fireEvent.click(current);
+  expect(details.open).toBe(true);
+  expect(within(details).getByText(first.sha256)).toBeTruthy();
+  expect(within(details).getByText('未提供签名')).toBeTruthy();
+  expect(within(details).queryByRole('button',{name:'审阅并激活'})).toBeNull();
+  expect(choice.value).toBe(second.sha256);
+  expect((screen.getByRole('button',{name:'审阅并激活'}) as HTMLButtonElement).disabled).toBe(false);
+  expect(request.mock.calls.map(([action])=>action)).toEqual(['listPlugins','inspectPlugin']);
+});
+
+it.each([null,{...first,sha256:'e'.repeat(64)}])('does not invent current details from a missing or mismatched active record',async inspectActive=>{
+  const {request,Harness}=setup({trusted:true,stagedOnly:true,inspectActive});render(<Harness/>);
+  const choice=await screen.findByRole('combobox',{name:'查看版本候选'}) as HTMLSelectElement;
+  await waitFor(()=>expect(request).toHaveBeenCalledWith('inspectPlugin',{pluginId:'plugin-1',projectRoot:'fixture/workspace'}));
+  await waitFor(()=>expect(screen.queryByText('正在读取插件详情')).toBeNull());
+  expect(choice.value).toBe(second.sha256);
+  expect(screen.queryByText(/当前版本 · /,{selector:'summary'})).toBeNull();
+  expect(screen.queryByText(first.sha256)).toBeNull();
+});
+it("does not display a different inspected SHA as current when the catalogue has no candidates",async()=>{
+  const {request,Harness}=setup({activeOnly:true,inspectActive:second});
+  const original=request.getMockImplementation()!;
+  request.mockImplementation(async(action,payload)=>{
+    // A passive inspection can observe a newer snapshot than the earlier list.
+    if(action==="inspectPlugin")return {type:"plugin.inspect",plugin_id:base.id,
+      record:{...base,active_sha256:second.sha256,candidates:[]},active:second,revision:2};
+    return original(action,payload);
+  });
+  const {container}=render(<Harness/>);
+  await screen.findByRole("heading",{name:base.name});
+  await waitFor(()=>expect(request).toHaveBeenCalledWith("inspectPlugin",{pluginId:base.id,projectRoot:"fixture/workspace"}));
+  await waitFor(()=>expect(screen.queryByText(/\u6b63\u5728\u68c0\u67e5/)).toBeNull());
+  expect(container.querySelector(".plugin-candidate-details")).toBeNull();
+  expect(screen.queryByText(second.sha256)).toBeNull();
+  const summary=screen.getByRole("group",{name:"上次确认的清单摘要"});
+  expect(within(summary).getByText(first.sha256)).toBeTruthy();
+  expect(screen.getByText(base.install_dir)).toBeTruthy();
+  expect(request.mock.calls.map(([action])=>action)).toEqual(["listPlugins","inspectPlugin"]);
+});
+it("keeps the exact inspected active manifest's explicit unavailability distinct from missing details",async()=>{
+  const reason="Synthetic exact active descriptor was unavailable";
+  const invalid:PluginCandidate={...first,verification:"invalid_descriptor",source:{status:"unavailable",reason:"invalid_descriptor"},components:[],approval:{available:false,error:reason}};
+  const {request,Harness}=setup({activeOnly:true,inspectActive:invalid});
+  render(<Harness/>);
+  expect((await screen.findByRole("alert")).textContent).toContain(reason);
+  expect(screen.getByText(first.sha256)).toBeTruthy();
+  expect(request.mock.calls.map(([action])=>action)).toEqual(["listPlugins","inspectPlugin"]);
 });

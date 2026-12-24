@@ -976,6 +976,12 @@ impl McpSnapshot {
         if !arguments.is_object() {
             return Err("MCP prompt arguments must be an object.".into());
         }
+        if arguments
+            .as_object()
+            .is_some_and(|arguments| arguments.values().any(|value| !value.is_string()))
+        {
+            return Err("MCP prompt argument values must be strings.".into());
+        }
         client
             .invoke(
                 generation,

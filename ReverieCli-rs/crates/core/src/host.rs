@@ -23,6 +23,7 @@ pub use extensions::PendingExtension;
 mod catalog;
 mod custom_catalog;
 mod model_catalog;
+mod provider_probe;
 pub use catalog::{tool_catalog, tool_catalog_for};
 pub use custom_catalog::PendingCustomOperation;
 pub use model_catalog::PendingModelRefresh;
@@ -52,11 +53,15 @@ mod output;
 mod pending;
 mod plugin_agents;
 mod plugin_commands;
+mod plugin_tool;
+pub use plugin_tool::PendingPluginCall;
 mod questions;
+mod rats;
 pub(crate) mod recovery;
 mod recovery_control;
 mod recovery_write;
 mod retrieval;
+mod steering;
 mod subagent_queries;
 mod thinking_tool;
 mod view_execution;
@@ -79,6 +84,7 @@ fn lock<T>(value: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
 struct Waiter {
     sender: oneshot::Sender<Value>,
     options: Option<Vec<(String, String)>>,
+    once_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +111,24 @@ pub struct RunControl {
 }
 
 impl RunControl {
+    fn for_run(run: &Run) -> Arc<Self> {
+        Arc::new(Self {
+            cancel: CancellationToken::new(),
+            commit_gate: Default::default(),
+            output: Default::default(),
+            pause_phase: Mutex::new(PausePhase::Running),
+            pause_changed: Default::default(),
+            session_id: run.session.clone(),
+            project_root: run.root.clone(),
+            assistant: run.assistant,
+            approval_ready: Default::default(),
+            approvals: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
+            shutdown_question: Default::default(),
+            pause_for_resume: Default::default(),
+        })
+    }
+
     fn request_cancel(&self) -> Result<()> {
         self.request_cancel_with_resume(false)
     }
@@ -197,6 +221,9 @@ impl RunControl {
 }
 
 struct Run {
+    acceptance_review: bool,
+    steering: Option<Arc<steering::Inbox>>,
+    steering_message_ids: std::collections::HashSet<String>,
     child: Option<crate::subagents::ChildPolicy>,
     plugin_agent: Option<Arc<plugin_agents::CapturedAgent>>,
     plugin_agents: tokio::sync::OnceCell<Arc<plugin_agents::CapturedAgents>>,
@@ -234,6 +261,7 @@ struct Run {
     mcp_diagnostics: Vec<Value>,
     mcp_discovery_timeout_ms: u64,
     mcp: Mutex<Option<Arc<crate::mcp::McpSnapshot>>>,
+    rats_definitions: Mutex<Option<(u64, bool, Vec<Value>)>>,
     mcp_app_tools: Mutex<HashMap<String, crate::mcp::McpCallLease>>,
     mcp_content: Mutex<HashMap<String, Vec<Value>>>,
     context_outputs: Mutex<model_context::Outputs>,
@@ -297,6 +325,7 @@ pub struct KernelHost {
     execution_slots: crate::subagents::ExecutionSlots,
     pub(crate) kernel: Arc<Mutex<Kernel>>,
     active: Arc<Mutex<HashMap<String, Arc<RunControl>>>>,
+    steering: Arc<Mutex<HashMap<String, Arc<steering::Inbox>>>>,
     clients: Arc<Mutex<HashMap<String, Arc<ProviderClient>>>>,
     market_jobs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     plugin_jobs: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -312,15 +341,30 @@ pub struct KernelHost {
     aio_last_decision: Arc<Mutex<Option<Instant>>>,
     pub(crate) context_jobs: Arc<Mutex<HashMap<String, Arc<crate::context_jobs::ContextControl>>>>,
     pub(crate) context_cancel: CancellationToken,
+    rats: Arc<crate::rats::RatsRuntime>,
+    rats_shutdown: CancellationToken,
+}
+
+impl Kernel {
+    pub(crate) fn dispatch_rats_action(
+        &self,
+        action: &str,
+        payload: &Value,
+    ) -> Result<(&'static str, Value)> {
+        rats::handle_action(&self.rats, action, payload, &|| false)
+    }
 }
 
 impl KernelHost {
     pub fn new(kernel: Kernel) -> Self {
+        let rats = kernel.rats.clone();
         Self {
+            rats,
             kernel: Arc::new(Mutex::new(kernel)),
             child_managers: Arc::new(Mutex::new(HashMap::new())),
             execution_slots: crate::subagents::ExecutionSlots::new(),
             active: Arc::new(Mutex::new(HashMap::new())),
+            steering: Arc::new(Mutex::new(HashMap::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
             market_jobs: Arc::new(Mutex::new(HashMap::new())),
             plugin_jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -336,6 +380,7 @@ impl KernelHost {
             aio_last_decision: Arc::new(Mutex::new(None)),
             context_jobs: Arc::new(Mutex::new(HashMap::new())),
             context_cancel: CancellationToken::new(),
+            rats_shutdown: CancellationToken::new(),
         }
     }
 
@@ -348,6 +393,9 @@ impl KernelHost {
     }
 
     fn stop_all(&self, shutdown: bool) {
+        if shutdown {
+            self.rats_shutdown.cancel();
+        }
         self.browsers.close();
         self.context_cancel.cancel();
         self.mcp.cancel_all();
@@ -378,6 +426,23 @@ impl KernelHost {
     }
 
     pub async fn dispatch(&self, request: Request, sink: EventSink) -> Reply {
+        if rats::is_action(&request.action) {
+            return match rats::dispatch_action(
+                self.rats.clone(),
+                request.action,
+                request.payload,
+                self.rats_shutdown.clone(),
+            )
+            .await
+            {
+                Ok((kind, fields)) => Reply::new(
+                    Some(request.id),
+                    kind,
+                    fields.as_object().cloned().unwrap_or_default(),
+                ),
+                Err(error) => Reply::error(request.id, error),
+            };
+        }
         if Self::is_deferred_connector_action(&request.action) {
             return Reply::error(
                 request.id,
@@ -433,6 +498,7 @@ impl KernelHost {
                 }
             }
             "stopMediaModelRefresh" => self.stop_media_refresh(&request.payload),
+            "probeProviders" => self.probe_providers(&request.payload).await,
             "refreshModelSources" => match self.begin_model_refresh(&request.payload) {
                 Ok(pending) => return pending.complete(id).await,
                 Err(e) => return Reply::error(id, e),
@@ -474,6 +540,19 @@ impl KernelHost {
                     .map(|mut kernel| kernel.dispatch(request))
                     .unwrap_or_else(|error| Reply::error(id, error));
             }
+            "previewProjectDataDeletion" => (|| -> Result<_> {
+                let (kind, mut preview) =
+                    lock(&self.kernel)?.preview_project_data_deletion(&request.payload)?;
+                let target = preview["project_root"]
+                    .as_str()
+                    .ok_or("Missing reviewed project path.")?;
+                let active_runs = lock(&self.active)?
+                    .values()
+                    .filter(|run| run.project_root == std::path::Path::new(target))
+                    .count();
+                preview["active_runs"] = json!(active_runs);
+                Ok((kind, preview))
+            })(),
             "getSemanticResources" => self.semantic_inventory(),
             "getSubagents" | "getSubagentRunLog" => {
                 self.subagent_query(&request.action, &request.payload)
@@ -495,6 +574,10 @@ impl KernelHost {
                 Ok(pending) => return Box::pin(self.complete_prompt(id, pending, sink)).await,
                 Err(error) => return Reply::error(id, error),
             },
+            "callPluginTool" => match self.begin_plugin_call(&request.payload) {
+                Ok(pending) => return Box::pin(self.complete_plugin_call(id, pending, sink)).await,
+                Err(error) => return Reply::error(id, error),
+            },
             "callViewTool" => match self.begin_view_call(&request.payload) {
                 Ok(pending) => return Box::pin(self.complete_view_call(id, pending, sink)).await,
                 Err(error) => return Reply::error(id, error),
@@ -508,6 +591,7 @@ impl KernelHost {
                 Err(error) => return Reply::error(id, error),
             },
             "stopPrompt" => self.stop(&request.payload),
+            "steerPrompt" => self.steer(&request.payload),
             "pausePrompt" => self.control_prompt(&request.payload, true, &sink),
             "continuePrompt" => self.control_prompt(&request.payload, false, &sink),
             "resolveApproval" => self.resolve(&request.payload, false),
@@ -553,6 +637,9 @@ impl KernelHost {
                 Err(error) => return Reply::error(request.id, error),
             },
             action if Self::is_aio_action(action) => self.aio_action(action, &request.payload),
+            "exportSession" => {
+                lock(&self.kernel).and_then(|kernel| kernel.handle_session_export(&request.payload))
+            }
             _ => match lock(&self.kernel) {
                 Ok(mut kernel) => {
                     let action = request.action.clone();
@@ -570,7 +657,15 @@ impl KernelHost {
                             .map(|monitor| monitor.status());
                         if let Some(watcher) = watcher {
                             if let Some(target) = reply.fields.get_mut("context_engine") {
-                                target["watcher"] = watcher.clone();
+                                if action == "getContextStatus" {
+                                    // sync_current_monitor can start a new observer. Refresh the
+                                    // entire sample rather than grafting newer progress onto it.
+                                    if target.get("watcher") != Some(&watcher) {
+                                        *target = kernel.context_status();
+                                    }
+                                } else {
+                                    target["watcher"] = watcher.clone();
+                                }
                             }
                             if let Some(target) = reply
                                 .fields
@@ -824,6 +919,15 @@ impl KernelHost {
             };
             let mut waiting = lock(waiting)?;
             if let Some(waiter) = waiting.get(id) {
+                if !question
+                    && waiter.once_only
+                    && matches!(
+                        payload["decision"].as_str(),
+                        Some("session" | "project" | "global")
+                    )
+                {
+                    return Err("This approval cannot be saved; allow once or deny.".into());
+                }
                 let mut decision = payload.clone();
                 if question
                     && payload["cancelled"] != true
@@ -1112,6 +1216,9 @@ impl KernelHost {
         component: bool,
         child: Option<&crate::subagents::ChildRequest>,
     ) -> Result<Run> {
+        if payload.get(crate::session::NATIVE_STARTED_ROOT).is_some() {
+            return Err("Caller metadata cannot establish a native started root.".into());
+        }
         let prompt = if component {
             String::new()
         } else if let Some(saved) = resumed {
@@ -1133,9 +1240,19 @@ impl KernelHost {
             prompt.to_owned()
         };
         let mut kernel = lock(&self.kernel)?;
-        kernel.configure_assistant(payload)?;
-        if let Some(root) = payload["projectRoot"].as_str() {
-            kernel.configure_project(root)?;
+        let plugin_tool = component && payload["source"] == "runtime-plugin";
+        if plugin_tool {
+            if kernel.assistant_mode
+                || payload["projectRoot"] != json!(kernel.project_root)
+                || kernel.session_store()?.selected()?.as_deref() != payload["sessionId"].as_str()
+            {
+                return Err("Runtime plugin owner changed before preparation.".into());
+            }
+        } else {
+            kernel.configure_assistant(payload)?;
+            if let Some(root) = payload["projectRoot"].as_str() {
+                kernel.configure_project(root)?;
+            }
         }
         if payload["freshSession"] == true && (resumed.is_some() || kernel.assistant_mode) {
             return Err("Fresh sessions cannot resume saved requests or AiO conversations.".into());
@@ -1209,14 +1326,19 @@ impl KernelHost {
         }
         let mode = modes::normalize(config["mode"].as_str().unwrap_or("reverie"))?;
         config["mode"] = json!(mode);
-        let model = models::active_for_execution(&config)?.ok_or_else(|| {
-            match config["active_model_source"].as_str() {
-                Some("modelscope") => crate::modelscope::unavailable(&config["modelscope"]),
-                Some("nvidia") => crate::nvidia::unavailable(&config["nvidia"]),
-                Some("opencode") => crate::opencode::unavailable(&config["opencode"]),
-                _ => "Select a configured model before running a prompt.",
-            }
-        })?;
+        let model = if plugin_tool {
+            // This operation only dispatches an approved RC command, never a model request.
+            Value::Null
+        } else {
+            models::active_for_execution(&config)?.ok_or_else(|| {
+                match config["active_model_source"].as_str() {
+                    Some("modelscope") => crate::modelscope::unavailable(&config["modelscope"]),
+                    Some("nvidia") => crate::nvidia::unavailable(&config["nvidia"]),
+                    Some("opencode") => crate::opencode::unavailable(&config["opencode"]),
+                    _ => "Select a configured model before running a prompt.",
+                }
+            })?
+        };
         let root = kernel.project_root.clone();
         config["request_context"] = crate::request_identity::context(
             Some(&session),
@@ -1227,18 +1349,57 @@ impl KernelHost {
             Some(root) => crate::config::canonical_project(std::path::Path::new(root))?,
             None => root.clone(),
         };
+        let mut verified_review = None;
         if let Some(task) = &aio_task {
             let bound = crate::config::canonical_project(std::path::Path::new(
                 task["workspace"]
                     .as_str()
                     .ok_or("AiO task workspace is missing.")?,
             ))?;
-            if root != bound || execution_root != bound {
+            if root == bound && !component && id.ends_with("-review") {
+                let app = kernel.app_root.clone();
+                let verify = if resumed.is_some() {
+                    aio::verify_resumed_acceptance
+                } else {
+                    aio::verify_fresh_acceptance
+                };
+                verified_review = verify(
+                    aio::AcceptanceScope {
+                        store: kernel.session_store()?,
+                        app_root: &app,
+                        session: &session,
+                        run_id: &id,
+                        project: &bound,
+                        execution: &execution_root,
+                        task,
+                    },
+                    payload,
+                )?;
+                if verified_review.is_none() {
+                    return Err("AiO acceptance review does not match its started worker.".into());
+                }
+                if !config["security"].is_object() {
+                    config["security"] = json!({});
+                }
+                config["security"]["permission_level"] = json!("read_only");
+                config["security"]["permission_mode"] = json!("normal");
+            }
+            if root != bound
+                || (execution_root != bound
+                    && verified_review.is_none()
+                    && !aio::is_bound_task_checkout(
+                        kernel.session_store()?,
+                        &session,
+                        &id,
+                        &bound,
+                        &execution_root,
+                    )?)
+            {
                 return Err("AiO task execution root does not match its saved workspace.".into());
             }
         }
         let mode_guidance = modes::guidance(mode, &execution_root, &config)?;
-        let skill_pins = kernel.skill_pins(Some(&session))?;
+        let mut skill_pins = kernel.skill_pins(Some(&session))?;
         let skills = kernel.skill_catalog_at(
             &execution_root,
             config["mode"].as_str().unwrap_or("reverie"),
@@ -1306,7 +1467,9 @@ impl KernelHost {
             None
         };
         let history_count = messages.len();
-        let no_index = child.is_some() || payload["noIndex"].as_bool().unwrap_or(false);
+        let no_index = child.is_some()
+            || verified_review.is_some()
+            || payload["noIndex"].as_bool().unwrap_or(false);
         let context_key = kernel.context_key_for(&execution_root)?;
         let context = if !no_index && config["auto_index"].as_bool().unwrap_or(true) {
             Some(kernel.shared_context_for(&execution_root)?)
@@ -1346,9 +1509,17 @@ impl KernelHost {
         saved_request["freshSession"] = json!(false);
         saved_request["sessionId"] = json!(session);
         if let Some(task) = &aio_task {
-            saved_request["actor"] = task["actor"].clone();
-            saved_request["executor_role"] = task["actor"].clone();
-            saved_request["runType"] = task["runType"].clone();
+            // The resumed verifier must retain the exact earlier wrapper request.
+            // Its read-only authority is derived above rather than copied from the caller.
+            if resumed.is_none() || verified_review.is_none() {
+                saved_request["actor"] = task["actor"].clone();
+                saved_request["executor_role"] = task["actor"].clone();
+            }
+            saved_request["runType"] = if verified_review.is_some() {
+                json!("review")
+            } else {
+                task["runType"].clone()
+            };
             saved_request["acceptance"] = task["acceptance"].clone();
         }
         if let Some(child) = child {
@@ -1358,8 +1529,13 @@ impl KernelHost {
             saved_request["attachments"] = cards.clone();
         }
         let desktop_allowed = child.is_none()
+            && verified_review.is_none()
             && computer::session_allowed(assistant, &session, &page.metadata, mode, &root);
-        let plugins = skills.plugin_leases();
+        let plugins = if verified_review.is_some() {
+            Vec::new()
+        } else {
+            skills.plugin_leases()
+        };
         let mut plugin_command = if let Some(saved) = resumed {
             plugin_commands::restore(
                 &store,
@@ -1375,7 +1551,7 @@ impl KernelHost {
         };
         let (mut mcp_configuration, mcp_discovery_timeout_ms) =
             extensions::mcp_configuration(&kernel.app_root, &config, &plugins)?;
-        if child.is_some() {
+        if child.is_some() || verified_review.is_some() {
             mcp_configuration.servers.clear();
         }
         let recovery = recovery::RecoveryRun::prepare_host(
@@ -1386,7 +1562,30 @@ impl KernelHost {
             &execution_root,
             &saved_request,
         )?;
+        if let Some(identity) = &verified_review {
+            recovery.check_root_identity(identity)?;
+        }
         saved_request = recovery.request_with_checkpoint(&saved_request)?;
+        // prepare_host has verified this deferred queue's original execution directory.
+        // A retained task can have a new run ID on resume, but must still link to this repo.
+        if root != execution_root
+            && skill_pins.has_workspace_pin()
+            && saved_request.get(recovery::DEFERRED_KEY).is_some()
+            && let Some(repo) = root.ancestors().find(|path| path.join(".git").exists())
+            && let Some(tree) = execution_root
+                .ancestors()
+                .find(|path| path.join(".git").exists())
+            && root.strip_prefix(repo)? == execution_root.strip_prefix(tree)?
+            && let Some(task) = tree
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("task-"))
+            && (task == id || resumed.is_some())
+            && aio::is_linked_task_checkout(repo, tree, task)
+        {
+            let source = crate::skills::SkillCatalog::discover(&root, &kernel.app_root, mode)?;
+            skill_pins.bind_checkout(&source, &repo.canonicalize()?, &tree.canonicalize()?);
+        }
         if component {
             store.begin_tool_run(
                 &session,
@@ -1475,6 +1674,9 @@ impl KernelHost {
             messages.push(user);
         }
         Ok(Run {
+            steering: None,
+            steering_message_ids: Default::default(),
+            acceptance_review: verified_review.is_some(),
             child: child.map(|request| request.policy.clone()),
             plugin_agent: None,
             plugin_agents: Default::default(),
@@ -1520,6 +1722,7 @@ impl KernelHost {
             mcp_diagnostics: mcp_configuration.diagnostics,
             mcp_discovery_timeout_ms,
             mcp: Mutex::new(None),
+            rats_definitions: Mutex::new(None),
             mcp_app_tools: Mutex::new(HashMap::new()),
             mcp_content: Mutex::new(HashMap::new()),
             context_outputs: Mutex::new(model_context::Outputs::default()),
@@ -1597,22 +1800,17 @@ impl KernelHost {
                 request["message"] = bound;
             }
         }
-        let run = self.prepare(&request, id, resumed.as_ref())?;
-        let control = Arc::new(RunControl {
-            cancel: CancellationToken::new(),
-            commit_gate: Default::default(),
-            output: Default::default(),
-            pause_phase: Mutex::new(PausePhase::Running),
-            pause_changed: Default::default(),
-            session_id: run.session.clone(),
-            project_root: run.root.clone(),
-            assistant: run.assistant,
-            approval_ready: Default::default(),
-            approvals: Mutex::new(HashMap::new()),
-            questions: Mutex::new(HashMap::new()),
-            shutdown_question: Default::default(),
-            pause_for_resume: Default::default(),
-        });
+        let mut run = self.prepare(&request, id, resumed.as_ref())?;
+        let control = RunControl::for_run(&run);
+        if !run.assistant
+            && !run.acceptance_review
+            && run.plugin_command.is_none()
+            && run.config["mode"].as_str().unwrap_or("reverie") == "reverie"
+        {
+            let inbox = Arc::new(steering::Inbox::new(&run, control.clone()));
+            lock(&self.steering)?.insert(run.id.clone(), inbox.clone());
+            run.steering = Some(inbox);
+        }
         active.insert(run.id.clone(), control.clone());
         Ok(PendingRun { run, control })
     }
@@ -1656,6 +1854,10 @@ impl KernelHost {
             Ok(()) => Box::pin(self.execute(&mut run, &control, &sink)).await,
             Err(error) => Err(error),
         };
+        if let Some(inbox) = &run.steering {
+            inbox.close()?;
+            lock(&self.steering)?.remove(&run.id);
+        }
         if let Some(manager) = run.subagents.get() {
             if (control.cancel.is_cancelled() || execution.is_err())
                 && let Err(error) = manager.cancel_all()
@@ -1709,14 +1911,41 @@ impl KernelHost {
             ui_events: run.activities.clone(),
             activity_events: run.activities.clone(),
         })?;
-        let finalized = lock(&run.store)
-            .and_then(|mut store| store.finish_run(&run.session, &run.id, state, &result));
+        let finalized = if control.cancel.is_cancelled() {
+            // Do not occupy the async worker needed to shut down socket I/O
+            // while durable run finalization is waiting on SQLite or disk.
+            let store = run.store.clone();
+            let session = run.session.clone();
+            let run_id = run.id.clone();
+            let saved_result = result.clone();
+            match tokio::task::spawn_blocking(move || {
+                lock(&store)
+                    .and_then(|mut store| store.finish_run(&session, &run_id, state, &saved_result))
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            lock(&run.store)
+                .and_then(|mut store| store.finish_run(&run.session, &run.id, state, &result))
+        };
         lock(&self.active)?.remove(&run.id);
         finalized?;
         sink(
             json!({"type":"run.finished","state":state,"project_root":run.root,"session_id":run.session,"run_id":run.id}),
         );
-        let (sessions, revision) = {
+        let (sessions, revision) = if control.cancel.is_cancelled() {
+            let store = run.store.clone();
+            let session = run.session.clone();
+            let run_id = run.id.clone();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let store = lock(&store)?;
+                Ok((store.list()?, store.run_revision(&session, &run_id)?))
+            })
+            .await??
+        } else {
             let store = lock(&run.store)?;
             (store.list()?, store.run_revision(&run.session, &run.id)?)
         };
@@ -1899,7 +2128,23 @@ impl KernelHost {
                 self.flush_context_tools(run, control, sink).await?;
             }
             self.adjust_run_context(run, control, sink).await?;
+            if iteration > 0 && pending.is_empty()
+                && let Some(inbox) = &run.steering
+            {
+                for (id, message) in inbox.consume()? {
+                    run.steering_message_ids.insert(id);
+                    run.messages.push(message);
+                }
+            }
             let mut catalog = catalog::configured(run.config["mode"].as_str().unwrap_or("reverie"), &run.config);
+            let (rats_generation, rats_tools) = rats::tool_definitions(&self.rats)?;
+            let rats_catalog_available = run.config["mode"] != "writer" && run.child.is_none() && !run.acceptance_review
+                && run.model["tool_calling"] != false && self.rats.has_connected_services()?;
+            if rats_catalog_available {
+                catalog.push(rats::catalog_tool_definition());
+                catalog.extend(rats_tools.iter().map(rats_function_definition));
+            }
+            *lock(&run.rats_definitions)? = Some((rats_generation, rats_catalog_available, if rats_catalog_available { rats_tools } else { Vec::new() }));
             if run.thinking_guard.suppressed() {
                 catalog.retain(|tool| tool["function"]["name"] != thinking_tool::NAME);
             }
@@ -1935,6 +2180,18 @@ impl KernelHost {
             }
             *lock(&run.mcp)? = Some(snapshot);
             self.restrict_plugin_catalog(run, &control.cancel, &mut catalog)?;
+            if run.acceptance_review && run.model["tool_calling"] != false {
+                catalog = catalog::tool_catalog();
+                catalog.retain(|tool| {
+                    matches!(tool["function"]["name"].as_str(), Some("file_ops" | "userInput"))
+                });
+                for tool in &mut catalog {
+                    if tool["function"]["name"] == "file_ops" {
+                        tool["function"]["parameters"]["properties"]["operation"]["enum"] =
+                            json!(["read", "list", "exists", "info"]);
+                    }
+                }
+            }
             if run.child.is_some() {
                 catalog.retain(|tool| matches!(tool["function"]["name"].as_str(), Some("file_ops" | "str_replace_editor" | "create_file")));
             }
@@ -1943,7 +2200,8 @@ impl KernelHost {
                 if !awaiting || !matches!(event["type"].as_str(), Some("assistant.delta" | "reasoning.delta")) { emit(event); }
             };
             let desktop_messages = run.desktop_messages().await?;
-            let desktop_messages = lock(&run.context_outputs)?.project(&desktop_messages);
+            let mut desktop_messages = lock(&run.context_outputs)?.project(&desktop_messages);
+            crate::skills::project_skill_history(run.config["mode"].as_str().unwrap_or_default(), &mut desktop_messages)?;
             let transport = crate::provider::transport_name(run.model["provider"].as_str().unwrap_or("openai-chat"))?;
             let mcp_messages = mcp_content::project(&desktop_messages, &*lock(&run.mcp_content)?, transport);
             let model_messages = attachments::materialize_recorded_messages(
@@ -1954,8 +2212,16 @@ impl KernelHost {
                 &run.model,
                 Some(&*lock(&run.store)?),
             )?;
-            let model_messages = self.refresh_project_memory(run, control, model_messages, &catalog, &emit).await?;
-            let mut model_messages = if run.child.is_some() { model_messages } else { self.refresh_view_context(run, control, model_messages).await? };
+            let model_messages = if run.acceptance_review {
+                model_messages
+            } else {
+                self.refresh_project_memory(run, control, model_messages, &catalog, &emit).await?
+            };
+            let mut model_messages = if run.child.is_some() || run.acceptance_review {
+                model_messages
+            } else {
+                self.refresh_view_context(run, control, model_messages).await?
+            };
             if run.config["thinking_tool"] == true && let Some(instruction) = run.thinking_guard.instruction() {
                 model_messages.push(json!({"role":"system","content":instruction}));
             }
@@ -1992,6 +2258,14 @@ impl KernelHost {
             let mut turn = turn?;
             if control.cancel.is_cancelled() {
                 return Err("Run cancelled.".into());
+            }
+            if run.child.is_none() && !run.acceptance_review
+                && !turn.usage.is_null()
+                && lock(&run.store)?.record_chat_usage(
+                    &run.session, &run.id, iteration as i64, &run.model, &turn.usage
+                ).is_err()
+            {
+                emit(json!({"type":"token.statistics.warning","message":"Could not preserve provider usage for this request."}));
             }
             if awaiting && turn.tool_calls.is_empty() {
                 // The model has finished its independent work. Collect the actual tool
@@ -2049,6 +2323,11 @@ impl KernelHost {
             }
             if turn.tool_calls.is_empty() {
                 if writer_retry.is_some() { continue; }
+                if let Some(inbox) = &run.steering
+                    && inbox.finish_round(iteration < 63)?
+                {
+                    continue;
+                }
                 return Ok(turn.content);
             }
             let review = self
@@ -2136,8 +2415,17 @@ impl KernelHost {
         if !args.is_object() {
             return Err("Tool arguments must be an object.".into());
         }
+        if run.acceptance_review && !aio::acceptance_tool_allowed(&call.name, args) {
+            return Err(
+                "AiO acceptance review permits only workspace inspection and user questions."
+                    .into(),
+            );
+        }
         child_runtime::authorize(run, call, args)?;
         self.verify_plugin_call(run, call, args, &|| control.cancel.is_cancelled())?;
+        if call.name.starts_with("rats_") {
+            return self.execute_rats_tool(run, control, call, args).await;
+        }
         if thinking_tool::is_tool(&call.name) {
             thinking_tool::admit(run, args)?;
             return Ok(thinking_tool::execute(args));
@@ -2255,10 +2543,14 @@ impl KernelHost {
                 if cancel.is_cancelled() {
                     return Err("Run cancelled before mode tool execution.".into());
                 }
-                modes::execute(&name, &arguments, &root, &style)
+                modes::execute_outcome(&name, &arguments, &root, &style)
             })
-            .await??
-            .ok_or("Mode tool did not return a result.")?;
+            .await?;
+            let result = match result? {
+                Some(modes::ModeToolOutcome::Success(value)) => value,
+                Some(modes::ModeToolOutcome::TypedFailure(result)) => return Ok(result),
+                None => return Err("Mode tool did not return a result.".into()),
+            };
             if mode_name == "writer"
                 && let Some(binding) = modes::writer_binding(&run.execution_root, &result["data"])?
             {
@@ -2335,7 +2627,6 @@ impl KernelHost {
                 let arguments = args.clone();
                 let cancel = control.cancel.clone();
                 let projector = memory_projection::projector(run)?;
-                let store = run.store.clone();
                 let details = tokio::task::spawn_blocking(move || -> Result<Value> {
                     let memory = crate::memory::MemoryOs::open_with_cancel(&data, &root, &|| {
                         cancel.is_cancelled()
@@ -2349,19 +2640,7 @@ impl KernelHost {
                         &session,
                         &cancel,
                     )?;
-                    if details["memories"].as_array().is_some_and(Vec::is_empty) {
-                        let index = crate::memory::MemoryIndexer::new(&data, &root)?;
-                        let snapshots = history::snapshots(&*lock(&store)?, &index)?;
-                        retrieval::merge_session_memory(
-                            &mut details,
-                            &arguments,
-                            &memory,
-                            &index,
-                            &snapshots,
-                            &session,
-                            &cancel,
-                        )?;
-                    }
+                    // No transcript snapshot or derived history is requested here.
                     Ok(details)
                 })
                 .await??;
@@ -2514,4 +2793,87 @@ fn writer_control_reply(messages: &[Value], content: &str) -> bool {
     successful
         && (content.chars().filter(|c| !c.is_whitespace()).count() < 500
             || serde_json::from_str::<Value>(content).is_ok())
+}
+
+fn rats_function_definition(tool: &Value) -> Value {
+    json!({"type":"function","function":{"name":tool["name"],"description":tool["description"],"parameters":tool["parameters"]}})
+}
+
+impl KernelHost {
+    async fn execute_rats_tool(
+        &self,
+        run: &Run,
+        control: &RunControl,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<ToolResult> {
+        let captured = lock(&run.rats_definitions)?
+            .clone()
+            .ok_or("RATS tools were not offered in this task.")?;
+        if !captured.1
+            || run.config["mode"] == "writer"
+            || run.child.is_some()
+            || run.acceptance_review
+        {
+            return Err("RATS tools are unavailable in this task.".into());
+        }
+        let (current_generation, current) = rats::tool_definitions(&self.rats)?;
+        if current_generation != captured.0 {
+            return Err("RATS tool catalog generation changed; request the current catalog before calling it.".into());
+        }
+        let definition = if call.name == "rats_catalog" {
+            if !self.rats.has_connected_services()? {
+                return Err("RATS service is no longer connected.".into());
+            }
+            None
+        } else {
+            let offered = captured
+                .2
+                .iter()
+                .find(|tool| tool["name"] == call.name)
+                .ok_or("RATS tool was not offered in this task.")?;
+            if !current.iter().any(|tool| tool == offered) {
+                return Err(
+                    "RATS tool definition changed; request the current catalog before calling it."
+                        .into(),
+                );
+            }
+            Some(offered.clone())
+        };
+        let runtime = self.rats.clone();
+        let cancel = control.cancel.clone();
+        let arguments = args.clone();
+        let name = call.name.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let (provider, service, native) = match &definition {
+                Some(tool) => (
+                    tool["provider_id"]
+                        .as_str()
+                        .ok_or("RATS provider identity missing.")?,
+                    tool["service_id"]
+                        .as_str()
+                        .ok_or("RATS service identity missing.")?,
+                    tool["native_tool_name"]
+                        .as_str()
+                        .ok_or("RATS tool identity missing.")?,
+                ),
+                None => ("", "", name.as_str()),
+            };
+            rats::call_tool(
+                &runtime,
+                provider,
+                service,
+                native,
+                &arguments,
+                crate::rats::CallOptions::default(),
+                &|| cancel.is_cancelled(),
+            )
+        })
+        .await
+        .map_err(|_| "RATS tool worker failed.")??;
+        Ok(ToolResult::ok(
+            serde_json::to_string_pretty(&result)?,
+            result,
+        ))
+    }
 }

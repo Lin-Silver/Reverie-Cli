@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Copy, Play } from "lucide-react";
 import { useI18n } from "./i18n";
-import { commandLanguage, sameCommandOwner, showMarkdownTerminal, submitMarkdownCommand, type MarkdownCommandOwner } from "./markdown-command";
+import { commandLanguage, MarkdownCommandNotStartedError, sameCommandOwner, showMarkdownTerminal, submitMarkdownCommand, type MarkdownCommandOwner } from "./markdown-command";
 
-export function AnswerCodeBlock({ children, body, label, complete, owner, commands }: {
-  children: ReactNode; body: string; label: string; complete: boolean; owner?: MarkdownCommandOwner; commands: boolean;
+export function AnswerCodeBlock({ children, body, label, complete, streaming, owner, commands }: {
+  children: ReactNode; body: string; label: string; complete: boolean; streaming: boolean; owner?: MarkdownCommandOwner; commands: boolean;
 }) {
   const { t } = useI18n();
   const language = commandLanguage(label);
@@ -19,7 +19,7 @@ export function AnswerCodeBlock({ children, body, label, complete, owner, comman
   const currentOwner = useRef(owner);
   useLayoutEffect(() => { currentOwner.current = owner; }, [owner]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const unavailable = !complete ? t("代码块尚未完成") : !body.trim() ? t("代码块为空")
+  const unavailable = !complete ? t("代码块尚未完成") : streaming ? t("请等回复结束再运行") : !body.trim() ? t("代码块为空")
     : !owner?.projectRoot || !owner.sessionId ? t("此回复的项目或会话不可用") : "";
   const copy = async () => {
     const attempt = ++copyAttempt.current;
@@ -43,8 +43,11 @@ export function AnswerCodeBlock({ children, body, label, complete, owner, comman
       if (mounted.current && currentOwner.current && sameCommandOwner(captured, currentOwner.current)) { showMarkdownTerminal(captured, result.terminal); setSubmittedRequest(result.requestId); }
     } catch (failure) {
       if (mounted.current) {
-        setUncertain(true);
-        setError(`${t("命令提交未确认，请核对终端；不会自动重试。")} ${failure instanceof Error ? t(failure.message) : String(failure)}`);
+        if (failure instanceof MarkdownCommandNotStartedError) setError(failure.message);
+        else {
+          setUncertain(true);
+          setError(t("命令提交未确认，请核对终端；不会自动重试。") + " " + (failure instanceof Error ? t(failure.message) : String(failure)));
+        }
       }
     } finally { lock.current = false; if (mounted.current) setPending(""); }
   };

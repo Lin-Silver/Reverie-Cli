@@ -47,9 +47,10 @@ fn storage_collision_reuses_legacy_and_isolates_new_project_after_restart() -> R
     drop(old);
     let mut first = Kernel::with_app_root(a.clone(), app.clone())?;
     let mut second = Kernel::with_app_root(b.clone(), app.clone())?;
-    assert_eq!(first.project_data_dir, legacy);
+    let legacy_path = config::canonical_project(&legacy)?;
+    assert_eq!(first.project_data_dir, legacy_path);
     assert_ne!(
-        second.project_data_dir, legacy,
+        second.project_data_dir, legacy_path,
         "colliding projects must not share storage"
     );
     assert_eq!(second.session_store()?.list()?["items"], json!([]));
@@ -235,12 +236,13 @@ fn storage_collision_recognizes_sqlite_and_context_only_legacy_owners() -> Resul
         } else {
             base.join("conversations.sqlite3")
         })?;
+        let base_path = config::canonical_project(&base)?;
         let second = Kernel::with_app_root(b, app.clone())?;
         assert_ne!(
-            second.project_data_dir, base,
+            second.project_data_dir, base_path,
             "ownership must be inferred before using a collision"
         );
-        assert_eq!(Kernel::with_app_root(a, app)?.project_data_dir, base);
+        assert_eq!(Kernel::with_app_root(a, app)?.project_data_dir, base_path);
         assert_eq!(
             fs::read(if context_only {
                 base.join("context/rust-3.0.sqlite3")

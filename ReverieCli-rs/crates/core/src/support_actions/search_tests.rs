@@ -104,6 +104,57 @@ fn search_preserves_db_scoped_legacy_rows_but_rejects_conflicting_project_and_as
 }
 
 #[test]
+fn aio_search_filters_ordinary_owner_markers_before_pagination() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::open_assistant(directory.path()).unwrap();
+    for (name, updated, metadata) in [
+        ("project-id", "5", json!({"workspace_id":"outside"})),
+        (
+            "project-path",
+            "4",
+            json!({"workspace_path":directory.path()}),
+        ),
+        ("other", "3", json!({"assistant_id":"other"})),
+        (
+            "branch",
+            "2",
+            json!({"assistant_id":"aio","workspace_path":directory.path()}),
+        ),
+        ("legacy", "1", json!({})),
+    ] {
+        let page = store.create(Some(name), Map::new()).unwrap();
+        store
+            .append(
+                &page.id,
+                name,
+                &[json!({"role":"user","content":"needle 中文"})],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE conversations SET metadata=?,updated_at=? WHERE id=?",
+                params![metadata.to_string(), updated, page.id],
+            )
+            .unwrap();
+    }
+    drop(store);
+    let store = SessionStore::open_read_only_scope(directory.path(), json!({"assistant_id":"aio"}))
+        .unwrap()
+        .unwrap();
+    for query in ["needle", "中文"] {
+        let first = store.search_sessions(query, 1, 0).unwrap();
+        let second = store.search_sessions(query, 1, 1).unwrap();
+        assert_eq!(first[0]["session_name"], "branch");
+        assert_eq!(first[0]["owner_provenance"], "metadata");
+        assert_eq!(second[0]["session_name"], "legacy");
+        assert_eq!(second[0]["owner_provenance"], "database_scope");
+        assert!(store.search_sessions(query, 50, 2).unwrap().is_empty());
+    }
+    assert_eq!(store.db.total_changes(), 0);
+}
+
+#[test]
 fn search_short_literals_quotes_and_unicode_previews_keep_the_wire_contract() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SessionStore::open(directory.path(), directory.path()).unwrap();

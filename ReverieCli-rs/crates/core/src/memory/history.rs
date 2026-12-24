@@ -448,9 +448,30 @@ impl MemoryStore {
     }
 }
 
+/// Raw historical projection is deliberately not evaluated until original
+/// lineage, the current transcript revision and legacy sources can be verified.
+fn suspend_session_history(_read: impl FnOnce() -> Result<Value>) -> Value {
+    json!({"status":"unavailable","source":"session_history","fragments":[],"auto_memory":[]})
+}
+
 impl MemoryOs {
-    /// Codebase memory fallback only; ordinary memory tools retain their own contract.
+    /// The experimental session-history fallback is unavailable. This entry point
+    /// does not read transcript snapshots or the derived index. Ordinary memory is separate.
     pub fn query_session_history(
+        &self,
+        arguments: &Value,
+        session: &str,
+        index: &MemoryIndexer,
+        snapshots: &[HistorySnapshot],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Value> {
+        check(cancelled)?;
+        Ok(suspend_session_history(|| {
+            self.query_session_history_bound(arguments, session, index, snapshots, cancelled)
+        }))
+    }
+
+    fn query_session_history_bound(
         &self,
         arguments: &Value,
         session: &str,
@@ -669,6 +690,18 @@ impl MemoryIndexer {
         expected_revision: u64,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value> {
+        self.rebuild_checked(snapshots, expected_revision, cancelled, || Ok(()))
+    }
+
+    /// Verify live session authority immediately before publication. Keep any source
+    /// write guard returned by the caller through commit and first-generation rename.
+    pub fn rebuild_checked<G>(
+        &self,
+        snapshots: &[HistorySnapshot],
+        expected_revision: u64,
+        cancelled: &impl Fn() -> bool,
+        verify_sources: impl FnOnce() -> Result<G>,
+    ) -> Result<Value> {
         check(cancelled)?;
         self.validate(snapshots)?;
         self.check_paths()?;
@@ -805,6 +838,8 @@ impl MemoryIndexer {
                 params![key, value],
             )?;
         }
+        check(cancelled)?;
+        let _sources = verify_sources()?;
         check(cancelled)?;
         transaction.commit()?;
         drop(connection);
@@ -974,6 +1009,12 @@ impl MemoryIndexer {
         let mut auto = BTreeMap::<String, (f64, Value)>::new();
         for (_, record) in &ranked {
             if let Some((score, item)) = auto_item(record) {
+                if !excluded.is_empty() {
+                    let emitted = item["content"].as_str().unwrap_or_default().to_lowercase();
+                    if excluded.iter().any(|old| emitted.contains(old)) {
+                        continue;
+                    }
+                }
                 let key = item["id"].as_str().unwrap_or_default().to_owned();
                 if auto.get(&key).is_none_or(|(previous, _)| score > *previous) {
                     auto.insert(key, (score, item));
@@ -1021,5 +1062,26 @@ impl MemoryIndexer {
             json!({"status":if selected.is_empty()&&auto.is_empty(){"empty"}else{"ready"},"source":"session_history","trust":"untrusted_historical_data","workspace_id":self.workspace_id,"project_root":self.project_root,"revision":revision,"cache_status":if !cache_exists{"missing"}else if !stale.is_empty()||!missing.is_empty()||!removed.is_empty(){"stale"}else{"ready"},"diagnostics":{"stale_sessions":stale,"unindexed_sessions":missing,"removed_sessions":removed,"refresh":"current_source_in_memory_only"},"fragments":selected,"auto_memory":auto,"budget_algorithm":"unicode_scalar_count_div_4_floor"}),
             max_tokens,
         )
+    }
+}
+
+#[cfg(test)]
+mod history_suspension_tests {
+    use super::suspend_session_history;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    #[test]
+    fn unavailable_result_never_invokes_historical_reader() {
+        let calls = Cell::new(0);
+        let result = suspend_session_history(|| {
+            calls.set(calls.get() + 1);
+            Err("this mock reader must not run".into())
+        });
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            result,
+            json!({"status":"unavailable","source":"session_history","fragments":[],"auto_memory":[]})
+        );
     }
 }

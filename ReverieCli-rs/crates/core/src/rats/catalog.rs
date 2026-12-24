@@ -349,19 +349,6 @@ impl RatsRuntime {
         }
         Ok(result)
     }
-    pub fn capability_card(&self) -> RatsResult<Vec<Value>> {
-        let state = lock(&self.state)?;
-        let mut result = Vec::new();
-        for session in state.sessions.values() {
-            let data = lock(&session.data)?;
-            let mut counts = BTreeMap::<String, usize>::new();
-            for tool in &data.compact {
-                *counts.entry(text(&tool["category"]).into()).or_default() += 1;
-            }
-            result.push(json!({"providerId":session.descriptor.provider_id,"serviceId":session.descriptor.service_id,"product":session.descriptor.product,"toolCount":data.compact.len(),"loadedCount":data.definitions.len(),"loadedLimit":LOADED_LIMIT,"permissions":session.permissions,"categories":counts.into_iter().map(|(name,count)|json!({"name":name,"count":count})).collect::<Vec<_>>()}));
-        }
-        Ok(result)
-    }
     pub fn request_limits(&self) -> RatsResult<BTreeMap<String, u64>> {
         let state = lock(&self.state)?;
         Ok(["describe_tools", "search_results", "task_events"]
@@ -397,9 +384,6 @@ impl RatsRuntime {
     pub fn tool_definitions_snapshot(&self) -> RatsResult<(u64, Vec<Value>)> {
         let state = lock(&self.state)?;
         Ok((state.generation, definitions(&state)?))
-    }
-    pub fn generation(&self) -> RatsResult<u64> {
-        Ok(lock(&self.state)?.generation)
     }
     pub fn has_connected_services(&self) -> RatsResult<bool> {
         Ok(!lock(&self.state)?.sessions.is_empty())

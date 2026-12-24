@@ -2,7 +2,10 @@ import { defineConfig } from "vitest/config";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 
-const testTemp = path.resolve(__dirname, ".runtime", "test-temp");
+// The Windows long-path fixture needs a short physical root on deeply nested checkouts.
+const testTemp = process.env.REVERIE_TEST_TEMP
+  ? path.resolve(process.env.REVERIE_TEST_TEMP)
+  : path.resolve(__dirname, ".runtime", "test-temp");
 mkdirSync(testTemp, { recursive: true });
 process.env.TEMP = process.env.TMP = testTemp;
 // A timed-out fixture may finish after cleanup; never discover the user's repo.

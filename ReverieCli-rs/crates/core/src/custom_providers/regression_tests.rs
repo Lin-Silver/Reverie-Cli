@@ -26,10 +26,7 @@ fn custom_provider_projection_normalizes_context_limits_and_headers_without_eras
 
 #[test]
 fn custom_provider_hydrate_inline_keeps_existing_catalog_inventory() {
-    let root = tempfile::Builder::new()
-        .prefix("inline-inventory-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .unwrap();
+    let root = test_directory("inline-inventory-");
     let mut config = json!({"custom_providers":{"providers":[{
         "id":"relay", "models":[{"id":"flat-model","future_model":[1]}],
         "model_catalog":{"connection_key":"synthetic","models":[{"id":"catalog-model","future_model":[2]}],"future_catalog":[3]}
@@ -49,10 +46,7 @@ fn custom_provider_hydrate_inline_keeps_existing_catalog_inventory() {
 
 #[test]
 fn custom_provider_hydrate_late_failure_keeps_entire_memory_value() {
-    let root = tempfile::Builder::new()
-        .prefix("atomic-memory-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .unwrap();
+    let root = test_directory("atomic-memory-");
     let profiles = root.path().join("Providers");
     fs::create_dir_all(&profiles).unwrap();
     let profile = json!({"provider_id":"first","models":[{"id":"new","future_model":[1]}],"future_profile":[2]});
@@ -79,10 +73,7 @@ fn custom_provider_hydrate_late_failure_keeps_entire_memory_value() {
 
 #[test]
 fn custom_provider_hydrate_no_section_is_a_noop_without_creating_paths() {
-    let root = tempfile::Builder::new()
-        .prefix("no-section-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .unwrap();
+    let root = test_directory("no-section-");
     let mut config = json!({"future_root":{"keep":[1]}});
     let before = config.clone();
     hydrate(

@@ -293,6 +293,8 @@ async fn legacy_plan_is_read_only_and_import_is_digest_bound_with_fixed_original
     assert_eq!(plan.kind, "memory.import-plan", "{plan:?}");
     assert_eq!(plan.fields["memory"]["native_available"], false);
     assert_eq!(plan.fields["memory"]["plan"]["can_import"], true);
+    assert_eq!(plan.fields["memory"]["write_allowed"], true);
+    assert!(plan.fields["memory"].get("write_denial").is_none());
     let digest = plan.fields["memory"]["plan"]["diagnostic"]["source_digest"]
         .as_str()
         .unwrap();
@@ -361,6 +363,23 @@ async fn import_without_explicit_confirmation_or_write_permission_never_initiali
         &json!({"mode":"reverie","security":{"permission_level":"read_only"}}),
     )
     .unwrap();
+    let preview = call(
+        &host,
+        "previewLegacyMemoryImport",
+        json!({"projectRoot":project.path(),"operationId":"read-only-preview"}),
+    )
+    .await;
+    assert_eq!(preview.kind, "memory.import-plan", "{preview:?}");
+    let memory = &preview.fields["memory"];
+    assert_eq!(memory["plan"]["can_import"], true);
+    assert_eq!(
+        memory["plan"]["diagnostic"]["source_digest"].as_str(),
+        Some(plan.diagnostic.source_digest.as_str())
+    );
+    assert_eq!(memory["write_allowed"], false);
+    assert_eq!(memory["write_denial"], "permission_or_settings");
+    assert!(!data.join("memory/rust-3.0.sqlite3").exists());
+    assert!(!data.join("memory/.rust-3.0.lock").exists());
     let mut payload = payload;
     payload["confirmed"] = json!(true);
     let denied = call(&host, "importLegacyMemory", payload).await;

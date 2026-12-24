@@ -35,6 +35,20 @@ describe("recoverable managed worktrees",()=>{
     const archived=await archiveManaged(root,item.id,plan.version,plan.ignored,[]);expect(archived.state).toBe("archived");await expect(readFile(path.join(item.path,"file.txt"))).rejects.toThrow();expect(git(root,"merge-base","--is-ancestor",unpushed,archived.snapshotRef!)).toBe("");
     const restored=await restoreManaged(root,item.id);expect(restored.state).toBe("active");expect(await readFile(path.join(item.path,"file.txt"),"utf8")).toBe("working after commit\n");expect(await readFile(path.join(item.path,"new.txt"),"utf8")).toBe("untracked data\n");expect(await readFile(path.join(item.path,"ignored.bin"),"utf8")).toBe("ignored bytes\n");expect(git(root,"rev-parse","HEAD")).toBe(primaryHead);expect(git(root,"write-tree")).toBe(primaryIndex);expect(await listManaged(item.path)).toHaveLength(1);
   });
+  it("keeps a damaged normal archive retryable without registering a partially restored worktree",async()=>{
+    const root=await fixture();const item=await createManaged(root,"damaged-archive","HEAD");const original=Buffer.from("恢复前的实际字节\r\n");await writeFile(path.join(item.path,"file.txt"),original);const plan=await archivePlan(root,item.id);const archived=await archiveManaged(root,item.id,plan.version,[],[]);
+    const saved=path.join(archived.archivePath!,"bytes","file.txt");await writeFile(saved,"damaged");
+    await expect(restoreManaged(root,item.id)).rejects.toThrow("Archived file changed: file.txt");
+    expect((await listManaged(root)).find(entry=>entry.id===item.id)?.state).toBe("archived");await expect(readFile(path.join(item.path,"file.txt"))).rejects.toMatchObject({code:"ENOENT"});
+    await writeFile(saved,original);await restoreManaged(root,item.id);expect(await readFile(path.join(item.path,"file.txt"))).toEqual(original);
+  });
+  it("rejects modified preserved ignored archive bytes before exposing a restored worktree",async()=>{
+    const root=await fixture();const item=await createManaged(root,"ignored-archive","HEAD");await writeFile(path.join(item.path,"ignored.bin"),Buffer.from([0,255,13,10,42]));const plan=await archivePlan(root,item.id);const archived=await archiveManaged(root,item.id,plan.version,plan.ignored,[]);
+    await writeFile(path.join(archived.archivePath!,"ignored","ignored.bin"),Buffer.from([0,255,13,10,43]));
+    await expect(restoreManaged(root,item.id)).rejects.toThrow("Archived file changed: ignored.bin");
+    expect((await listManaged(root)).find(entry=>entry.id===item.id)?.state).toBe("archived");
+    await expect(readFile(item.path)).rejects.toMatchObject({code:"ENOENT"});
+  });
   it("refuses stale archive/copy plans, missing ignored choices and embedded repositories",async()=>{
     const root=await fixture();await writeFile(path.join(root,"file.txt"),"copy before\n");const copy=await copyPlan(root);await writeFile(path.join(root,"file.txt"),"copy after\n");await expect(createManaged(root,"stale","HEAD",copy.files,copy.version)).rejects.toThrow("changed");const item=await createManaged(root,"safe","HEAD");await writeFile(path.join(item.path,"ignored.bin"),"keep");const plan=await archivePlan(root,item.id);await expect(archiveManaged(root,item.id,plan.version,[],[])).rejects.toThrow("every ignored");await writeFile(path.join(item.path,"file.txt"),"external change\n");await expect(archiveManaged(root,item.id,plan.version,plan.ignored,[])).rejects.toThrow("changed");await mkdir(path.join(item.path,"nested"));git(path.join(item.path,"nested"),"init");await expect(archivePlan(root,item.id)).rejects.toThrow("Embedded");expect(await readFile(path.join(item.path,"ignored.bin"),"utf8")).toBe("keep");await expect(createManaged(root,"../escape","HEAD")).rejects.toThrow("name");
   });

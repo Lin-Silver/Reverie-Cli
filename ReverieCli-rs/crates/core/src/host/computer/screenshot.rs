@@ -136,17 +136,25 @@ impl Desktop {
         let filename = format!("{image_id}.png");
         let vision =
             run.model["supports_vision"] == true && run.config["api_compatibility"] != true;
+        let background_only = super::background::policy_active(&run.config)
+            || super::background::target_is_inactive_desktop(Some(&after));
         data["coordinate_available"] = json!(false);
         #[cfg(windows)]
-        let pointer = super::pointer::Target::from_image(
-            &image_id,
-            &after,
-            &now["data"],
-            frame_after,
-            &mut data,
-            vision,
-            captured_at,
-        );
+        let pointer = if background_only {
+            None
+        } else {
+            super::pointer::Target::from_image(
+                &image_id,
+                &after,
+                &now["data"],
+                frame_after,
+                &mut data,
+                vision,
+                captured_at,
+            )
+        };
+        #[cfg(not(windows))]
+        let _ = background_only;
         let capture = if vision {
             let private_png = self.native.scratch().join(&filename);
             fs::write(&private_png, &bytes).map_err(capture_error)?;

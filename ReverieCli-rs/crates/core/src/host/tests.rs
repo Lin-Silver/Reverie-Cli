@@ -3003,3 +3003,196 @@ async fn native_plugin_command_cannot_delegate_past_its_captured_tool_ceiling() 
 
 #[path = "child_navigation_tests.rs"]
 mod child_navigation;
+
+#[test]
+fn browser_post_download_requires_fresh_approval_even_in_full_access() {
+    let (_project, _app, host) = fixture();
+    let PendingRun { mut run, control } = host
+        .begin_prompt(&json!({"prompt":"Download the reviewed local export","noIndex":true}))
+        .unwrap();
+    run.config["security"]["permission_mode"] = json!("full_access");
+
+    let args = json!({
+        "action":"download_post",
+        "target":{"tab_id":"tab","observation_id":"observation","revision":1},
+        "element_id":"submit",
+        "origin":"https://fixture.invalid",
+        "url":"https://fixture.invalid/export",
+        "path":"export.bin"
+    });
+    let call = ToolCall {
+        id: "post-fixture".into(),
+        name: "browser".into(),
+        arguments: args.to_string(),
+    };
+    let mut approval = host
+        .approval(&run, &control, &call, &args, None)
+        .unwrap()
+        .expect("POST must require a human decision even in full access");
+    let captured = std::cell::RefCell::new(Value::Null);
+    approval
+        .present(&control, &|event| {
+            captured.replace(event);
+        })
+        .unwrap();
+    let event = captured.into_inner();
+    assert_eq!(event["scopes"], json!(["once"]));
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains("https://fixture.invalid/export")
+    );
+    assert!(event["message"].as_str().unwrap().contains("export.bin"));
+
+    for wrong_url in [
+        "https://foreign.invalid/export",
+        "https://fixture.invalid/export#fragment",
+    ] {
+        let mut bad = args.clone();
+        bad["url"] = json!(wrong_url);
+        assert!(host.approval(&run, &control, &call, &bad, None).is_err());
+    }
+    run.config["security"]["permission_level"] = json!("read_only");
+    assert!(host.approval(&run, &control, &call, &args, None).is_err());
+}
+
+#[tokio::test]
+async fn project_deletion_preview_is_read_only_and_bound_to_the_requested_owner() {
+    let (project, app, host) = fixture();
+    let other = tempfile::tempdir().unwrap();
+    let source = project.path().join("source.txt");
+    std::fs::write(&source, b"keep original source").unwrap();
+    let (active_root, owned) = {
+        let kernel = lock(&host.kernel).unwrap();
+        (kernel.project_root.clone(), kernel.project_data_dir.clone())
+    };
+    let projects = app.path().join(".reverie/projects");
+    let marker = std::fs::read(owned.join("project_metadata.json")).unwrap();
+    let entries = || std::fs::read_dir(&projects).unwrap().count();
+    let before = entries();
+    let request = |root: &std::path::Path, id| Request {
+        id: json!(id),
+        action: "previewProjectDataDeletion".into(),
+        payload: json!({"projectRoot":root}),
+    };
+    let sink: EventSink = Arc::new(|_| {});
+    let reply = host.dispatch(request(other.path(), 1), sink.clone()).await;
+    assert_eq!(reply.kind, "project.deletion-preview", "{:?}", reply.fields);
+    assert_eq!(reply.fields["storage_status"], "no_owned_allocation");
+    assert_eq!(reply.fields["can_delete"], false);
+    assert_eq!(entries(), before);
+    assert_eq!(host.project_root().unwrap(), active_root);
+
+    let reply = host.dispatch(request(&active_root, 2), sink.clone()).await;
+    assert_eq!(reply.kind, "project.deletion-preview", "{:?}", reply.fields);
+    assert_eq!(reply.fields["storage_status"], "owned_marker");
+    assert_eq!(reply.fields["can_delete"], false);
+    assert!(reply.fields.get("storage_path").is_none());
+    let invalid = host
+        .dispatch(request(std::path::Path::new("."), 3), sink.clone())
+        .await;
+    assert_eq!(invalid.kind, "error");
+    assert_eq!(std::fs::read(&source).unwrap(), b"keep original source");
+    assert_eq!(
+        std::fs::read(owned.join("project_metadata.json")).unwrap(),
+        marker
+    );
+    assert_eq!(entries(), before);
+
+    let other_root = crate::config::canonical_project(other.path()).unwrap();
+    let other_name = crate::config::project_name(&other_root);
+    let impostor = projects.join(&other_name);
+    std::fs::create_dir(&impostor).unwrap();
+    let foreign_marker = json!({"schema":"reverie.project_storage.v4",
+        "project_path":active_root, "project_data_name":other_name});
+    crate::config::atomic_json(&impostor.join("project_metadata.json"), &foreign_marker).unwrap();
+    let mismatched = host.dispatch(request(&other_root, 4), sink.clone()).await;
+    assert_eq!(mismatched.fields["storage_status"], "no_owned_allocation");
+    assert_eq!(mismatched.fields["can_delete"], false);
+
+    let state = host
+        .begin_prompt(&json!({"prompt":"Synthetic active run","noIndex":true}))
+        .unwrap();
+    lock(&host.active)
+        .unwrap()
+        .insert(state.run.id.clone(), state.control.clone());
+    let current = host.dispatch(request(&active_root, 5), sink.clone()).await;
+    let other = host.dispatch(request(&other_root, 6), sink.clone()).await;
+    assert_eq!(current.fields["active_runs"], 1);
+    assert_eq!(other.fields["active_runs"], 0);
+    state.control.request_cancel().unwrap();
+    let stopping = host.dispatch(request(&active_root, 7), sink.clone()).await;
+    assert_eq!(
+        stopping.fields["active_runs"], 1,
+        "cancellation is not teardown"
+    );
+    lock(&host.active).unwrap().remove(&state.run.id);
+    let ended = host.dispatch(request(&active_root, 8), sink).await;
+    assert_eq!(ended.fields["active_runs"], 0);
+}
+
+#[tokio::test]
+async fn project_deletion_preview_reports_only_recognized_owned_record_categories() {
+    let (project, app, host) = fixture();
+    let owned = lock(&host.kernel).unwrap().project_data_dir.clone();
+    let project_root = crate::config::canonical_project(project.path()).unwrap();
+    std::fs::create_dir(owned.join("context")).unwrap();
+    std::fs::create_dir(owned.join("memory")).unwrap();
+    std::fs::write(
+        owned.join("conversations.sqlite3"),
+        b"do not open this synthetic payload",
+    )
+    .unwrap();
+    std::fs::write(
+        owned.join("private-note-fixture.txt"),
+        b"never expose this content",
+    )
+    .unwrap();
+    std::fs::create_dir_all(app.path().join(".reverie/aio")).unwrap();
+    let reply = host
+        .dispatch(
+            Request {
+                id: json!(1),
+                action: "previewProjectDataDeletion".into(),
+                payload: json!({"projectRoot":project_root}),
+            },
+            Arc::new(|_| {}),
+        )
+        .await;
+    assert_eq!(reply.kind, "project.deletion-preview", "{:?}", reply.fields);
+    assert_eq!(
+        reply.fields["observed_records"],
+        json!(["sessions", "context", "memory"])
+    );
+    assert_eq!(reply.fields["can_delete"], false);
+    assert!(
+        !serde_json::to_string(&reply.fields)
+            .unwrap()
+            .contains("private-note-fixture")
+    );
+    assert!(
+        !serde_json::to_string(&reply.fields)
+            .unwrap()
+            .contains("never expose")
+    );
+    assert_eq!(
+        std::fs::read(owned.join("private-note-fixture.txt")).unwrap(),
+        b"never expose this content"
+    );
+
+    std::fs::write(owned.join("views"), b"not a directory").unwrap();
+    let invalid = host
+        .dispatch(
+            Request {
+                id: json!(2),
+                action: "previewProjectDataDeletion".into(),
+                payload: json!({"projectRoot":project_root}),
+            },
+            Arc::new(|_| {}),
+        )
+        .await;
+    assert_eq!(invalid.fields["storage_status"], "unverified_allocation");
+    assert_eq!(invalid.fields["observed_records"], json!([]));
+    assert_eq!(invalid.fields["can_delete"], false);
+}

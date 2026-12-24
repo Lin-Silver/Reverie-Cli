@@ -29,6 +29,33 @@ pub fn canonical_project(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Compare a stored, fixed execution path against the current filesystem
+/// target. Only Windows verbatim drive/UNC spelling is normalized on the
+/// stored side; re-canonicalizing it would hide a directory redirection.
+pub(crate) fn verify_recorded_project(recorded: &Path) -> io::Result<Option<PathBuf>> {
+    let canonical = canonical_project(recorded)?;
+    #[cfg(windows)]
+    let original = {
+        use std::path::{Component, Prefix};
+        match (recorded.components().next(), recorded.to_str()) {
+            (Some(Component::Prefix(prefix)), Some(spelling)) => match prefix.kind() {
+                Prefix::VerbatimDisk(_) => {
+                    PathBuf::from(spelling.strip_prefix(r"\\?\").unwrap_or(spelling))
+                }
+                Prefix::VerbatimUNC(_, _) => spelling
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| PathBuf::from(format!(r"\\{rest}")))
+                    .unwrap_or_else(|| recorded.to_path_buf()),
+                _ => recorded.to_path_buf(),
+            },
+            _ => recorded.to_path_buf(),
+        }
+    };
+    #[cfg(not(windows))]
+    let original = recorded.to_path_buf();
+    Ok((canonical == original).then_some(canonical))
+}
+
 pub fn app_root() -> io::Result<PathBuf> {
     if let Some(value) = env::var_os("REVERIE_APP_ROOT") {
         return Ok(PathBuf::from(value));

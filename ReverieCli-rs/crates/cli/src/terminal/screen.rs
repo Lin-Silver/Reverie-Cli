@@ -126,17 +126,19 @@ fn render(
     let area = frame.area();
     let input_width = area.width.max(1);
     let lines = editor_lines(&input.text, input_width);
-    let header_rows = u16::from(area.height >= 3);
-    let help_rows = u16::from(area.height >= 4);
-    let body_rows = if panel.is_some() && area.height >= 6 {
-        2
-    } else {
-        u16::from(area.height >= 4)
-    };
-    let input_rows = (lines.len().clamp(1, 3) as u16 + 2).min(
-        area.height
-            .saturating_sub(header_rows + help_rows + body_rows)
-            .max(1),
+    let ordinary_picker = panel.is_some_and(|p| {
+        !p.options.is_empty()
+            && matches!(
+                p.kind,
+                super::PanelKind::Models | super::PanelKind::Sessions
+            )
+    });
+    let [header_rows, body_rows, input_rows, help_rows] = screen_rows(
+        area.height,
+        lines.len(),
+        panel.is_some(),
+        ordinary_picker,
+        !live.trim().is_empty(),
     );
     let [header, body, editor, help] = Layout::vertical([
         Constraint::Length(header_rows),
@@ -150,12 +152,16 @@ fn render(
         header,
     );
     if let Some(panel) = panel {
-        let visible = body.height.saturating_sub(1) as usize;
+        let title_rows = panel_title_rows(ordinary_picker, body.height);
+        let visible = body.height.saturating_sub(title_rows) as usize;
         let start = panel.selected.saturating_sub(visible.saturating_sub(1));
-        let mut lines = vec![Line::styled(
-            display_text(&panel.title),
-            Style::default().fg(Color::LightCyan),
-        )];
+        let mut lines = Vec::new();
+        if title_rows != 0 {
+            lines.push(Line::styled(
+                display_text(&panel.title),
+                Style::default().fg(Color::LightCyan),
+            ));
+        }
         for (index, label) in panel.options.iter().enumerate().skip(start).take(visible) {
             let checked = if panel.multiple {
                 if panel.checked.contains(&index) {
@@ -175,7 +181,7 @@ fn render(
                     },
                     Style::default().fg(Color::LightMagenta),
                 ),
-                Span::raw(format!("{}{checked}{}", index + 1, display_text(label))),
+                Span::raw(numbered_panel_label(index + 1, checked, label)),
             ]));
         }
         frame.render_widget(Paragraph::new(lines), body);
@@ -219,16 +225,70 @@ fn render(
         ));
     }
     frame.render_widget(
-        Paragraph::new(if hidden {
-            "Input masked · Enter submit · Esc/Ctrl+C cancel"
-        } else if panel.is_some() {
-            "↑↓ select · Space multi-select · Enter submit · Esc cancel"
-        } else {
-            "Enter send · Shift+Enter/Ctrl+J newline · Ctrl+C stop · /help"
-        })
-        .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(footer_hint(hidden, panel.is_some(), ordinary_picker))
+            .style(Style::default().fg(Color::DarkGray)),
         help,
     );
+}
+
+fn footer_hint(hidden: bool, has_panel: bool, ordinary_picker: bool) -> &'static str {
+    if hidden {
+        "Input masked · Enter submit · Esc/Ctrl+C cancel"
+    } else if ordinary_picker {
+        "Enter pick  Esc cancel  ↑↓ move"
+    } else if has_panel {
+        "↑↓ select · Space multi-select · Enter submit · Esc cancel"
+    } else {
+        "Enter send · Shift+Enter/Ctrl+J newline · Ctrl+C stop · /help"
+    }
+}
+
+fn screen_rows(
+    height: u16,
+    editor_lines: usize,
+    has_panel: bool,
+    ordinary_picker: bool,
+    has_live_text: bool,
+) -> [u16; 4] {
+    // Two to five total rows cannot fit the normal chrome and a readable
+    // option. A plain catalog keeps one input row; the selected option takes
+    // precedence over the header, footer, and (only at two rows) list title.
+    if ordinary_picker && (2..=5).contains(&height) {
+        return [
+            u16::from(height >= 4),
+            1 + u16::from(height >= 3),
+            1,
+            u16::from(height >= 5),
+        ];
+    }
+    // One visible line of live output and one editable line fit alongside
+    // the status at this height. Don't reserve an empty body while idle.
+    if height == 3 && !has_panel && has_live_text {
+        return [1, 1, 1, 0];
+    }
+    let header_rows = u16::from(height >= 3);
+    let help_rows = u16::from(height >= 4);
+    let body_rows = if has_panel && height >= 6 {
+        2
+    } else {
+        u16::from(height >= 4)
+    };
+    let input_rows = (editor_lines.clamp(1, 3) as u16 + 2).min(
+        height
+            .saturating_sub(header_rows + help_rows + body_rows)
+            .max(1),
+    );
+    [header_rows, body_rows, input_rows, help_rows]
+}
+
+fn panel_title_rows(ordinary_picker: bool, body_rows: u16) -> u16 {
+    u16::from(!ordinary_picker || body_rows != 1)
+}
+
+// Keep the display index distinct from labels that themselves start
+// with digits. A one-column separator also preserves room in narrow lists.
+fn numbered_panel_label(number: usize, checked: &str, label: &str) -> String {
+    format!("{number} {checked}{}", display_text(label))
 }
 
 fn editor_lines(text: &str, width: u16) -> Vec<String> {
@@ -282,6 +342,46 @@ mod tests {
                 line
             })
             .collect()
+    }
+
+    #[test]
+    fn three_row_inline_area_renders_live_output_and_a_visible_editor_caret() {
+        let text = "draft before\nfinal draft";
+        let input = Input {
+            text: text.into(),
+            cursor: text.len(),
+        };
+        for (live, first_content_row) in [("Partial reply", "Partial reply"), (" ", "draft before")]
+        {
+            let mut terminal = Terminal::new(TestBackend::new(32, 3)).unwrap();
+            terminal
+                .draw(|frame| render(frame, &input, "Ready", live, None))
+                .unwrap();
+            let output = rows(&terminal);
+            assert!(output[0].starts_with("Ready"));
+            assert!(output[1].starts_with(first_content_row));
+            assert!(output[2].starts_with("final draft"));
+            let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+            assert_eq!((cursor.x, cursor.y), (11, 2));
+        }
+    }
+
+    #[test]
+    fn narrow_single_choice_catalog_footer_shows_enter_and_escape() {
+        for kind in [PanelKind::Models, PanelKind::Sessions] {
+            let panel = Panel {
+                title: "Choose".into(),
+                options: vec!["first".into(), "second".into()],
+                selected: 0,
+                multiple: false,
+                checked: HashSet::new(),
+                kind,
+                source: serde_json::Value::Null,
+                draft: Input::default(),
+            };
+            let output = rows(&draw(22, 8, "", Some(&panel)));
+            assert_eq!(output.last().unwrap().trim_end(), "Enter pick  Esc cancel");
+        }
     }
 
     #[test]
@@ -342,8 +442,34 @@ mod tests {
         assert!(
             rows(&terminal)
                 .iter()
-                .any(|row| row.contains("› 30[x] choice-29"))
+                .any(|row| row.contains("› 30 [x] choice-29"))
         );
+    }
+
+    #[test]
+    fn tiny_model_and_session_lists_show_the_selected_row_and_keep_the_editor() {
+        for height in 2..=5 {
+            for kind in [PanelKind::Models, PanelKind::Sessions] {
+                let panel = Panel {
+                    title: "Choose".into(),
+                    options: vec!["first".into(), "second".into(), "last".into()],
+                    selected: 2,
+                    multiple: false,
+                    checked: HashSet::new(),
+                    kind,
+                    source: serde_json::Value::Null,
+                    draft: Input::default(),
+                };
+                let mut terminal = draw(32, height, "draft", Some(&panel));
+                let output = rows(&terminal);
+                assert!(
+                    output.iter().any(|row| row.contains("3 last")),
+                    "{output:?}"
+                );
+                let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+                assert!(output[usize::from(cursor.y)].contains("draft"));
+            }
+        }
     }
 
     #[test]
@@ -401,5 +527,96 @@ mod tests {
                 draw(width, height, "中文👩‍💻\nnext", None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod numbered_panel_label_tests {
+    use super::numbered_panel_label;
+
+    #[test]
+    fn numeric_panel_labels_are_distinct_from_their_display_index() {
+        assert_eq!(numbered_panel_label(1, "", "10%"), "1 10%");
+        assert_eq!(
+            numbered_panel_label(12, "", "3.0 \u{7248}"),
+            "12 3.0 \u{7248}"
+        );
+        assert_ne!(
+            numbered_panel_label(1, "", "23"),
+            numbered_panel_label(12, "", "3")
+        );
+    }
+
+    #[test]
+    fn checkbox_and_unicode_labels_keep_their_existing_meaning() {
+        assert_eq!(
+            numbered_panel_label(30, "[x] ", "choice-29"),
+            "30 [x] choice-29"
+        );
+        assert_eq!(
+            numbered_panel_label(2, "[ ] ", "\u{9009}\u{9879}\u{1f9ea}"),
+            "2 [ ] \u{9009}\u{9879}\u{1f9ea}"
+        );
+    }
+
+    #[test]
+    fn labels_keep_the_existing_display_text_filter_and_tab_expansion() {
+        assert_eq!(numbered_panel_label(1, "", "A\x1b\tB\x03"), "1 A    B");
+    }
+}
+
+#[cfg(test)]
+mod footer_hint_tests {
+    use super::footer_hint;
+
+    #[test]
+    fn a_single_choice_catalog_does_not_advertise_space_to_toggle() {
+        let hint = footer_hint(false, true, true);
+        assert!(!hint.contains("Space"));
+        assert!(hint.contains("↑↓ move"));
+    }
+
+    #[test]
+    fn the_first_22_columns_explain_how_to_choose_and_cancel() {
+        // These leading characters are intentionally ASCII, one cell each.
+        assert!(footer_hint(false, true, true).starts_with("Enter pick  Esc cancel"));
+    }
+
+    #[test]
+    fn other_footers_are_not_replaced_by_catalog_instructions() {
+        assert!(footer_hint(false, true, false).contains("Space multi-select"));
+        assert!(footer_hint(false, false, false).starts_with("Enter send"));
+        assert!(footer_hint(true, false, false).starts_with("Input masked"));
+        assert!(footer_hint(true, true, true).starts_with("Input masked"));
+    }
+}
+
+#[cfg(test)]
+mod live_output_rows_tests {
+    use super::screen_rows;
+
+    #[test]
+    fn three_rows_fit_status_live_output_and_editor_even_with_a_multiline_draft() {
+        for editor_lines in [1, 2, 3, 100] {
+            assert_eq!(
+                screen_rows(3, editor_lines, false, false, true),
+                [1, 1, 1, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn three_rows_leave_a_second_editor_line_when_idle() {
+        assert_eq!(screen_rows(3, 2, false, false, false), [1, 0, 2, 0]);
+    }
+
+    #[test]
+    fn no_layout_or_option_changes_for_shorter_taller_or_panel_views() {
+        assert_eq!(screen_rows(2, 2, false, false, true), [0, 0, 2, 0]);
+        assert_eq!(screen_rows(4, 2, false, false, true), [1, 1, 1, 1]);
+        let normal_panel = screen_rows(3, 2, true, false, false);
+        assert_eq!(screen_rows(3, 2, true, false, true), normal_panel);
+        let ordinary_picker = screen_rows(3, 2, true, true, false);
+        assert_eq!(screen_rows(3, 2, true, true, true), ordinary_picker);
     }
 }

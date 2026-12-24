@@ -2,10 +2,11 @@
 use crate::Result;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +15,69 @@ struct Reader<'a> {
     root: &'a Path,
     cancelled: &'a dyn Fn() -> bool,
     started: Instant,
+}
+
+fn diff_tree_cache() -> &'static Mutex<HashMap<(PathBuf, String), Vec<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
+            PathBuf::from(format!("\\\\{unc}"))
+        } else if let Some(local) = text.strip_prefix("\\\\?\\") {
+            PathBuf::from(local)
+        } else {
+            resolved
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+/// Fast local check for whether `root` can possibly be inside a Git worktree,
+/// respecting `GIT_CEILING_DIRECTORIES` identically to `git rev-parse`.
+fn has_git_ancestor(root: &Path) -> bool {
+    let ceilings: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|entry| !entry.as_os_str().is_empty())
+                .map(|entry| normalized_path(&entry))
+                .collect()
+        })
+        .unwrap_or_default();
+    let start = normalized_path(root);
+    let mut current: Option<&Path> = Some(start.as_path());
+    while let Some(dir) = current {
+        if dir.join(".git").symlink_metadata().is_ok() {
+            return true;
+        }
+        // Git checks `root/.git` first, then stops climbing if the current
+        // directory matches an entry in GIT_CEILING_DIRECTORIES.
+        if ceilings.iter().any(|ceiling| same_path(ceiling, dir)) {
+            return false;
+        }
+        current = dir.parent();
+    }
+    false
 }
 
 fn bytes(stream: impl Read) -> std::io::Result<Vec<u8>> {
@@ -129,6 +193,7 @@ impl Reader<'_> {
         let stderr = child.stderr.take().ok_or("Git stderr is missing.")?;
         let stdout = thread::spawn(move || bytes(stdout));
         let stderr = thread::spawn(move || bytes(stderr));
+        let mut poll_ms = 1u64;
         let terminal = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -136,7 +201,10 @@ impl Reader<'_> {
                 Ok(None) if self.started.elapsed() >= Duration::from_secs(10) => {
                     break Err("Context Git history timed out.");
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms * 2).min(5);
+                }
                 Err(_) => break Err("Context Git process status is unavailable."),
             }
         };
@@ -166,6 +234,12 @@ impl Reader<'_> {
     }
 
     fn collect(&self, query: &str, files: &[String]) -> Result<Value> {
+        if (self.cancelled)() {
+            return Err("Context Git history cancelled.".into());
+        }
+        if !has_git_ancestor(self.root) {
+            return Ok(json!({"status":"not_a_repository","history":[]}));
+        }
         let (status, data, diagnostics) = self.run(&["rev-parse", "--is-inside-work-tree"])?;
         if !status.success() {
             if !String::from_utf8_lossy(&diagnostics).contains("not a git repository") {
@@ -254,25 +328,47 @@ impl Reader<'_> {
                 .then_with(|| left["commit_id"].as_str().cmp(&right["commit_id"].as_str()))
         });
         let mut history = Vec::new();
+        let cache_root = normalized_path(self.root);
         for (_, mut commit) in commits.into_iter().take(5) {
             let id = commit["commit_id"]
                 .as_str()
-                .ok_or("Missing Git commit identity.")?;
-            let changed = self.text(&[
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "--no-renames",
-                "--relative",
-                "-r",
-                "-z",
-                id,
-                "--",
-                ".",
-            ])?;
-            commit["files_changed"] =
-                json!(changed.split_terminator('\0').take(6).collect::<Vec<_>>());
+                .ok_or("Missing Git commit identity.")?
+                .to_owned();
+            let cache_key = (cache_root.clone(), id.clone());
+            let files_changed = if let Some(cached) = diff_tree_cache()
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&cache_key).cloned())
+            {
+                cached
+            } else {
+                let changed = self.text(&[
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--name-only",
+                    "--no-renames",
+                    "--relative",
+                    "-r",
+                    "-z",
+                    &id,
+                    "--",
+                    ".",
+                ])?;
+                let parsed: Vec<String> = changed
+                    .split_terminator('\0')
+                    .take(6)
+                    .map(str::to_owned)
+                    .collect();
+                if let Ok(mut cache) = diff_tree_cache().lock() {
+                    if cache.len() >= 1024 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, parsed.clone());
+                }
+                parsed
+            };
+            commit["files_changed"] = json!(files_changed);
             history.push(commit);
         }
         let latest = self.text(&["rev-parse", "--verify", "HEAD"])?;

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {useState} from 'react';
-import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
+import {I18nProvider} from './i18n';
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 import {ConnectorsView} from './ConnectorsView';
 import {useConnectors, type ConnectorsController} from './connector-state';
@@ -154,4 +155,343 @@ it('ignores a late reply from a previous workspace even when that workspace is r
   render(<Harness/>);fireEvent.click(screen.getByRole('button',{name:'第二项目'}));await screen.findByRole('heading',{name:'Current second'});fireEvent.click(screen.getByRole('button',{name:'第一项目'}));await screen.findByRole('heading',{name:'Current first'});
   finish?.({type:'mcp',mcp:{revision:1,path:'fixture',servers:[],diagnostics:[],readable:true},servers:[{...remote,name:'Stale first'}],effective_server_ids:[remote.id],operation_id:'old'});
   await waitFor(()=>expect(screen.queryByRole('heading',{name:'Stale first'})).toBeNull());expect(screen.getByRole('heading',{name:'Current first'})).toBeTruthy();
+});
+
+function renderCatalogueFixture(selected:McpServerRecord,status?:string,options:{
+  diagnostic?:string;tools?:{server_id:string;name:string}[];resources?:{server_id:string;uri:string}[];errors?:string[];
+}={}) {
+  const forbid=vi.fn(async()=>{throw new Error('Catalogue fixture must not call the bridge');});
+  const controller:ConnectorsController={
+    draft:{name:'',serverId:selected.id,query:''},patch:vi.fn(),selected,
+    state:{root:'catalogue-only-fixture',management:null,connectors:null,configurationDiagnostics:[],
+      diagnostics:options.diagnostic?[{server_id:selected.id,status:options.diagnostic}]:[],
+      health:status||options.tools?{servers:status?[{id:selected.id,enabled:selected.enabled,trust:selected.trust,status,...(options.errors?{errors:options.errors}:{})}]:[],
+        tools:options.tools??[],resources:options.resources??[],resource_templates:[],prompts:[],client_capabilities:{}}:null},
+    review:null,oauth:null,patchReview:vi.fn(),patchOAuth:vi.fn(),closeReview:vi.fn(),closeOAuth:vi.fn(),
+    loading:false,error:'',notice:'',pending:null,inventoryRefreshPending:false,result:null,reload:forbid,configure:forbid,control:forbid,
+    requestReview:forbid,confirmReview:forbid,discover:forbid,authorize:forbid,complete:forbid,
+    cancelAuthorization:forbid,setApiKey:forbid,refresh:forbid,readResource:forbid,getPrompt:forbid,cancel:forbid,
+  };
+  const view=render(<ConnectorsView controller={controller} mcpOnly/>);
+  return {detail:within(view.container.querySelector('.connector-detail') as HTMLElement),forbid};
+}
+
+it('shows a cold disabled catalogue as disabled and not loaded, never as zero results',()=>{
+  const {detail,forbid}=renderCatalogueFixture(disabled);
+  expect(detail.getByText('已禁用',{exact:true})).toBeTruthy();
+  expect(detail.queryByText('尚未连接',{exact:true})).toBeNull();
+  for(const kind of ['工具','资源','资源模板','提示词']){
+    expect(detail.getByText(kind+' · 尚未加载')).toBeTruthy();
+    expect(detail.queryByText(kind+' · 0')).toBeNull();
+  }
+  expect(forbid).not.toHaveBeenCalled();
+});
+
+it('does not expose a previous ready inventory after the selected server is disabled',()=>{
+  const {detail,forbid}=renderCatalogueFixture(disabled,'ready',{tools:[{server_id:disabled.id,name:'stale-catalogue-item'}]});
+  expect(detail.getByText('已禁用',{exact:true})).toBeTruthy();
+  expect(detail.getByText('工具 · 尚未加载')).toBeTruthy();
+  expect(detail.queryByText('工具 · 1')).toBeNull();
+  expect(detail.queryByText(/stale-catalogue-item/)).toBeNull();
+  expect(forbid).not.toHaveBeenCalled();
+});
+
+it.each([[undefined,undefined,'尚未连接'],[undefined,'error','连接失败'],['error',undefined,'连接失败']] as const)(
+  'keeps enabled no-inventory state (runtime %s, diagnostic %s) distinct from an empty successful catalogue',
+  (status,diagnostic,label)=>{
+    const {detail,forbid}=renderCatalogueFixture(remote,status,{diagnostic});
+    expect(detail.getByText(label,{exact:true})).toBeTruthy();
+    expect(detail.getByText('工具 · 尚未加载')).toBeTruthy();
+    expect(detail.queryByText('工具 · 0')).toBeNull();
+    expect(forbid).not.toHaveBeenCalled();
+  },
+);
+
+it('continues to show an actual zero for an enabled ready, successfully loaded catalogue',()=>{
+  const {detail,forbid}=renderCatalogueFixture(remote,'ready');
+  expect(detail.getByText('连接正常',{exact:true})).toBeTruthy();
+  expect(detail.getByText('工具 · 0').closest('details')).not.toBeNull();
+  expect(detail.queryByText('工具 · 尚未加载')).toBeNull();
+  expect(forbid).not.toHaveBeenCalled();
+});
+
+it('does not turn a partial catalogue list failure into a known empty result',()=>{
+  const {detail,forbid}=renderCatalogueFixture(remote,'partial',{errors:['tools/list: mock list failure'],
+    resources:[{server_id:remote.id,uri:'fixture://known-resource'}]});
+  expect(detail.getByText('部分能力可用',{exact:true})).toBeTruthy();
+  expect(detail.getByText('工具 · 不可用')).toBeTruthy();
+  expect(detail.queryByText('工具 · 0')).toBeNull();
+  expect(detail.getByText('资源 · 1')).toBeTruthy();
+  expect(detail.getByText('提示词 · 0')).toBeTruthy();
+  expect(forbid).not.toHaveBeenCalled();
+});
+
+it('shows only the standard list error code for the selected trusted service',()=>{
+  const {detail,forbid}=renderCatalogueFixture(remote,'partial',{errors:[
+    'resources/templates/list: MCP JSON-RPC error -32603: fake-secret at C:/fake/private.txt; https://fixture.invalid/?token=do-not-render',
+  ]});
+  const item=detail.getByText('资源模板 · 不可用').closest('.connector-capabilities') as HTMLElement;
+  expect(within(item).getByText('JSON-RPC -32603')).toBeTruthy();
+  expect(detail.getByText('资源 · 0')).toBeTruthy();
+  expect(detail.getByText('提示词 · 0')).toBeTruthy();
+  expect(item.outerHTML).not.toMatch(/fake-secret|private\.txt|fixture\.invalid|do-not-render/);
+  expect(forbid).not.toHaveBeenCalled();
+});
+
+it.each([
+  {trusted:true,detail:'MCP JSON-RPC error 987654321: fake-custom-code'},
+  {trusted:true,detail:'invalid or repeated cursor; nested MCP JSON-RPC error -32603: fake-prose'},
+  {trusted:true,detail:'MCP JSON-RPC error -32603.5: fake-malformed-code'},
+  {trusted:false,detail:'MCP JSON-RPC error -32603: fake-untrusted'},
+])('falls back to unavailable without displaying an unverified RPC code (%j)',({trusted,detail:diagnostic})=>{
+  const {detail,forbid}=renderCatalogueFixture({...remote,trust:trusted},'partial',{
+    errors:['resources/templates/list: '+diagnostic],
+  });
+  expect(detail.getByText('资源模板 · 不可用')).toBeTruthy();
+  expect(detail.queryByText(/JSON-RPC|fake-/)).toBeNull();
+  expect(forbid).not.toHaveBeenCalled();
+});
+
+
+it.each(['stay','switch','return'] as const)('keeps a failed refresh message on its originating project generation (%s)',async(route)=>{
+  const prior=window.reverie;
+  const first='synthetic/project-first',second='synthetic/project-second';
+  const oldMessage='Synthetic first-project refresh failed';
+  const secondMessage='Synthetic second-project status unavailable';
+  let firstReads=0,attempts=0;
+  let finishRecheck:((value:unknown)=>void)|undefined;
+  const management=(root:unknown)=>{
+    const server={...disabled, name:root===first?'Fixture Alpha':'Fixture Beta',type:'stdio',url:''};
+    return {type:'mcp',operation_id:'read',mcp:{path:'synthetic-fixture',revision:1,servers:[],diagnostics:[],readable:true},servers:[server],effective_server_ids:[]};
+  };
+  const request=vi.fn(async(action:string,payload:Record<string,unknown>)=>{
+    if(action==='refreshMcp'&&payload.projectRoot===first){
+      if(++attempts===1)throw new Error(oldMessage);
+      return {type:'mcp.result',mcp:{servers:[],tools:[],resources:[],resource_templates:[],prompts:[],client_capabilities:{}},mcp_diagnostics:[],authorization_diagnostics:[]};
+    }
+    if(action==='listMcp'){
+      if(payload.projectRoot===first&&++firstReads===2)return new Promise(resolve=>{finishRecheck=resolve;});
+      if(payload.projectRoot===second&&route==='switch')throw new Error(secondMessage);
+      return management(payload.projectRoot);
+    }
+    throw new Error('Unexpected connector action in isolated status fixture');
+  });
+  window.reverie={request,onEvent:()=>()=>{}} as unknown as typeof window.reverie;
+  function Harness(){
+    const [root,setRoot]=useState(first);
+    const controller=useConnectors(true,root,true);
+    return <><button onClick={()=>setRoot(first)}>打开合成项目 A</button><button onClick={()=>setRoot(second)}>打开合成项目 B</button><ConnectorsView controller={controller} mcpOnly/></>;
+  }
+  try{
+    render(<Harness/>);
+    await screen.findByRole('heading',{name:'Fixture Alpha'});
+    fireEvent.click(screen.getByRole('button',{name:'连接并刷新能力'}));
+    await waitFor(()=>expect(typeof finishRecheck).toBe('function'));
+    if(route!=='stay'){
+      fireEvent.click(screen.getByRole('button',{name:'打开合成项目 B'}));
+      if(route==='switch')await screen.findByText(secondMessage);
+      else {
+        await screen.findByRole('heading',{name:'Fixture Beta'});
+        fireEvent.click(screen.getByRole('button',{name:'打开合成项目 A'}));
+        await screen.findByRole('heading',{name:'Fixture Alpha'});
+      }
+    }
+    await act(async()=>{finishRecheck!(management(first));});
+    expect(request.mock.calls.filter(([action])=>action==='refreshMcp')).toEqual([['refreshMcp',expect.objectContaining({projectRoot:first})]]);
+    const expectedError=route==='stay'?oldMessage:route==='switch'?secondMessage:null;
+    expect(screen.queryByRole('alert')?.textContent??null).toBe(expectedError);
+    const refresh=screen.getByRole('button',{name:'连接并刷新能力'}) as HTMLButtonElement;
+    expect(refresh.disabled).toBe(false);
+    if(route==='stay'){
+      fireEvent.click(refresh);
+      await waitFor(()=>expect(refresh.disabled).toBe(false));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(request.mock.calls.filter(([action])=>action==='refreshMcp')).toHaveLength(2);
+    }
+  }finally{
+    window.reverie=prior;
+  }
+});
+it('replaces the earlier resource result only on a new explicit read, and permits explicit retry',async()=>{
+  const fixture=setup();
+  const original=fixture.request.getMockImplementation()!;
+  let readCount=0,rejectRead:((error:Error)=>void)|undefined;
+  fixture.request.mockImplementation(async(action,payload)=>{
+    if(action!=='readMcpResource')return original(action,payload);
+    readCount++;
+    if(readCount===2)return await new Promise((_resolve,reject)=>{rejectRead=reject;});
+    return {type:'mcp.result',mcp:{contents:[{text:'Result for '+payload.uri}]},operation_id:payload.operation_id};
+  });
+  function McpHarness(){const controller=useConnectors(true,'fixture/workspace',true);return <ConnectorsView controller={controller} mcpOnly/>;}
+  const {container}=render(<McpHarness/>);
+  await screen.findByRole('heading',{name:remote.name});
+  const form=container.querySelector<HTMLFormElement>('.connector-capability-forms form')!;
+  const input=form.querySelector('input')!;
+  fireEvent.change(input,{target:{value:'fixture://one'}});fireEvent.submit(form);
+  await screen.findByText(/Result for fixture:\/\/one/);
+  await waitFor(()=>expect(form.querySelector('button')!.disabled).toBe(false));
+  fireEvent.change(input,{target:{value:'fixture://two'}});
+  expect(screen.getByText(/Result for fixture:\/\/one/)).toBeTruthy();
+  fireEvent.submit(form);
+  await waitFor(()=>expect(rejectRead).toBeTruthy());
+  expect(screen.queryByText(/Result for fixture:\/\/one/)).toBeNull();
+  await act(async()=>{rejectRead!(new Error('Synthetic resource unavailable'));});
+  await screen.findByText(/Synthetic resource unavailable/);
+  expect(screen.queryByText(/Result for fixture:\/\/one/)).toBeNull();
+  expect(input.value).toBe('fixture://two');
+  expect(readCount).toBe(2);
+  fireEvent.submit(form);
+  await screen.findByText(/Result for fixture:\/\/two/);
+  expect(screen.queryByText(/Synthetic resource unavailable/)).toBeNull();
+  expect(fixture.request.mock.calls.filter(([action])=>action==='readMcpResource').map(([,p])=>p.uri)).toEqual(['fixture://one','fixture://two','fixture://two']);
+});
+it('does not render a resource completion after moving away from and back to its project',async()=>{
+  const fixture=setup();
+  const original=fixture.request.getMockImplementation()!;
+  let finishOld:((reply:unknown)=>void)|undefined;
+  fixture.request.mockImplementation(async(action,payload)=>{
+    if(action!=='readMcpResource')return original(action,payload);
+    if(payload.uri==='fixture://old')return await new Promise(resolve=>{finishOld=resolve;});
+    return {type:'mcp.result',mcp:{contents:[{text:'Current project receipt'}]},operation_id:payload.operation_id};
+  });
+  function McpHarness(){
+    const [root,setRoot]=useState('A');
+    const controller=useConnectors(true,root,true);
+    return <><button onClick={()=>setRoot('A')}>Project A</button><button onClick={()=>setRoot('B')}>Project B</button><ConnectorsView controller={controller} mcpOnly/></>;
+  }
+  const {container}=render(<McpHarness/>);
+  const read=async(uri:string)=>{
+    await screen.findByRole('heading',{name:remote.name});
+    const form=container.querySelector<HTMLFormElement>('.connector-capability-forms form')!;
+    fireEvent.change(form.querySelector('input')!,{target:{value:uri}});fireEvent.submit(form);
+  };
+  await read('fixture://old');
+  await waitFor(()=>expect(finishOld).toBeTruthy());
+  fireEvent.click(screen.getByRole('button',{name:'Project B'}));
+  await screen.findByRole('heading',{name:remote.name});
+  fireEvent.click(screen.getByRole('button',{name:'Project A'}));
+  await screen.findByRole('heading',{name:remote.name});
+  await act(async()=>{finishOld!({mcp:{contents:[{text:'Late old project receipt'}]}});});
+  expect(screen.queryByText(/Late old project receipt/)).toBeNull();
+  await read('fixture://new');
+  await screen.findByText(/Current project receipt/);
+  expect(fixture.request.mock.calls.filter(([action])=>action==='readMcpResource').map(([,p])=>[p.projectRoot,p.uri])).toEqual([['A','fixture://old'],['A','fixture://new']]);
+});
+it('labels last successful empty inventory during a whole refresh and after a failed read',async()=>{
+  const fixture=setup();
+  const original=fixture.request.getMockImplementation()!;
+  let refreshCount=0, rejectRefresh:((error:Error)=>void)|undefined;
+  fixture.request.mockImplementation(async(action,payload)=>{
+    if(action!=='refreshMcp')return original(action,payload);
+    refreshCount++;
+    if(refreshCount===2)return await new Promise((_resolve,reject)=>{rejectRefresh=reject;});
+    return {type:'mcp.result',mcp:{servers:[{id:remote.id,status:'ready'}],tools:[],resources:[],resource_templates:[],prompts:[],client_capabilities:{}},mcp_diagnostics:[],authorization_diagnostics:[],operation_id:payload.operation_id};
+  });
+  function McpHarness(){const controller=useConnectors(true,'fixture/workspace',true);return <I18nProvider language="en-US"><ConnectorsView controller={controller} mcpOnly/></I18nProvider>;}
+  const {container}=render(<McpHarness/>);
+  await screen.findByRole('heading',{name:remote.name});
+  const refresh=container.querySelector<HTMLButtonElement>('.page-heading button.primary-button')!;
+  const zero=()=>Array.from(container.querySelectorAll('summary')).find(node=>/^(?:Resources|\u8d44\u6e90)\s*\u00b7\s*0$/.test(node.textContent?.trim()||''));
+  expect(zero()).toBeUndefined();
+  const health = () => container.querySelector(".connector-detail > header > span")?.textContent;
+  fireEvent.click(refresh); await waitFor(()=>expect(zero()).toBeTruthy());
+  await waitFor(()=>expect(refresh.disabled).toBe(false));
+  expect(screen.queryByText(/last successful catalogue/i)).toBeNull();
+  const confirmedHealth = health();
+  expect(confirmedHealth).toBeTruthy();
+  expect(confirmedHealth).not.toContain("Last confirmed:");
+  fireEvent.click(refresh); await waitFor(()=>expect(rejectRefresh).toBeTruthy());
+  expect(zero()).toBeTruthy();
+  expect(screen.getByText(/refresh in progress; showing the last successful catalogue/i)).toBeTruthy();
+  expect(health()).toBe("Last confirmed: Connection healthy");
+  await act(async()=>{rejectRefresh!(new Error('Synthetic catalogue refresh failed'));});
+  await screen.findByText(/Synthetic catalogue refresh failed/);
+  expect(zero()).toBeTruthy();
+  expect(screen.getByText(/refresh failed; showing the last successful catalogue/i)).toBeTruthy();
+  expect(health()).toBe("Last confirmed: Connection healthy");
+  expect(refreshCount).toBe(2);
+  fireEvent.click(refresh);
+  await waitFor(()=>expect(refresh.disabled).toBe(false));
+  expect(zero()).toBeTruthy();
+  expect(screen.queryByText(/last successful catalogue/i)).toBeNull();
+  expect(refreshCount).toBe(3);
+  expect(health()).toBe(confirmedHealth);
+});
+it('does not attribute another server’s last known health to the selected MCP server',async()=>{
+  const fixture=setup();
+  const listConfiguration=fixture.request.getMockImplementation()!;
+  let refreshCount=0;
+  fixture.request.mockImplementation(async(action,payload)=>{
+    if(action==='listMcp')return listConfiguration(action,payload);
+    if(action!=='refreshMcp')throw new Error('Unexpected read-only fixture action '+action);
+    refreshCount++;
+    if(refreshCount===2)throw new Error('Synthetic cross-server refresh failed');
+    return {type:'mcp.result',operation_id:payload.operation_id,
+      mcp:{servers:[{id:plugin.id,enabled:true,status:'ready'}],tools:[],resources:[],resource_templates:[],prompts:[],client_capabilities:{}},
+      mcp_diagnostics:[],authorization_diagnostics:[]};
+  });
+  function McpHarness(){const controller=useConnectors(true,'fixture/workspace',true);return <I18nProvider language="en-US"><ConnectorsView controller={controller} mcpOnly/></I18nProvider>;}
+  const {container}=render(<McpHarness/>);
+  await screen.findByRole('heading',{name:remote.name});
+  const refresh=container.querySelector<HTMLButtonElement>('.page-heading button.primary-button')!;
+  const health=()=>container.querySelector('.connector-detail > header > span')?.textContent;
+  const unloaded=health();
+  expect(unloaded).toBeTruthy();
+  expect(unloaded).not.toContain('Last confirmed:');
+  fireEvent.click(refresh);
+  await waitFor(()=>expect(refreshCount).toBe(1));
+  await waitFor(()=>expect(refresh.disabled).toBe(false));
+  expect(health()).toBe(unloaded);
+  fireEvent.click(refresh);
+  await screen.findByText(/Synthetic cross-server refresh failed/);
+  expect(health()).toBe(unloaded);
+  expect(screen.queryByText(/last successful catalogue/i)).toBeNull();
+  await waitFor(()=>expect(refresh.disabled).toBe(false));
+  // The controller rereads the saved MCP list itself after each explicit refresh.
+  expect(fixture.request.mock.calls.map(([action])=>action)).toEqual(['listMcp','refreshMcp','listMcp','refreshMcp','listMcp']);
+  const callCountBeforeSelection=fixture.request.mock.calls.length;
+
+  fireEvent.click(screen.getByRole('button',{name:new RegExp(plugin.name)}));
+  await screen.findByRole('heading',{name:plugin.name});
+  expect(health()).toBe('Last confirmed: Connection healthy');
+  expect(screen.getByText(/refresh failed; showing the last successful catalogue/i)).toBeTruthy();
+  expect(fixture.request.mock.calls).toHaveLength(callCountBeforeSelection);
+});
+
+it('does not claim a previous-generation refresh is current after A to B to A',async()=>{
+  const fixture=setup();
+  const original=fixture.request.getMockImplementation()!;
+  let calls=0, finishOld:((reply:unknown)=>void)|undefined;
+  const oldReply=(resources:unknown[])=>({type:'mcp.result',mcp:{servers:[{id:remote.id,status:'ready'}],tools:[],resources,resource_templates:[],prompts:[],client_capabilities:{}},mcp_diagnostics:[],authorization_diagnostics:[]});
+  fixture.request.mockImplementation(async(action,payload)=>{
+    if(action==='listMcp'&&payload.projectRoot==='B')return await new Promise(()=>{});
+    if(action!=='refreshMcp')return original(action,payload);
+    calls++;
+    if(calls===2)return await new Promise(resolve=>{finishOld=resolve;});
+    return oldReply([]);
+  });
+  function McpHarness(){
+    const [root,setRoot]=useState('A');
+    const controller=useConnectors(true,root,true);
+    return <I18nProvider language="en-US"><button onClick={()=>setRoot('A')}>Scope A</button><button onClick={()=>setRoot('B')}>Scope B</button><ConnectorsView controller={controller} mcpOnly/></I18nProvider>;
+  }
+  const {container}=render(<McpHarness/>);
+  await screen.findByRole('heading',{name:remote.name});
+  const refresh=container.querySelector<HTMLButtonElement>('.page-heading button.primary-button')!;
+  const zero=()=>Array.from(container.querySelectorAll('summary')).find(node=>/^(?:Resources|\u8d44\u6e90)\s*\u00b7\s*0$/.test(node.textContent?.trim()||''));
+  fireEvent.click(refresh); await waitFor(()=>expect(zero()).toBeTruthy());
+  await waitFor(()=>expect(refresh.disabled).toBe(false));
+  fireEvent.click(refresh); await waitFor(()=>expect(finishOld).toBeTruthy());
+  expect(screen.getByText(/refresh in progress; showing the last successful catalogue/i)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button',{name:'Scope B'}));
+  fireEvent.click(screen.getByRole('button',{name:'Scope A'}));
+  await screen.findByRole('heading',{name:remote.name});
+  expect(zero()).toBeTruthy();
+  expect(screen.queryByText(/last successful catalogue/i)).toBeNull();
+  expect(refresh.disabled).toBe(true);
+  await act(async()=>{finishOld!(oldReply([{server_id:remote.id,uri:'fixture://obsolete'}]));});
+  expect(zero()).toBeTruthy();
+  expect(screen.queryByText(/fixture:\/\/obsolete|last successful catalogue/i)).toBeNull();
+  expect(calls).toBe(2);
+  expect(refresh.disabled).toBe(false);
 });
